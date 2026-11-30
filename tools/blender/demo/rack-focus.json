@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "title": "Rack focus: Giọt walks toward the lens, the focus pulls from Giọt to the far mountains (camera.dof, #79)",
+  "size": [1920, 1080], "fps": 24, "seconds": 4, "seed": 7,
+  "look": "ink-wash", "engine": "eevee",
+  "world": {"mist": 0.45, "mist_range": [8, 140], "sun": [38, 230]},
+  "assets": [
+    {"id": "ground", "src": "preset:ground", "params": {"width": 300, "depth": 300, "relief": 0.15}, "mask": false},
+    {"id": "hills", "src": "preset:mountains", "at": [0, 120, -2], "params": {"width": 260, "depth": 40, "height": 30, "peaks": 5, "seed": 4}},
+    {"id": "giot", "src": "preset:giot", "at": [0.3, 2.2, 0],
+     "anim": {"action": "walk", "path": [[0, [0, 0, 0]], [4, [0, -0.9, 0]]], "face_path": false}}
+  ],
+  "camera": {"move": "static", "from": [0, -3.2, 0.9], "target": [0, 30, 6], "lens": 85,
+             "dof": {"fstop": 2.0, "blades": 7, "space": "diopter",
+                     "keys": [{"t": 0.5, "focus": "giot.body"},
+                              {"t": 3.0, "focus": "hills", "fstop": 2.8, "ease": "inout"}]}},
+  "passes": ["depth"], "depth_range": [0.5, 200]
+}

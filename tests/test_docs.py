@@ -138,6 +138,9 @@ class Tool:
     def __init__(self, rel):
         self.rel = rel
         self.src = (REPO / rel).read_text(encoding="utf-8", errors="replace")
+        for ext in re.findall(r"^# cli-ext: (\S+)$", self.src, re.M):      # subcommands registered by another module
+            if (REPO / ext).is_file():
+                self.src += "\n" + (REPO / ext).read_text(encoding="utf-8", errors="replace")
         self.top, self.children = self._subcommands()
 
     @classmethod

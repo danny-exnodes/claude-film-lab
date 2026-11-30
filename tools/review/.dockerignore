@@ -1,7 +1,9 @@
-# Only server.py and web/ go into the image.
+# Only the files the Dockerfile COPYs go into the build context (an allow-list: a COPY source missing here fails
+# the build with '"/<file>": not found'; tests/test_review.py TestContainerFiles checks every COPY against this list).
 *
 !server.py
 !tags.json
+!pipelines.json
 !web
 !web/**
 web/**/*.tmp

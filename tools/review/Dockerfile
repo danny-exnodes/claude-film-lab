@@ -13,7 +13,8 @@ RUN addgroup -S -g 10001 review \
  && chown review:review /data
 
 WORKDIR /app
-COPY --chown=root:root server.py tags.json /app/
+# Every file COPYed here must be admitted by .dockerignore (tests/test_review.py TestContainerFiles checks it).
+COPY --chown=root:root server.py tags.json pipelines.json /app/
 COPY --chown=root:root web /app/web
 # Fail the build early when three.js is not vendored (the build, model and timeline pages would not load):
 # the files of vendor_three.py FILES (a test keeps this list equal).

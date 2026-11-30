@@ -620,6 +620,54 @@ class TestReviewCli(TmpDirCase, unittest.TestCase):
         self.assertIn("not delivered", err)
 
 
+def dockerignore_rules(text):
+    """.dockerignore -> [(regex, exclusion)] like Docker's patternmatcher (Go filepath.Match plus '**')."""
+    out = []
+    for line in text.splitlines():
+        p = line.strip()
+        if not p or p.startswith("#"):
+            continue
+        excl = not p.startswith("!")
+        p = p.lstrip("!").strip().strip("/")
+        p = re.sub(r"/+", "/", p)
+        rx, i = "^", 0
+        while i < len(p):
+            c = p[i]
+            if c == "*":
+                if p[i + 1:i + 2] == "*":
+                    i += 1
+                    if p[i + 1:i + 2] == "/":
+                        i += 1
+                    rx += ".*" if i + 1 >= len(p) else "(.*/)?"
+                else:
+                    rx += "[^/]*"
+            elif c == "?":
+                rx += "[^/]"
+            elif c == "\\" and i + 1 < len(p):
+                i += 1
+                rx += re.escape(p[i])
+            elif c in "[]":
+                rx += c
+            else:
+                rx += re.escape(c)
+            i += 1
+        out.append((re.compile(rx + "$"), excl))
+    return out
+
+
+def dockerignored(rules, path):
+    """True when Docker leaves `path` (relative to the build context) out: MatchesOrParentMatches."""
+    matched = False
+    parts = path.split("/")
+    for rx, excl in rules:
+        if excl == matched:
+            continue
+        hit = bool(rx.match(path)) or any(rx.match("/".join(parts[:i + 1])) for i in range(len(parts) - 1))
+        if hit:
+            matched = excl
+    return matched
+
+
 class TestContainerFiles(unittest.TestCase):
     def test_compose_publishes_on_localhost_only(self):
         text = (REPO / "tools" / "review" / "docker-compose.yml").read_text(encoding="utf-8")
@@ -637,6 +685,45 @@ class TestContainerFiles(unittest.TestCase):
         self.assertRegex(text, r"(?m)^USER review$")
         self.assertIn("HEALTHCHECK", text)
         self.assertNotRegex(text, r"pip |npm |apk add|curl |wget ")
+
+    def test_dockerignore_admits_every_copy(self):
+        """#83: every COPY source of the Dockerfile is in the build context (Docker's .dockerignore semantics: the
+        last matching pattern wins, '!' re-includes, a pattern also matches a parent folder, '**' any depth)."""
+        root = REPO / "tools" / "review"
+        rules = dockerignore_rules((root / ".dockerignore").read_text(encoding="utf-8"))
+        text = re.sub(r"\\\n", " ", (root / "Dockerfile").read_text(encoding="utf-8"))
+        sources = []
+        for line in text.splitlines():
+            words = line.split()
+            if not words or words[0].upper() not in ("COPY", "ADD"):
+                continue
+            if any(w.startswith("--from=") for w in words):
+                continue
+            args = [w for w in words[1:] if not w.startswith("--")]
+            sources += args[:-1]
+        self.assertIn("tags.json", sources)
+        self.assertIn("pipelines.json", sources)
+        for src in sources:
+            path = root / src
+            self.assertTrue(path.exists(), f"COPY {src}: no such file in tools/review/")
+            files = [src] if path.is_file() else [p.relative_to(root).as_posix() for p in path.rglob("*")
+                                                  if p.is_file() and not p.name.endswith(".tmp")]
+            if path.is_dir():
+                files += [f"{src}/index.html", f"{src}/app.js"]
+            for f in files:
+                self.assertFalse(dockerignored(rules, f), f"COPY {src}: .dockerignore leaves {f} out of the context")
+
+    def test_dockerignore_matcher(self):
+        old = dockerignore_rules("# before #83\n*\n!server.py\n!web\n!web/**\nweb/**/*.tmp\n")
+        self.assertTrue(dockerignored(old, "tags.json"), "the v1.5.0 file left tags.json out (the #83 bug)")
+        self.assertFalse(dockerignored(old, "server.py"))
+        self.assertFalse(dockerignored(old, "web/app.js"))
+        self.assertFalse(dockerignored(old, "web/vendor/three/build/three.module.js"))
+        self.assertTrue(dockerignored(old, "web/vendor/x.tmp"))
+        self.assertTrue(dockerignored(old, "client.py"))
+        sub = dockerignore_rules("docs\n!docs/keep/**\n")
+        self.assertTrue(dockerignored(sub, "docs/a.md"), "a pattern matches a parent folder")
+        self.assertFalse(dockerignored(sub, "docs/keep/b.md"))
 
     def test_server_and_client_are_stdlib_only(self):
         stdlib = set(sys.stdlib_module_names)

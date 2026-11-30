@@ -1,0 +1,94 @@
+{
+  "id": "da3",
+  "title": "Depth Anything 3 Mono-Large: relative depth of a still (+ sky mask) or of every frame of a clip",
+  "source": "https://github.com/Comfy-Org/workflow_templates (MIT, Copyright (c) 2023-present Comfy Org; THIRD_PARTY.md): template utility_depth_anything3_image_depth_estimation.json + utility_depth_anything3_video_depth_estimation.json, flattened to API format; node classes, input names and wiring from the template and ComfyUI 0.43.1 core node sources, values ours",
+  "verified": false,
+  "kind": "geometry",
+  "module": "geometry",
+  "model_set": "geometry",
+  "ledger_model": "comfy:da3",
+  "licence": "Depth Anything 3 Mono-Large (ByteDance Seed): licence as on the model card of Comfy-Org/Depth-Anything-3 (repackaged): recorded, check it before publishing anything made from it",
+  "input": {
+    "image": true,
+    "video": true
+  },
+  "defaults": {
+    "work_px": 1008,
+    "work_px_video": 504
+  },
+  "estimate": {
+    "seconds": 6,
+    "seconds_per_frame": 0.4,
+    "note": "unmeasured on the owner's PC (DA3 trial 2026-11-27 had no timing): estimate"
+  },
+  "params": {
+    "image": [
+      [
+        "1",
+        "image"
+      ]
+    ],
+    "video": [
+      [
+        "20",
+        "file"
+      ]
+    ],
+    "work_px": [
+      [
+        "3",
+        "resolution"
+      ]
+    ],
+    "prefix": [
+      [
+        "5",
+        "filename_prefix"
+      ]
+    ]
+  },
+  "optional": {
+    "video_input": {
+      "remove": [
+        "20",
+        "21"
+      ]
+    },
+    "image_input": {
+      "remove": [
+        "1"
+      ],
+      "rewire": [
+        [
+          "3",
+          "image",
+          "21",
+          0
+        ]
+      ]
+    },
+    "sky": {
+      "remove": [
+        "6",
+        "7"
+      ]
+    }
+  },
+  "outputs": {
+    "depth": {
+      "node": "5",
+      "ext": ".png",
+      "suffix": ""
+    },
+    "sky": {
+      "node": "7",
+      "ext": ".png",
+      "suffix": "_sky"
+    }
+  },
+  "output": {
+    "node": "5",
+    "type": "image",
+    "ext": ".png"
+  }
+}

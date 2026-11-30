@@ -31,6 +31,13 @@
   python tools/comfy/comfy.py run hunyuan3d --image <concept on white>.png --out <asset>_raw_v<NN>.glb
                      [--octree 256|512] [--steps 30] [--cfg 5] [--seed N] [--allow-bg]
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
+  python tools/comfy/comfy.py run moge --image <clean plate>.png --out <dir>/<name>_v<NN>.glb [--detail 0..9] [--fov DEG]
+                     [--edge 0.04] [--refine 3] (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
+  python tools/comfy/comfy.py run moge-pano --image <equirect 2:1>.png --out <dir>/<name>_v<NN>.glb [--detail N] [--edge F]
+  python tools/comfy/comfy.py run da3 (--image IMG --out <dir>/<name>_v<NN>.png | --video CLIP.mp4 --out <dir>/<name>_depth_v<NN>)
+                     [--work-px 1008|504] (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
+  python tools/comfy/comfy.py run trellis2 --image <subject on white>.png --out <asset>_raw_v<NN>.glb [--steps 20] [--cfg 7.5]
+                     [--seed N] [--voxel-res 1024|1536] [--faces 200000] [--texture-size 1024|2048|4096] [--allow-bg]
   python tools/comfy/comfy.py interrupt (--prompt-id ID | --ledger L.csv)     stop our own job(s), never a global stop
   python tools/comfy/comfy.py free        POST /free: ComfyUI unloads its models (after a failed --keep-models batch);
                                           starts nothing, queues nothing, takes no GPU lock
@@ -54,6 +61,16 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
            --image = the approved concept, whole subject on plain white (else refused; --allow-bg); --octree 256
            (default, ~40 s) | 512 (with --steps 50, ~3 min). Ledger kind image, model comfy:hunyuan3d. The code is
            tools/comfy/mesh3d.py. Weights: Tencent Hunyuan 3D 2.1 Community License (not valid in the EU/UK/South Korea).
+  moge     MoGe-3 ViT-L geometry from one clean-plate image: textured GLB (metres) + 16-bit depth (near = white,
+           normalized per image) + normal + sky mask PNGs + FOV/focal in the sidecar (tools/comfy/geometry.py).
+  moge-pano MoGe panorama: an equirect (2:1) -> GLB + depth. da3: Depth Anything 3 Mono-Large relative depth of a
+           still (16-bit, near = white, + sky mask) or of every frame of a clip (--video: one range for the whole
+           clip, aligned frame to frame here). Ledger kind image, cost 0.
+  trellis2 TRELLIS.2 (int8) image-to-3D with a PBR texture (base colour, metallic, roughness) from a subject on plain
+           white: thin parts, roofs, leaves, architecture (tools/comfy/trellis2.py; MIT). Ledger kind image.
+Module workflows: a meta with "module": "<stem>" runs tools/comfy/<stem>.py (run/describe); a flag of another workflow
+(MODULE_FLAGS: --octree, --allow-bg, --detail, --fov, --edge, --refine, --video, --work-px, --voxel-res, --faces,
+--texture-size) is refused (exit 2) before anything else.
 H3 rules: length = 17k+5 frames at 24 fps (`--seconds` is snapped up); the start frame is center-cropped to the canvas
 aspect and resized with Lanczos to exactly the canvas in a temp file before upload (the node would stretch it; the source file is
 never touched); CFG-distilled: no negative prompt (--negative is refused); 20 steps; --turbo (Lightning LoRA, few
@@ -134,6 +151,16 @@ ALLOWED_NODES = frozenset({
     # hunyuan3d (Hunyuan3D 2.1 image-to-3D; also ModelSamplingAuraFlow, KSampler)
     "ImageOnlyCheckpointLoader", "CLIPVisionEncode", "Hunyuan3Dv2Conditioning", "EmptyLatentHunyuan3Dv2",
     "VAEDecodeHunyuan3D", "VoxelToMesh", "SaveGLB",
+    # MoGe (moge, moge-pano: geometry from one image / an equirect; tools/comfy/geometry.py)
+    "LoadMoGeModel", "MoGeInference", "MoGePanoramaInference", "MoGeRender", "MoGePointMapToMesh",
+    "MoGeGeometryToFOV", "PreviewAny", "SaveImageAdvanced",
+    # Depth-Anything-3 (da3: depth of a still or of a clip's frames; tools/comfy/geometry.py)
+    "LoadDA3Model", "DA3Inference", "DA3Render", "LoadVideo", "GetVideoComponents",
+    # TRELLIS.2 (trellis2: image-to-3D with PBR texture + core mesh post-process; tools/comfy/trellis2.py)
+    "CLIPVisionLoader", "InvertMask", "ImageCropToMask", "Trellis2Conditioning", "CFGOverride", "RescaleCFG",
+    "ModelSamplingSD3", "EmptyTrellis2LatentStructure", "VaeDecodeStructureTrellis2", "Trellis2ShapeStage",
+    "Trellis2UpsampleStage", "VaeDecodeShapeTrellis", "Trellis2TextureStage", "VaeDecodeTextureTrellis",
+    "DecimateMesh", "MeshSmoothNormals", "UnwrapMesh", "BakeTextureFromVoxel", "ApplyTextureToMesh",
 })
 # /object_info's python_module of a class: core nodes come from these modules. A paid API/partner node
 # (comfy_api_nodes) or a custom node that registered a class under a core name is refused before anything is sent.
@@ -142,7 +169,8 @@ REFUSED_MODULES = ("comfy_api_nodes", "custom_nodes")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"       # RFC 6455
 GPU_HOLD = contextlib.ExitStack()                     # the GPU lock of the running `run` (released by main())
 MODEL_INPUTS = {"UNETLoader": "unet_name", "LoraLoaderModelOnly": "lora_name", "CLIPLoader": "clip_name",
-                "VAELoader": "vae_name", "ImageOnlyCheckpointLoader": "ckpt_name"}
+                "VAELoader": "vae_name", "ImageOnlyCheckpointLoader": "ckpt_name",
+                "LoadMoGeModel": "model_name", "LoadDA3Model": "model_name", "CLIPVisionLoader": "clip_name"}
 MODEL_FOLDER_ALIASES = {"diffusion_models": ("diffusion_models", "unet"), "text_encoders": ("text_encoders", "clip")}
 I2V_HEADER = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
 PROMPT_FIELDS = {
@@ -1192,13 +1220,55 @@ def mesh3d():
     return mod
 
 
+# Run flags that belong to some workflows only: argparse dest -> the workflow ids that take it. Any other workflow
+# refuses the flag at the top of run() (foreign_flags), so a module never sees a flag that is not its own.
+MODULE_FLAGS = {
+    "octree": ("hunyuan3d",),
+    "allow_bg": ("hunyuan3d", "trellis2"),
+    "detail": ("moge", "moge-pano"),
+    "fov": ("moge",),
+    "refine": ("moge", "moge-pano"),
+    "edge": ("moge", "moge-pano"),
+    "video": ("da3",),
+    "work_px": ("da3",),
+    "voxel_res": ("trellis2",),
+    "faces": ("trellis2",),
+    "texture_size": ("trellis2",),
+}
+
+
+def foreign_flags(a, wid):
+    """['--flag (workflows)', ...] of the MODULE_FLAGS set on the command line that workflow `wid` does not take."""
+    out = []
+    for dest, wids in MODULE_FLAGS.items():
+        v = getattr(a, dest, None)
+        if v is not None and v is not False and wid not in wids:
+            out.append(f"--{dest.replace('_', '-')} ({', '.join(wids)})")
+    return out
+
+
+def comfy_module(stem):
+    """tools/comfy/<stem>.py of a meta "module" (run/describe), loaded on use; refused when it is not there."""
+    import importlib.util
+    path = os.path.join(HERE, f"{stem}.py")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", str(stem)) or not os.path.isfile(path):
+        refuse(f"workflow module {stem!r}: no tools/comfy/{stem}.py")
+    sp = importlib.util.spec_from_file_location(f"film_comfy_{stem}", path)
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
+
+
 def run(a):
     wid = a.workflow
     template, meta, wf_sha = load_workflow(wid)
+    bad = foreign_flags(a, wid)
+    if bad:
+        refuse(f"{wid}: {', '.join(bad)}: flag(s) of other workflows, not of {wid}")
+    if meta.get("module"):
+        return comfy_module(meta["module"]).run(_Helpers(), a, wid, template, meta, wf_sha)
     if meta.get("kind") == "mesh":
         return mesh3d().run(_Helpers(), a, wid, template, meta, wf_sha)
-    if a.octree is not None or a.allow_bg:
-        refuse(f"{wid}: --octree/--allow-bg are for the image-to-3D workflow (hunyuan3d)")
     if meta.get("kind") == "image":
         return run_image(a, wid, template, meta, wf_sha)
     plan = check_inputs(a, meta, wid)
@@ -1984,6 +2054,9 @@ FAMILIES = (                               # first match wins (Qwen-Edit before 
     ("Wan", r"(^|[^a-z])wan(\d|[^a-z]|$)|umt5"),
     ("SeedVR2", r"seedvr"),
     ("Z-Image", r"z[_-]?image"),
+    ("MoGe", r"moge"),
+    ("Depth-Anything-3", r"depth[_-]?anything[_-]?3|(^|[^a-z])da3([^a-z]|$)"),
+    ("TRELLIS.2", r"trellis[_-]?2|dino[_-]?v3"),
 )
 FAMILY_ORDER = [f for f, _ in FAMILIES] + ["other"]
 GB = 1e9
@@ -2572,6 +2645,9 @@ def workflows_cmd(a):
             print(f"  graph: {len(graph)} nodes · verified against a live /object_info: "
                   f"{'yes' if meta.get('verified') else 'no (unverified)'}")
             continue
+        if meta.get("module"):
+            comfy_module(meta["module"]).describe(_Helpers(), graph, meta, lock)
+            continue
         if meta.get("kind") == "mesh":
             mesh3d().describe(_Helpers(), graph, meta, lock)
             continue
@@ -2730,10 +2806,25 @@ r.add_argument("--denoise", type=float, default=None,
 r.add_argument("--ref-mode", choices=["full", "vl"], default=None,
                help="qwen-edit: full (default: refs are also reference latents) | vl (refs only seen by the VL encoder)")
 r.add_argument("--octree", type=int, default=None, help="hunyuan3d: mesh grid 256 (default) | 512 (finer, ~3 min)")
-r.add_argument("--allow-bg", action="store_true", help="hunyuan3d: send an image whose border is not plain white")
+r.add_argument("--allow-bg", action="store_true",
+               help="hunyuan3d, trellis2: send an image whose border is not plain white")
+r.add_argument("--detail", type=int, default=None, help="moge, moge-pano: resolution level 0..9 (default 9, most detail)")
+r.add_argument("--fov", type=float, default=None, help="moge: horizontal field of view in degrees (default 0 = estimated)")
+r.add_argument("--edge", type=float, default=None,
+               help="moge, moge-pano: drop mesh faces across depth jumps above this share (default 0.04; 0 = off)")
+r.add_argument("--refine", type=int, default=None, help="moge, moge-pano: MoGe-3 refine steps 0..8 (default 3)")
+r.add_argument("--video", default=None, metavar="CLIP.mp4",
+               help="da3: depth of every frame of this clip (--out = a new folder <name>_depth_v<NN>)")
+r.add_argument("--work-px", type=int, default=None,
+               help="da3: working resolution, a multiple of 14 (default 1008 for a still, 504 for a clip)")
+r.add_argument("--voxel-res", type=int, default=None, help="trellis2: shape resolution 1024 | 1536 (default 1536)")
+r.add_argument("--faces", type=int, default=None, help="trellis2: triangle budget of the GLB (default 200000)")
+r.add_argument("--texture-size", type=int, default=None,
+               help="trellis2: PBR texture size 1024 | 2048 | 4096 (default 2048)")
 r.add_argument("--out", required=True,
                help="<clips>/<name>_v<NN>.mp4 | <concepts>/<id>_v<NN>.png | <dir>/<id>_v<NN>.png | "
-                    "<asset>_raw_v<NN>.glb (must not exist)")
+                    "<asset>_raw_v<NN>.glb | <dir>/<name>_v<NN>.glb (moge) | <dir>/<name>_depth_v<NN> (da3 --video) "
+                    "(must not exist)")
 r.add_argument("--ledger", default=None, help="the episode's ledger.csv (env FILM_LEDGER)")
 r.add_argument("--no-ledger", action="store_true", help="ad-hoc test without a ledger (main session only)")
 r.add_argument("--dry-run", action="store_true", help="validate and print the filled graph summary; send nothing")

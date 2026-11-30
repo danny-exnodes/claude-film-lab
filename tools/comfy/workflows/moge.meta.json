@@ -1,0 +1,102 @@
+{
+  "id": "moge",
+  "title": "MoGe-3 geometry from one clean-plate image: textured GLB, depth, normal, sky mask, FOV",
+  "source": "https://github.com/Comfy-Org/workflow_templates (MIT, Copyright (c) 2023-present Comfy Org; THIRD_PARTY.md): template 3d_moge_perspective_to_mesh.json + utility_moge3_geometry_estimation.json, flattened to API format; node classes, input names and wiring from the template and ComfyUI 0.43.1 core node sources, values ours",
+  "verified": false,
+  "kind": "geometry",
+  "module": "geometry",
+  "model_set": "geometry",
+  "ledger_model": "comfy:moge",
+  "licence": "MoGe-3 (Microsoft): code MIT; weights as on the model card of Comfy-Org/MoGe (repackaged from microsoft/MoGe): read it before publishing anything made from them",
+  "input": {
+    "max_side": 2048,
+    "image": true
+  },
+  "defaults": {
+    "detail": 9,
+    "fov": 0.0,
+    "edge": 0.04,
+    "refine": 3
+  },
+  "estimate": {
+    "seconds": 8,
+    "note": "owner's RTX 5070 Ti 16 GB: 2-3 s per image, ~2-3 GB VRAM (2026-11-27 trial); a session's first run also loads the model"
+  },
+  "params": {
+    "image": [
+      [
+        "1",
+        "image"
+      ]
+    ],
+    "detail": [
+      [
+        "3",
+        "resolution_level"
+      ]
+    ],
+    "fov": [
+      [
+        "3",
+        "fov_x_degrees"
+      ]
+    ],
+    "refine": [
+      [
+        "3",
+        "refine_steps"
+      ]
+    ],
+    "edge": [
+      [
+        "4",
+        "discontinuity_threshold"
+      ]
+    ],
+    "prefix": [
+      [
+        "5",
+        "filename_prefix"
+      ]
+    ]
+  },
+  "outputs": {
+    "glb": {
+      "node": "5",
+      "ext": ".glb",
+      "suffix": ""
+    },
+    "depth": {
+      "node": "7",
+      "ext": ".png",
+      "suffix": "_depth"
+    },
+    "normal": {
+      "node": "9",
+      "ext": ".png",
+      "suffix": "_normal"
+    },
+    "mask": {
+      "node": "11",
+      "ext": ".png",
+      "suffix": "_mask"
+    },
+    "fov_x_deg": {
+      "node": "13",
+      "text": true
+    },
+    "fov_y_deg": {
+      "node": "15",
+      "text": true
+    },
+    "focal_px": {
+      "node": "16",
+      "text": true
+    }
+  },
+  "output": {
+    "node": "5",
+    "type": "mesh",
+    "ext": ".glb"
+  }
+}

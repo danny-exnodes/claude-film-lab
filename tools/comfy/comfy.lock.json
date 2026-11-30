@@ -17,6 +17,14 @@
     "hunyuan3d-2.1": {
       "license": "Tencent Hunyuan 3D 2.1 Community License: không áp dụng ở EU, Anh (UK), Hàn Quốc; dùng thương mại có điều kiện, ghi nguồn (đọc bản giấy phép kèm model trước khi phát hành)",
       "note": "một checkpoint (ImageOnlyCheckpointLoader: model + clip vision + VAE); workflow hunyuan3d làm riêng; sha256 chưa ghim (null): --fetch lấy LFS oid từ API Hugging Face"
+    },
+    "geometry": {
+      "license": "MoGe-3 (Microsoft): mã MIT, trọng số theo model card của Comfy-Org/MoGe; Depth Anything 3 Mono-Large (ByteDance Seed): theo model card của Comfy-Org/Depth-Anything-3 (ghi lại, kiểm trước khi phát hành)",
+      "note": "workflow moge, moge-pano, da3 (tools/comfy/geometry.py); đã cài trên máy chủ lab 2026-11-27 (chủ dự án duyệt, đã kiểm sha256 lúc tải); cỡ lấy từ file đã cài, sha256 chưa ghim (null): --fetch lấy LFS oid từ API Hugging Face"
+    },
+    "trellis2": {
+      "license": "TRELLIS.2 (Microsoft): MIT; bộ mã hoá ảnh DINOv3 ViT-L: giấy phép DINOv3 của Meta",
+      "note": "workflow trellis2 (tools/comfy/trellis2.py), bản int8 của Comfy-Org (bản fp16 gốc cần 24 GB VRAM; int8 trên 16 GB chưa đo); đã cài trên máy chủ lab 2026-11-27 (chủ dự án duyệt); cỡ lấy từ file đã cài, sha256 chưa ghim (null); đường dẫn HF của hai VAE và DINOv3 suy theo repo Comfy-Org/TRELLIS.2, chưa kiểm (--fetch --yes đọc danh sách HF trước, sai đường dẫn thì dừng, không tải gì)"
     }
   },
   "models": [
@@ -194,6 +202,96 @@
         "revision": "main"
       },
       "license": "Tencent Hunyuan Community – không áp dụng EU/UK/Hàn Quốc"
+    },
+    {
+      "set": "geometry",
+      "folder": "geometry_estimation",
+      "file": "moge_3_vitl_fp16.safetensors",
+      "workflows": ["moge", "moge-pano"],
+      "size": 740652334,
+      "sha256": null,
+      "url": "https://huggingface.co/Comfy-Org/MoGe/resolve/main/geometry_estimation/moge_3_vitl_fp16.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/MoGe",
+        "path": "geometry_estimation/moge_3_vitl_fp16.safetensors",
+        "revision": "main"
+      },
+      "license": "MoGe-3: code MIT, weights per the Comfy-Org/MoGe model card"
+    },
+    {
+      "set": "geometry",
+      "folder": "geometry_estimation",
+      "file": "depth_anything_3_mono_large.safetensors",
+      "workflows": ["da3"],
+      "size": 1336748056,
+      "sha256": null,
+      "url": "https://huggingface.co/Comfy-Org/Depth-Anything-3/resolve/main/geometry_estimation/depth_anything_3_mono_large.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/Depth-Anything-3",
+        "path": "geometry_estimation/depth_anything_3_mono_large.safetensors",
+        "revision": "main"
+      },
+      "license": "Depth Anything 3 Mono-Large: per the Comfy-Org/Depth-Anything-3 model card"
+    },
+    {
+      "set": "trellis2",
+      "folder": "diffusion_models",
+      "file": "trellis_2_int8_convrot.safetensors",
+      "workflows": ["trellis2"],
+      "size": 5253048192,
+      "sha256": null,
+      "url": "https://huggingface.co/Comfy-Org/TRELLIS.2/resolve/main/diffusion_models/trellis_2_int8_convrot.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/TRELLIS.2",
+        "path": "diffusion_models/trellis_2_int8_convrot.safetensors",
+        "revision": "main"
+      },
+      "license": "MIT (TRELLIS.2)"
+    },
+    {
+      "set": "trellis2",
+      "folder": "vae",
+      "file": "trellis_2_shape_vae_bf16.safetensors",
+      "workflows": ["trellis2"],
+      "size": 1095844024,
+      "sha256": null,
+      "url": "https://huggingface.co/Comfy-Org/TRELLIS.2/resolve/main/vae/trellis_2_shape_vae_bf16.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/TRELLIS.2",
+        "path": "vae/trellis_2_shape_vae_bf16.safetensors",
+        "revision": "main"
+      },
+      "license": "MIT (TRELLIS.2)"
+    },
+    {
+      "set": "trellis2",
+      "folder": "vae",
+      "file": "trellis_2_texture_vae_bf16.safetensors",
+      "workflows": ["trellis2"],
+      "size": 948461364,
+      "sha256": null,
+      "url": "https://huggingface.co/Comfy-Org/TRELLIS.2/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/TRELLIS.2",
+        "path": "vae/trellis_2_texture_vae_bf16.safetensors",
+        "revision": "main"
+      },
+      "license": "MIT (TRELLIS.2)"
+    },
+    {
+      "set": "trellis2",
+      "folder": "clip_vision",
+      "file": "dino_v3_vit_l.safetensors",
+      "workflows": ["trellis2"],
+      "size": 1212559776,
+      "sha256": null,
+      "url": "https://huggingface.co/Comfy-Org/TRELLIS.2/resolve/main/clip_vision/dino_v3_vit_l.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/TRELLIS.2",
+        "path": "clip_vision/dino_v3_vit_l.safetensors",
+        "revision": "main"
+      },
+      "license": "Meta DINOv3 licence"
     }
   ]
 }

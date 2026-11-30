@@ -43,6 +43,7 @@ import argparse, csv, datetime, io, json, math, os, re, shutil, subprocess, sys,
 LAB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(LAB, "tools"))
 import episode_id as eid_mod  # noqa: E402
+from textio import utf8_stdio  # noqa: E402  (cp1252 consoles, #103)
 
 
 def motion_registry():
@@ -2192,6 +2193,7 @@ def cmd_style(a, rep=None):
 
 
 def main(argv=None):
+    utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
     sp = p.add_subparsers(dest="cmd", required=True)

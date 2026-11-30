@@ -13,7 +13,8 @@ free; plus `video_engine:` seedance | comfy for stage 6), NEXT (the `## Việc t
 tools/ark.py does, then ATTENTION: OPEN / CUT-502 / FAILED / MISSING requests), SHOTS (state of every layer of
 every shot, clips, orphan plates), FORECAST (what the episode will still cost, from shots.csv and prompts.csv
 alone: images to make, Seedance seconds planned, each against what is left under budget.yaml: `fits` or
-`OVER by N`; CONFLICT lines for ai_motion shots in a `method: layers` episode), MEDIA (files in no bundle,
+`OVER by N`; CONFLICT lines for ai_motion shots in a `method: layers` episode), NEXT also names HANDOFF.md when the episode folder has one (a long local session's
+hand-over, read first), MEDIA (files in no bundle,
 renders, and `UNSAVED media`: renders, vo/ takes and audio/ stems with no line of their current hash in the project's
 .pulled.sha256, i.e. not pushed to Drive 04_SanXuat/<episode>/_ChuaDuyet/ yet – tools/drive_sync.py), CREATURES (the
 `## Sinh vật của tập` table of EPISODE.md: main creature, owner's book photo, concept; an `OWNER_REFS` line when
@@ -37,6 +38,7 @@ sys.path.insert(0, HERE)
 import ark            # noqa: E402  (tools/ark.py: the one ledger/budget implementation; no import side effects)
 import check_episode  # noqa: E402  (tools/check_episode.py: front matter and text reading)
 import drive_sync     # noqa: E402  (tools/drive_sync.py: which media are on Drive, from .pulled.sha256)
+from textio import utf8_stdio  # noqa: E402  (cp1252 consoles, #103)
 
 STAGES = {0: "Mở tập", 1: "Nghiên cứu nguồn", 2: "Kịch bản, shot list", 3: "Thiết kế nhân vật, bối cảnh",
           4: "Ảnh khóa", 5: "Lớp tranh", 6: "Clip AI", 7: "Dựng shot, âm thanh", 8: "Dựng cả tập",
@@ -180,6 +182,26 @@ def next_lines(body):
     while out and not out[0].strip():
         out.pop(0)
     return out
+
+
+HANDOFF_FILE = "HANDOFF.md"        # templates/episode/HANDOFF.md: written when a long local session closes (#103)
+
+
+def handoff_info(ep_dir):
+    """{"file", "heading"} of the episode folder's HANDOFF.md (its first Markdown heading), or None."""
+    path = os.path.join(ep_dir, HANDOFF_FILE)
+    if not os.path.isfile(path):
+        return None
+    heading = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("#"):
+                    heading = line.lstrip("#").strip()
+                    break
+    except OSError:
+        pass
+    return {"file": HANDOFF_FILE, "heading": heading}
 
 
 def media_dir(meta, override):
@@ -985,6 +1007,9 @@ def episode_text(d, notes):
     if d.get("style_frames"):
         out += style_frames_text(d["style_frames"], notes["style_frames"])
     out.append("NEXT")
+    if d.get("handoff"):
+        out.append(f"  HANDOFF  {d['handoff']['file']}" + (f" ({d['handoff']['heading']})" if d["handoff"]["heading"]
+                                                           else "") + " – read it before anything else")
     out += d["next"] or ["  (nothing under '## Việc tiếp theo')"]
     out += budget_text(d, notes["budget"])
     out.append("SHOTS")
@@ -1042,6 +1067,7 @@ def needs_action(d):
 
 
 def main(argv=None):
+    utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  epilog="exit 0 nothing blocks · 1 needs action · 2 usage")
     ap.add_argument("episode", nargs="?", help="episode folder (holds EPISODE.md)")
@@ -1083,6 +1109,7 @@ def main(argv=None):
     d["video_engine"] = read_video_engine(meta, d["method"]["name"], notes["method"])
     d["stage"]["name"] = stage_name(stage, d["method"]["name"])
     d["next"] = next_lines(body)
+    d["handoff"] = handoff_info(a.episode)
     led, budget_state = collect_ledger(ledger, a.budget or os.path.join(a.episode, "budget.yaml"), media, bundled,
                                        notes["budget"])
     d.update(led)

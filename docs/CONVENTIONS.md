@@ -569,7 +569,11 @@ drive:
 | `04_SanXuat/<thư mục tập>/_ChuaDuyet/` | `out/<project>/<id>/renders/*` (bản nháp, bản cuối, thumbnail), `vo/**` (trừ `_stale/`), `audio/**` | chỉ đẩy, **ngay khi tạo xong**, chưa duyệt (§11.6) |
 | `04_SanXuat/<thư mục tập>/<YYYY-MM-DD>/` | `out/<project>/<id>/bundles/*.zip`; bản nháp đã duyệt | gói: chỉ đẩy, sau khi duyệt; bản nháp: chuyển từ `_ChuaDuyet/` (`update_file`) khi G3 qua |
 | `05_ThanhPham/<thư mục tập>/` | bản cuối đã duyệt | chuyển từ `_ChuaDuyet/` (`update_file`) khi G4 qua |
-| `99_LuuTru/` | – | không kéo |
+| `00_QuanLy/.drivesyncignore` | `projects/<project>/.drivesyncignore` (mẫu `templates/project/.drivesyncignore`) | file không bao giờ đẩy, không vào gói (§11.6 "Gói thư mục làm việc"); đẩy khi đổi |
+| `03_KichBan/<thư mục tập>/_packs/` · `02_KinhThu/NhanVat/<c>/_packs/` · `02_KinhThu/BoiCanh/<l>/_packs/` | `out/<project>/_packs/<thư mục, / → __>.zip` (`drive_sync.py pack`) | gói thư mục làm việc: đẩy như một file, đổi khi nội dung đổi; khôi phục bằng `drive_sync.py unpack` |
+| `04_SanXuat/<thư mục tập>/_ChuaDuyet/_packs/` · `04_SanXuat/<thư mục tập>/assets/` | gói của `out/<project>/<id>/vo/`, `audio/` · gói thư mục khác của `out/<project>/<id>/` | như trên |
+| `02_KinhThu/NhanVat/<c>/` (gói model đã duyệt) | `out/<project>/_packs/asset-<c>_<bản>.zip` (`bundle.py out/<project> --asset <c>`) | đẩy sau dòng `DUYỆT` trong `ASSETS.md` |
+| `99_LuuTru/` | – | không kéo; `99_LuuTru/_packs/` nhận gói của thư mục không có ánh xạ (`demo-*/`) |
 
 Công cụ chỉ thấy bản làm việc: `check_episode.py episode projects/<project>/<thư mục tập>`,
 `bundle.py out/<project>/<id>` (tự tìm `projects/<project>/<thư mục tập>/`).
@@ -588,8 +592,8 @@ Công cụ chỉ thấy bản làm việc: `check_episode.py episode projects/<p
 
 1. Người dùng chốt: tên dự án, `<project>` (slug), `<ProjectName>`, style mặc định.
 2. Tạo thư mục `ClaudeFilmLab/<ProjectName>/` và cây §11.1 bằng `create_file` (folder), ghi từng ID.
-3. Bản làm việc: chép `templates/project/{PROJECT.md, SERIES.md, TienDo_SanXuat.csv, pronunciation.csv}` vào
-   `projects/<project>/`, điền slug, tên, style và ID. Đẩy `PROJECT.md` lên `00_QuanLy/`, `SERIES.md` và
+3. Bản làm việc: chép `templates/project/{PROJECT.md, SERIES.md, TienDo_SanXuat.csv, pronunciation.csv, .drivesyncignore}` vào
+   `projects/<project>/`, điền slug, tên, style và ID. Đẩy `PROJECT.md` và `.drivesyncignore` lên `00_QuanLy/`, `SERIES.md` và
    `pronunciation.csv` lên `02_KinhThu/` (file chữ, không chuyển đổi).
 4. `README_CauTruc.md` (thay `<ProjectName>`) → `create_file` với `contentMimeType: text/markdown`, **để** chuyển sang
    Google Doc; `TienDo_SanXuat.csv` → `text/csv`, chuyển sang Google Sheet. Ghi hai ID vào `drive.files`, đẩy lại `PROJECT.md`.
@@ -614,6 +618,10 @@ Công cụ chỉ thấy bản làm việc: `check_episode.py episode projects/<p
    hoặc bắt đầu bằng `projects/<project>/` / `out/<project>/`; đường dẫn ra ngoài dự án (kể cả qua symlink) bị từ chối.
    `save` từ chối (mã thoát 1, không ghi gì) khi file đích có thay đổi chưa đẩy: muốn so với bản Drive thì lưu cạnh
    nó (`--to <file>.orig`, file tạm không bao giờ đẩy); `--force` chỉ khi chắc chắn bỏ phần sửa. Không in nội dung file.
+   `--modified <modifiedTime>` (giá trị `search_files` in cho file đó) sau `--id`: `save` còn từ chối khi bản Drive cũ
+   hơn file local (quá 2 s) hoặc không đổi từ `.pulled.at` – bản local là nguồn; không có `--modified` thì từ chối khi
+   `.pushed.log` ghi file này đã được máy này đẩy với ID khác mà file local vẫn đúng bản đã đẩy (ID vừa tải có thể là
+   bản cũ). Bản Drive mới hơn được nhận.
    Thư mục con chưa có trong manifest thì thêm ID vào `PROJECT.md`. `TienDo_SanXuat` tải với `exportMimeType: text/csv`.
 3. Một thư mục có hai file cùng tên (lần đẩy trước bị ngắt giữa chừng): lấy file `modifiedTime` mới nhất, chuyển file
    cũ vào `99_LuuTru/` theo bước 3 của mục đẩy. **Ngoại lệ `ledger.csv`:** tải **mọi** bản về
@@ -637,6 +645,13 @@ Công cụ chỉ thấy bản làm việc: `check_episode.py episode projects/<p
    `find projects/<project> -type f ! -name '.*' -print0 | sort -z | xargs -0 sha256sum > projects/<project>/.pulled.sha256`
    và `date -u +%Y-%m-%dT%H:%M:%SZ > projects/<project>/.pulled.at`. Mọi lần tải lên trong phiên ghi một dòng
    `<giờ UTC> <đường dẫn bản làm việc> <ID Drive mới>` vào `projects/<project>/.pushed.log` (`drive_sync.py record`).
+
+**Phiên local trên máy chủ lab (#103):** bản làm việc còn nguyên giữa các phiên và thường mới hơn Drive, nên "kéo
+trước mọi việc" không được kéo đè. Đầu phiên: `python3 tools/drive_sync.py plan projects/<project> --state` trước; file
+nào được liệt kê là việc local chưa đẩy → đẩy, không kéo. Chỉ kéo file có `modifiedTime` sau `.pulled.at` (theo
+`search_files`), luôn với `save --modified <modifiedTime>`. Đọc `HANDOFF.md` cạnh `EPISODE.md` (mẫu
+`templates/episode/HANDOFF.md`) trước mọi việc. Đóng phiên dài: viết `HANDOFF.md` (bản cũ thành `HANDOFF_<ngày>.md`),
+`plan --state` và đẩy, rồi gói thư mục làm việc.
 
 **Media chưa duyệt (ngay khi tạo xong, trước mọi cổng):** container cloud bị thu hồi khi rảnh và mọi thứ chỉ có trong
 `out/<project>/` mất theo (SHK Q1·T3, 11/2026: bản 600 s gồm 101 file lời bình và `final_v02.mp4` chờ G4 bị mất vì quy
@@ -710,6 +725,37 @@ phiên cloud. Phiên local trên máy chủ lab không mất file khi dừng, nh
 
 **Media:** gói shot, bản nháp, bản cuối, ảnh khóa chỉ đẩy sau khi người dùng duyệt (§9); đã có trên Drive thì kéo về
 khi cần, không tạo lại bằng API.
+
+**Chỉ file trạng thái (`plan --state`, `--core`):** `--state` chỉ lập file trạng thái: `PROJECT.md`, `SERIES.md`,
+`TienDo_SanXuat.csv`, `pronunciation.csv`; của mỗi tập `EPISODE.md`, `ASSETS.md`, `HANDOFF*.md`, `budget.yaml`,
+`prompts.csv`, `shots.csv`; `CHARACTER.md`/`LOCATION.md`/`NOTES.md` của mỗi tài sản; mọi `out/<project>/<id>/ledger.csv`
+(cả khi không có `--include-out`, khối `pre` giữ nguyên). `--core` thêm tài liệu cốt lõi (`script.md`, `CAMERA-BIBLE.md`,
+`STYLE-FRAMES.md`, `ICONOGRAPHY.md`, `DESIGN-OPTIONS.md`, `LOCATION-REFS.md`, `research.md`, `TEAM*.md`, `review/*.md`,
+`review/styleframes/*`, `shots3d/*.json`, `score.json`, `grade.json`, `sources/DanhMuc.csv`, `.drivesyncignore`).
+`--episode <id|thư mục>` thu hẹp về một tập. File khác chỉ được đếm (`N other file(s) not checked`), UNMAPPED và gói
+không chặn (mã thoát 1 chỉ khi thiếu thư mục). Dùng cho lần đẩy trước khi dừng phiên; lần đẩy đầy đủ vẫn là `plan`
+không cờ.
+
+**Gói thư mục làm việc (#85):** thư mục nhiều file nhỏ (script của đội 3D `<tập>/film3d-blender/`, `.blend` và ảnh soi
+`out/<project>/characters/<slug>/`, lời bình `out/<project>/<id>/vo/`, thư mục thử `demo-*/`) không đẩy từng file:
+`python3 tools/drive_sync.py pack projects/<project> --dir <thư mục> [--dir …] [--drive-folder <đường dẫn logic>]` ghi
+`out/<project>/_packs/<thư mục, / → __>.zip` (`tools/packs.py`): thành viên đầu là `_pack.json` (đường dẫn, khoá từ gốc
+repo, kích thước, sha256 từng file); zip tất định (sắp tên, ngày 1980-01-01, không giờ chạy) nên thư mục không đổi thì
+mã băm không đổi. Thư mục Drive mặc định: `<tập>/…` → `03_KichBan/<tập>/_packs/`, `characters|locations/<slug>/…` →
+`02_KinhThu/NhanVat|BoiCanh/<slug>/_packs/`, `out/<project>/<id>/vo|audio` → `04_SanXuat/<tập>/_ChuaDuyet/_packs/`,
+thư mục khác của `out/<project>/<id>/` → `04_SanXuat/<tập>/assets/`; còn lại phải ghi `--drive-folder` (thư mục thử:
+`99_LuuTru/_packs`). Từ chối: cả bản làm việc, thư mục chứa file trạng thái/cốt lõi (gói thư mục con), thư mục chồng lên
+gói khác. `plan` bỏ mọi file của thư mục đã gói (đếm `packed`) và lập zip thành **một** mục (gói của `out/` cần
+`--include-out`); thư mục đổi sau khi gói → `!!! STALE PACK <zip>: N changed, M new file(s)` (mã thoát 1): gói lại rồi
+đẩy. Lời bình/âm thanh trong một gói đã đẩy (dòng snapshot của zip đúng mã băm) không còn tính `UNSAVED MEDIA`.
+Container mới: tải zip về `out/<project>/_packs/`, `python3 tools/drive_sync.py unpack projects/<project> <zip>` (kiểm
+sha256 từng file, chỉ ghi trong `projects/<project>/` và `out/<project>/`, file local khác bản gói → từ chối trừ
+`--force`, đánh dấu đã kéo). File không bao giờ đẩy và không vào gói: mẫu có sẵn `*.blend1`, `*.blend[0-9]`,
+`__pycache__/`, `*.pyc`, `*.log`, `.work/`, file tạm, cộng `projects/<project>/.drivesyncignore` (cú pháp kiểu
+`.gitignore` rút gọn, mẫu `templates/project/.drivesyncignore`). Model đã duyệt:
+`python3 tools/bundle.py out/<project> --asset <slug>` gói đúng các file của dòng `DUYỆT` trong `ASSETS.md` + turntable,
+motion test, `NOTES.md` thành `out/<project>/_packs/asset-<slug>_<bản>.zip` (Drive `02_KinhThu/NhanVat/<slug>/`). File
+trạng thái và cốt lõi luôn đẩy riêng, kể cả khi nằm trong gói.
 
 ### 11.7 Không xoá
 

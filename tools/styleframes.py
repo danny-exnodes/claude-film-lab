@@ -19,6 +19,9 @@ Exit codes: 0 ok, 1 drift (compare), 2 usage, unreadable image or existing outpu
 """
 import argparse, json, os, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from textio import utf8_stdio  # noqa: E402  (cp1252 consoles, #103)
+
 EXTS = (".png", ".jpg", ".jpeg", ".webp")
 THUMB = 256                 # measuring size (long side): numbers do not depend on the render size
 LIMITS = {"luma": 8.0, "contrast": 8.0, "saturation": 10.0, "palette": 12.0}   # compare: allowed difference, 0-100
@@ -199,6 +202,7 @@ def cmd_compare(a):
 
 
 def main(argv=None):
+    utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  epilog="exit 0 ok · 1 drift (compare) · 2 usage")
     sp = ap.add_subparsers(dest="cmd", required=True)

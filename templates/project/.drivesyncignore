@@ -1,0 +1,17 @@
+# .drivesyncignore – file KHÔNG BAO GIỜ đẩy lên Drive, không vào gói (docs/CONVENTIONS.md §11.6 "Gói thư mục làm việc").
+# Chép vào projects/<project>/.drivesyncignore (bản này được đẩy lên 00_QuanLy/ như PROJECT.md, để container mới có lại).
+# Áp cho file trong projects/<project>/ và out/<project>/ (đường dẫn tính từ hai gốc đó). Cú pháp kiểu .gitignore rút gọn:
+#   tên hoặc mẫu (*, ?, [..]) khớp tên file hay tên thư mục ở bất kỳ đâu · `thu-muc/` = một thư mục ở bất kỳ đâu
+#   mẫu có `/` ở giữa = đường dẫn từ gốc (`**/` ở đầu = ở mọi tầng) · `!mẫu` = lấy lại file bị một dòng trên bỏ
+# Có sẵn trong tools/packs.py (không cần ghi): *.blend1 *.blend[0-9] *.blend@ __pycache__/ *.pyc *.log .work/ và file tạm
+# (*.b64 *.orig *.bak *.tmp *.part *~ *.lock *.swp).
+
+# Ảnh soi, bản thử làm lại được
+wip/
+**/renders_tmp/
+
+# Dữ liệu trung gian dựng lại được từ script (xoá dòng này nếu một .npz là sản phẩm cần giữ, vd. sa bàn georef đã duyệt)
+*.npz
+
+# Pass EXR thô của Blender (nặng; ảnh PNG/MP4 đã đủ để xem lại)
+*.exr

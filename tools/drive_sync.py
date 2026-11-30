@@ -5,11 +5,13 @@ The Drive connector has no CLI: Claude pulls and pushes one file at a time with 
 (download_file_content, create_file, update_file). This helper remembers what was pulled, maps every local
 path to its Drive folder ID from PROJECT.md and prints the exact connector calls for what changed.
 
-  python3 tools/drive_sync.py save     projects/<project> --id <fileId> --to <path> [--size <fileSize>] [--from-file <blob>] [--id ...] [--transcript GLOB] [--force]
+  python3 tools/drive_sync.py save     projects/<project> --id <fileId> --to <path> [--size <fileSize>] [--modified <RFC3339>] [--from-file <blob>] [--id ...] [--transcript GLOB] [--force]
   python3 tools/drive_sync.py snapshot projects/<project> [--include-out out/<project>] [--only <path>...] [--force]
   python3 tools/drive_sync.py pulled   projects/<project> <path>...
-  python3 tools/drive_sync.py plan     projects/<project> [--include-out out/<project>] [--json] [--now YYYYMMDD-HHMM] [--date YYYY-MM-DD]
+  python3 tools/drive_sync.py plan     projects/<project> [--include-out out/<project>] [--state | --core] [--episode ID] [--json] [--now YYYYMMDD-HHMM] [--date YYYY-MM-DD]
   python3 tools/drive_sync.py record   projects/<project> --uploaded <path> --id <newDriveFileId> [--sha256 <hex>] [--uploaded ... --id ...]
+  python3 tools/drive_sync.py pack     projects/<project> --dir <folder> [--dir ...] [--drive-folder <logical>] [--dry-run] [--json]
+  python3 tools/drive_sync.py unpack   projects/<project> <zip> [--dry-run] [--force]
 
 save      right after each download_file_content: write the file the connector returned (base64, into the
           conversation) to disk without retyping it. The newest result for that file ID is read from the session
@@ -20,8 +22,11 @@ save      right after each download_file_content: write the file the connector r
           saved to <file>` (tool-results/mcp-...-blob-*.<ext>, raw bytes); that line is found the same way and the
           saved file is copied (it must lie in the Claude transcript store). --from-file <blob> after an --id copies
           that file directly, without searching transcripts; it needs --size (nothing ties the file to the ID).
-          Several --id/--to[/--size] groups per call; all are checked before anything is written. Refused (exit 1,
-          nothing written): overwriting a file with local changes not pushed yet, unless --force. Paths must stay in
+          Several --id/--to[/--size/--modified] groups per call; all are checked before anything is written. Refused
+          (exit 1, nothing written), unless --force: overwriting a file with local changes not pushed yet; with
+          --modified <modifiedTime> (search_files): a Drive copy older than the local file, or not modified since
+          .pulled.at (a local session keeps newer work than Drive, #103); without it: a file this machine pushed
+          (.pushed.log) under another ID while the local copy is still what it pushed. Paths must stay in
           projects/<project>/ or out/<project>/ (symlinks resolved). The file content is never printed.
 snapshot  right after the first pull of a container: hash the working copy into projects/<project>/.pulled.sha256
           and write the pull time to projects/<project>/.pulled.at (§11.6 pull step 4). When a snapshot already
@@ -44,7 +49,28 @@ plan      list new/changed files: target folder (logical path + ID, or MISSING +
           as soon as they are made, before any approval (a reclaimed cloud container loses them, §11.6); once approved a
           draft is moved (update_file) to 04_SanXuat/<episode>/<YYYY-MM-DD>/, a final to 05_ThanhPham/<episode>/.
           Every plan (with or without --include-out) scans out/<project>/ and prints `!!! UNSAVED MEDIA` when such
-          files are not on Drive (no snapshot line with their hash), plus plates/clips in no bundle.
+          files are not on Drive (no snapshot line with their hash, and no pushed pack holding them), plus
+          plates/clips in no bundle.
+          --state: only the state files (PROJECT, SERIES, TienDo_SanXuat, pronunciation; EPISODE, ASSETS, HANDOFF*,
+          budget, prompts, shots of each episode; CHARACTER / LOCATION / NOTES of each asset; every
+          out/<project>/<id>/ledger.csv, even without --include-out): the push before a session stops. --core: --state
+          plus the core documents (script, CAMERA-BIBLE, STYLE-FRAMES, ICONOGRAPHY, DESIGN-OPTIONS, LOCATION-REFS,
+          research, score/grade.json, TEAM*.md, review/*.md, review/styleframes/*, shots3d/*.json, sources/DanhMuc.csv,
+          .drivesyncignore). --episode narrows both to one episode. Other files are counted ("not checked"), unmapped
+          files and packs do not block. Packs: every file of a pack folder (and of an asset pack, same hash) is left
+          to its zip, which is ONE action (folder = its drive_folder); a dir pack whose folder changed since it was made
+          is a `!!! STALE PACK` (exit 1). Files matching projects/<project>/.drivesyncignore or the built-in patterns
+          (*.blend1, __pycache__/, *.log ...: tools/packs.py) are never planned.
+pack      zip working folders (the 3D team's scripts, .blend saves, WIP pictures) into out/<project>/_packs/<name>.zip
+          with a _pack.json manifest (path, source key, size, sha256); deterministic, so an unchanged folder keeps its
+          hash. Drive folder: <episode>/... -> 03_KichBan/<episode>/_packs, characters|locations/<slug>/... ->
+          02_KinhThu/NhanVat|BoiCanh/<slug>/_packs, out/<p>/<id>/vo|audio -> 04_SanXuat/<episode>/_ChuaDuyet/_packs,
+          out/<p>/<id>/<other> -> 04_SanXuat/<episode>/assets, else --drive-folder. Refused (exit 2): a folder outside
+          the project, the whole working copy, a folder that holds state/core files (pack its sub-folders), a folder
+          inside another pack folder.
+unpack    after downloading a pack into a new container: check every member against _pack.json and write it back to
+          its place (projects/<project>/ or out/<project>/ only); identical files skipped, a differing local file
+          refuses the whole unpack (exit 1) unless --force; marks the files and the zip pulled when a snapshot exists.
 record    after each successful create_file: replace just that file's line in .pulled.sha256 and append
           `<UTC> <path> <new Drive ID>` to projects/<project>/.pushed.log (§11.6 push steps 2 and 6).
           --sha256 (as the plan prints it) is the hash that was uploaded: when the file was edited after the
@@ -77,6 +103,8 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import episode_id  # noqa: E402  ep<NN> | q<NN>t<NN> (docs/CONVENTIONS.md §2)
+from textio import utf8_stdio  # noqa: E402  cp1252 consoles (#103)
+import packs as packmod  # noqa: E402  working-folder zips out/<project>/_packs/ (#85)
 
 SNAPSHOT, PULLED_AT, PUSHED_LOG = ".pulled.sha256", ".pulled.at", ".pushed.log"
 LOCK = ".drive_sync.lock"
@@ -125,7 +153,10 @@ def sha256(path):
 
 
 def ignored(rel):
-    return any((p.startswith(".") and p != "..") or p == "__pycache__" for p in rel.split("/"))
+    parts = rel.split("/")
+    if parts[-1] == packmod.IGNORE_FILE:          # projects/<project>/.drivesyncignore is pushed (00_QuanLy)
+        parts = parts[:-1]
+    return any((p.startswith(".") and p != "..") or p == "__pycache__" for p in parts)
 
 
 def walk(root):
@@ -135,6 +166,8 @@ def walk(root):
         dirs[:] = [x for x in dirs if not x.startswith(".") and x != "__pycache__"]
         for f in files:
             rel = os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+            if f == packmod.IGNORE_FILE and rel != f:
+                continue                         # only the one at the root of the working copy
             if not ignored(rel):
                 found.append(rel)
     return sorted(found)
@@ -338,7 +371,7 @@ def map_project(rel):
     name, head = parts[-1], parts[0]
     if len(parts) == 1:
         return {"PROJECT.md": "00_QuanLy", SHEET_LOCAL: "00_QuanLy", "SERIES.md": "02_KinhThu",
-                PRON_LOCAL: "02_KinhThu"}.get(name)
+                PRON_LOCAL: "02_KinhThu", packmod.IGNORE_FILE: "00_QuanLy"}.get(name)
     sub = "/".join(parts[1:-1])
     join = lambda base: base + ("/" + sub if sub else "")
     if head == "characters" and len(parts) >= 3:
@@ -432,12 +465,27 @@ def approved_target(rel, project_dir, man, day):
     return None
 
 
-def unsaved_in(project_dir, media, snap):
+def pack_saved(project_dir, snap, packs=None):
+    """{key: sha256} of the files inside packs whose zip is on Drive (its snapshot line has the zip's current hash):
+    such a file counts as pushed when its own hash still matches (tools/packs.py)."""
+    if packs is None:
+        packs = packmod.read_packs(lab_root(project_dir), os.path.basename(project_dir))[0]
+    saved = {}
+    for pk in packs:
+        if snap and snap.get(key_for(project_dir, pk.path)) == sha256(pk.path):
+            saved.update({f["src"]: f.get("sha256") for f in pk.files})
+    return saved
+
+
+def unsaved_in(project_dir, media, snap, packs=None, saved=None):
     """[(snapshot key, renders|vo|audio)] of the files of one episode media folder (out/<project>/<id>/) that are
-    pushed to _ChuaDuyet/ as soon as they are made and are not on Drive: no snapshot line with their current hash."""
+    pushed to _ChuaDuyet/ as soon as they are made and are not on Drive: no snapshot line with their current hash,
+    and no pushed pack (out/<project>/_packs/, read when packs is None) that holds them with that hash."""
     out = []
     if not media or not os.path.isdir(media):
         return out
+    if saved is None:
+        saved = pack_saved(project_dir, snap, packs)
     for rel in walk(media):
         if is_temp(rel):
             continue
@@ -446,12 +494,13 @@ def unsaved_in(project_dir, media, snap):
             continue
         full = os.path.join(media, rel)
         key = key_for(project_dir, full)
-        if (snap or {}).get(key) != sha256(full):
+        h = sha256(full)
+        if (snap or {}).get(key) != h and saved.get(key) != h:
             out.append((key, kind))
     return out
 
 
-def unsaved_media(project_dir, out_dir=None, snap=None):
+def unsaved_media(project_dir, out_dir=None, snap=None, packs=None):
     """Media of every episode folder of out/<project>/ not on Drive yet (see unsaved_in):
     {"files": [key...], "by_kind": {kind: n}, "snapshot": bool}."""
     out_dir = out_dir or os.path.join(lab_root(project_dir), "out", os.path.basename(project_dir))
@@ -460,14 +509,108 @@ def unsaved_media(project_dir, out_dir=None, snap=None):
             snap = read_snapshot(project_dir)
         except SyncError:
             snap = None
+    saved = pack_saved(project_dir, snap, packs)
     files, by = [], {}
     names = sorted(os.listdir(out_dir)) if os.path.isdir(out_dir) else []
     for name in names:
         if RE_MEDIA_EP.match(name):
-            for key, kind in unsaved_in(project_dir, os.path.join(out_dir, name), snap):
+            for key, kind in unsaved_in(project_dir, os.path.join(out_dir, name), snap, saved=saved):
                 files.append(key)
                 by[kind] = by.get(kind, 0) + 1
     return {"files": files, "by_kind": {k: by[k] for k in SAVE_NOW if k in by}, "snapshot": snap is not None}
+
+
+# --- state and core files (plan --state / --core, #103 #85) ----------------------------------------------------
+# --state: what must reach Drive before a session stops (the episode's state, the asset records, the ledger);
+# --core: --state plus the documents a new session reads first. Everything else (3D scripts, .blend saves, WIP
+# pictures) travels in packs (drive_sync.py pack) or waits for a full plan.
+STATE_ROOT = ("PROJECT.md", "SERIES.md", SHEET_LOCAL, PRON_LOCAL)
+STATE_EPISODE = ("EPISODE.md", "ASSETS.md", "budget.yaml", "prompts.csv", "shots.csv")
+RE_HANDOFF = re.compile(r"^HANDOFF(?:_\d{4}-\d{2}-\d{2})?\.md$")       # HANDOFF.md + archived HANDOFF_<date>.md
+STATE_ASSET = ("CHARACTER.md", "LOCATION.md", "NOTES.md")
+CORE_ROOT = (packmod.IGNORE_FILE,)
+CORE_EPISODE = ("script.md", "CAMERA-BIBLE.md", "STYLE-FRAMES.md", "ICONOGRAPHY.md", "DESIGN-OPTIONS.md",
+                "LOCATION-REFS.md", "research.md", "score.json", "grade.json")
+RE_TEAM = re.compile(r"^TEAM[\w.-]*\.md$")
+CORE_ASSET = ("ICONOGRAPHY.md", "DESIGN-OPTIONS.md")
+
+
+def file_class(key):
+    """"state" | "core" | None for a snapshot key (projects/<p>/..., out/<p>/...)."""
+    p = packmod.project_of(key)
+    if not p:
+        return None
+    root, _project, rest = p
+    parts = rest.split("/")
+    name = parts[-1]
+    if root == "out":
+        return "state" if len(parts) == 2 and RE_MEDIA_EP.match(parts[0]) and name == LEDGER else None
+    if len(parts) == 1:
+        return "state" if name in STATE_ROOT else "core" if name in CORE_ROOT else None
+    if parts[0] in ("characters", "locations") and len(parts) == 3:
+        return "state" if name in STATE_ASSET else "core" if name in CORE_ASSET else None
+    if rest == CATALOG:
+        return "core"
+    if RE_EP_DIR.match(parts[0]):
+        inside = parts[1:]
+        if len(inside) == 1:
+            if name in STATE_EPISODE or RE_HANDOFF.match(name):
+                return "state"
+            if name in CORE_EPISODE or RE_TEAM.match(name):
+                return "core"
+            return None
+        if inside[0] == "review" and (len(inside) == 2 and name.endswith(".md")
+                                      or len(inside) == 3 and inside[1] == "styleframes"):
+            return "core"
+        if inside[0] == "shots3d" and len(inside) == 2 and name.endswith(".json"):
+            return "core"
+    return None
+
+
+def episode_ids(args):
+    """Episode ids (ep01, q01t03) of plan --episode values (an id or an episode folder name)."""
+    out = set()
+    for v in args or []:
+        v = os.path.basename(v.rstrip("/\\"))
+        if RE_MEDIA_EP.match(v):
+            out.add(v)
+        elif episode_id.parse_dir(v):
+            out.add(episode_id.parse_dir(v)[0])
+        else:
+            raise SyncError(f"--episode {v!r}: expected an episode id (ep01, q01t03) or folder (q01-t03-<slug>)")
+    return out
+
+
+def episode_of_key(key):
+    """Episode id of a key inside an episode folder or media folder, else None."""
+    p = packmod.project_of(key)
+    if not p:
+        return None
+    head = p[2].split("/")[0]
+    if p[0] == "out":
+        return head if RE_MEDIA_EP.match(head) else None
+    d = episode_id.parse_dir(head) if RE_EP_DIR.match(head) else None
+    return d[0] if d else None
+
+
+def top_group(key):
+    """Short group of a key for summaries: <episode folder>/<sub folder>, characters/<c>, out/<id>/<sub>..."""
+    p = packmod.project_of(key)
+    if not p:
+        return key
+    parts = p[2].split("/")
+    n = 2 if len(parts) > 2 else 1
+    return ("out/" if p[0] == "out" else "") + "/".join(parts[:n])
+
+
+def pushed_log(project_dir):
+    """{key: (UTC ISO, Drive ID)} of the last .pushed.log line of each file."""
+    out = {}
+    for line in (read_text(os.path.join(project_dir, PUSHED_LOG)) or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            out[" ".join(parts[1:-1])] = (parts[0], parts[-1])
+    return out
 
 
 def unsaved_text(u):
@@ -691,6 +834,55 @@ def entry(man, key, full, folder, h, status, stamp, sheet=False):
             "archive": archive, "notes": []}
 
 
+def pack_candidates(pd, man, packs, include_out):
+    """(zip candidates, unmapped) for the packs of out/<project>/_packs/: a pack of a projects/<p>/ folder and an
+    asset pack are planned always, a pack of an out/<p>/ folder only with --include-out (like its files)."""
+    cands, unmapped = [], []
+    for pk in packs:
+        if pk.kind == "dir" and str(pk.source or "").startswith("out/") and not include_out:
+            continue
+        key = key_for(pd, pk.path)
+        if not pk.drive_folder:
+            unmapped.append({"local": key, "reason": "pack without drive_folder in _pack.json: make it again with "
+                                                     "drive_sync.py pack ... --drive-folder <logical path>"})
+            continue
+        cands.append((key, pk.path, pk.drive_folder, "pack", pk))
+    return cands, unmapped
+
+
+def pack_state(pk, pd, rules):
+    """{"stale": [keys changed or missing], "new": [keys in a dir pack's folder, not in it]} of one pack."""
+    root = lab_root(pd)
+    listed = pk.by_src()
+    stale = [k for k, f in sorted(listed.items())
+             if not os.path.isfile(os.path.join(root, k)) or sha256(os.path.join(root, k)) != f.get("sha256")]
+    new = []
+    if pk.kind == "dir" and pk.source:
+        folder = os.path.join(root, pk.source)
+        base = pk.source.rstrip("/")
+        for rel in walk(folder) if os.path.isdir(folder) else []:
+            key = base + "/" + rel
+            if key not in listed and not is_temp(key) and not packmod.ignored_by(packmod.inner_rel(key), rules):
+                new.append(key)
+    return {"stale": stale, "new": new}
+
+
+def mode_filter(candidates, unmapped, pd, mode, eids, n_packed):
+    """--state / --core: keep the candidates of that class (and of --episode); the rest is counted, not planned."""
+    wanted = ("state",) if mode == "state" else ("state", "core")
+    keep, left = [], []
+    for c in candidates:
+        key = key_for(pd, c[1])
+        ok = file_class(key) in wanted and (not eids or episode_of_key(key) in (None,) + tuple(eids))
+        (keep if ok else left).append(c if ok else key)
+    left += [u["local"] for u in unmapped]
+    by_top = {}
+    for k in left:
+        by_top[top_group(k)] = by_top.get(top_group(k), 0) + 1
+    return keep, {"mode": mode, "episodes": sorted(eids), "not_checked": len(left), "packed": n_packed,
+                  "not_checked_by_top": dict(sorted(by_top.items(), key=lambda kv: (-kv[1], kv[0])))}
+
+
 def build_plan(a):
     pd = project_dir_of(a.project)
     man = load_manifest(pd)
@@ -698,6 +890,10 @@ def build_plan(a):
     snap = read_snapshot(pd)
     has_snapshot = snap is not None
     pulled_at = (read_text(os.path.join(pd, PULLED_AT)) or "").strip() or None
+    mode = "core" if getattr(a, "core", False) else "state" if getattr(a, "state", False) else None
+    eids = episode_ids(getattr(a, "episode", None))
+    if eids and not mode:
+        raise SyncError("--episode narrows --state / --core: add one of them")
     warnings = []
     if not has_snapshot:
         warnings.append(f"no {SNAPSHOT}: every file counts as new. Right after a pull run "
@@ -708,34 +904,58 @@ def build_plan(a):
     if not folder_id(man, ARCHIVE):
         warnings.append(f"drive.folders has no ID for {ARCHIVE}: old versions cannot be archived")
 
+    rules = packmod.read_ignore(pd)
+    packs, pack_problems = packmod.read_packs(lab_root(pd), os.path.basename(pd))
+    warnings += [f"{p} (not counted as a pack)" for p in pack_problems]
+    dir_packs = [pk for pk in packs if pk.kind == "dir" and pk.source]
+    asset_files = {}
+    for pk in packs:
+        if pk.kind != "dir":
+            asset_files.update({f["src"]: f.get("sha256") for f in pk.files})
+
+    def packed(key, full):
+        """True when the file travels in a pack: under a dir pack's folder, or in an asset pack with the same hash.
+        State and core files (EPISODE.md, NOTES.md ...) are always single uploads."""
+        if file_class(key):
+            return False
+        if any(packmod.under(key, pk.source) for pk in dir_packs):
+            return True
+        return key in asset_files and sha256(full) == asset_files[key]
+
     candidates, unmapped, skipped = [], [], 0
     ignored_temp = []                    # pull/editor leftovers: listed once, never planned, never UNMAPPED
+    ignored_pat = []                     # .drivesyncignore / built-in patterns (*.blend1, __pycache__/, *.log ...)
+    n_packed = 0
     shot_media, bundled = [], {}         # (media folder, path inside it) of plates/clips; bundle members per folder
     roots = real_roots(pd, a.include_out)
     for rel in walk(pd):
+        full = os.path.join(pd, rel)
         if is_ledger_copy(rel):
             continue
         if is_temp(rel):
-            ignored_temp.append(key_for(pd, os.path.join(pd, rel)))
+            ignored_temp.append(key_for(pd, full))
             continue
-        if escapes(os.path.join(pd, rel), roots):
-            unmapped.append({"local": key_for(pd, os.path.join(pd, rel)), "reason": ESCAPE_REASON})
+        if packmod.ignored_by(rel, rules):
+            ignored_pat.append(key_for(pd, full))
+            continue
+        if packed(key_for(pd, full), full):
+            n_packed += 1
+            continue
+        if escapes(full, roots):
+            unmapped.append({"local": key_for(pd, full), "reason": ESCAPE_REASON})
             continue
         folder = map_project(rel)
         if folder is None:
-            unmapped.append({"local": key_for(pd, os.path.join(pd, rel)),
+            unmapped.append({"local": key_for(pd, full),
                              "reason": "no CONVENTIONS §11.3 mapping (move it under a mapped folder)"})
         else:
-            candidates.append((rel, os.path.join(pd, rel), folder, "project"))
+            candidates.append((rel, full, folder, "project", None))
     if a.include_out:
         for rel, full in out_files(a.include_out):
-            if is_ledger_copy(rel):
-                continue
+            if rel.split("/")[0] == packmod.PACK_SUBDIR or is_ledger_copy(rel):
+                continue                                 # zips of out/<project>/_packs/: planned as packs below
             if is_temp(rel):
                 ignored_temp.append(key_for(pd, full))
-                continue
-            if escapes(full, roots):
-                unmapped.append({"local": key_for(pd, full), "reason": ESCAPE_REASON})
                 continue
             media, _, inside = rel.partition("/")        # out/<project>/<media folder>/<inside>
             if inside.startswith(("plates/", "clips/")) and RE_SHOT_TAG.search(os.path.basename(inside)):
@@ -746,16 +966,50 @@ def build_plan(a):
                         bundled.setdefault(media, set()).update(z.namelist())
                 except (zipfile.BadZipFile, OSError):
                     pass                                 # unreadable bundle: its media count as not bundled
+            if packmod.ignored_by(rel, rules):
+                ignored_pat.append(key_for(pd, full))
+                continue
+            if packed(key_for(pd, full), full):
+                n_packed += 1
+                continue
+            if escapes(full, roots):
+                unmapped.append({"local": key_for(pd, full), "reason": ESCAPE_REASON})
+                continue
             folder, why = map_out(rel, pd, man, day)
             if folder:
-                candidates.append((rel, full, folder, "media"))
+                candidates.append((rel, full, folder, "media", None))
             elif why == "skip":
                 skipped += 1
             else:
                 unmapped.append({"local": key_for(pd, full), "reason": why})
+    elif mode:
+        # The ledger is a state file: --state / --core plan it even without --include-out (§11.6 push step 3).
+        od = os.path.join(lab_root(pd), "out", os.path.basename(pd))
+        for name in sorted(os.listdir(od)) if os.path.isdir(od) else []:
+            full = os.path.join(od, name, LEDGER)
+            if RE_MEDIA_EP.match(name) and os.path.isfile(full) and not escapes(full, roots):
+                folder, why = map_out(f"{name}/{LEDGER}", pd, man, day)
+                if folder:
+                    candidates.append((f"{name}/{LEDGER}", full, folder, "media", None))
+                else:
+                    unmapped.append({"local": key_for(pd, full), "reason": why})
+
+    pack_rows, filtered = [], None
+    if mode:
+        candidates, filtered = mode_filter(candidates, unmapped, pd, mode, eids, n_packed)
+        unmapped = []                    # counted in filtered["not_checked"]; a full plan lists them
+    else:
+        cands, bad = pack_candidates(pd, man, packs, a.include_out)
+        candidates += cands
+        unmapped += bad
+        for c in cands:
+            st = pack_state(c[4], pd, rules)
+            pack_rows.append({"zip": c[0], "path": os.path.abspath(c[1]), "kind": c[4].kind, "source": c[4].source,
+                              "drive_folder": c[4].drive_folder, "files": len(c[4].files), "stale": st["stale"],
+                              "new": st["new"], "status": "unchanged"})
 
     actions, sheet, counts = [], None, {"new": 0, "changed": 0, "unchanged": 0}
-    for rel, full, folder, origin in candidates:
+    for rel, full, folder, origin, pk in candidates:
         key, h = key_for(pd, full), sha256(full)
         old = snap.get(key)
         if old == h:
@@ -773,7 +1027,14 @@ def build_plan(a):
                             "not planned; restore it or add a new file")
             continue
         x = entry(man, key, full, folder, h, status, stamp)
-        if origin == "media" and rel.count("/") == 1 and os.path.basename(rel) == LEDGER:
+        if origin == "pack":
+            x["pack"] = {"kind": pk.kind, "source": pk.source, "files": len(pk.files)}
+            x["notes"].append(f"pack: {len(pk.files)} file(s) of {pk.source or 'approved asset'} in one upload "
+                              "(a new container restores them with drive_sync.py unpack)")
+            for r in pack_rows:
+                if r["zip"] == key:
+                    r["status"] = status
+        elif origin == "media" and rel.count("/") == 1 and os.path.basename(rel) == LEDGER:
             # The ledger of a media folder: other sessions may have pushed rows this copy lacks (§11.6 step 3).
             x["notes"].append(NOTE_LEDGER)
             x["pre"] = {"ledger_merge": {"into": key,        # paths from the repo root, like "local"
@@ -800,9 +1061,11 @@ def build_plan(a):
 
     present = {key_for(pd, c[1]) for c in candidates}
     project_prefix = key_for(pd, pd) + "/"
+    wanted = ("state",) if mode == "state" else ("state", "core")
     deleted = [k for k in sorted(snap) if k not in present and not ignored(k)
                and not is_temp(k) and not is_ledger_copy(k)
-               and (a.include_out or k.startswith(project_prefix))
+               and (a.include_out or k.startswith(project_prefix) or (mode and file_class(k) == "state"))
+               and (not mode or (file_class(k) in wanted and (not eids or episode_of_key(k) in (None,) + tuple(eids))))
                and not os.path.exists(os.path.join(lab_root(pd), k))]
 
     to_create, seen = [], set()
@@ -812,10 +1075,11 @@ def build_plan(a):
                 seen.add(c["path"])
                 to_create.append(c)
     to_create.sort(key=lambda c: (c["path"].count("/"), c["path"]))
-    unsaved = unsaved_media(pd, a.include_out, snap if has_snapshot else None)
+    unsaved = unsaved_media(pd, a.include_out, snap if has_snapshot else None, packs=packs)
     unsaved["include_out"] = bool(a.include_out)
     if any(c["parent_path"] == "(project root)" and not c["parent_id"] for c in to_create):
         warnings.append("drive.root has no ID in PROJECT.md: top-level folders cannot be created")
+    stale = [r for r in pack_rows if r["kind"] == "dir" and (r["stale"] or r["new"])]
     return {
         "project": man["project"], "project_dir": pd, "drive_name": man["name"], "drive_root": man["root"],
         "archive_time_utc": stamp, "date_folder": day,
@@ -823,10 +1087,12 @@ def build_plan(a):
         "pulled_at": pulled_at, "pushed_ids": pushed_ids(pd),
         "create_folders": to_create, "actions": actions, "sheet": sheet, "deleted": deleted,
         "unmapped": unmapped, "skipped_media": skipped, "warnings": warnings,
-        "ignored_temp": sorted(ignored_temp),
+        "ignored_temp": sorted(ignored_temp), "ignored_patterns": sorted(ignored_pat),
         "unbundled_media": sum(1 for media, inside in shot_media if inside not in bundled.get(media, ())),
-        "unsaved_media": unsaved,
-        "counts": dict(counts, unmapped=len(unmapped), deleted=len(deleted), folders_to_create=len(to_create)),
+        "unsaved_media": unsaved, "packs": pack_rows, "stale_packs": [r["zip"] for r in stale],
+        "filtered": filtered,
+        "counts": dict(counts, unmapped=len(unmapped), deleted=len(deleted), folders_to_create=len(to_create),
+                       packed=n_packed, ignored_patterns=len(ignored_pat), stale_packs=len(stale)),
     }
 
 
@@ -895,6 +1161,40 @@ def unsaved_banner(plan, project_arg):
 
 
 LIST_UNSAVED = 10
+LIST_IGNORED = 20                 # names of pattern-ignored files shown in the text plan
+UNMAPPED_GROUP = 5                # more UNMAPPED files than this under one folder: one line for the folder
+
+
+def stale_banner(plan, project_arg):
+    out = []
+    for r in plan["packs"]:
+        if r["kind"] == "dir" and (r["stale"] or r["new"]):
+            src = r["source"] or ""
+            folder = src.split("/", 2)[2] if src.startswith("projects/") else src
+            out.append(f"!!! STALE PACK {r['zip']}: {len(r['stale'])} changed, {len(r['new'])} new file(s) – run "
+                       f"python3 tools/drive_sync.py pack {project_arg} --dir {folder} again")
+    return out
+
+
+def unmapped_lines(plan, project_arg):
+    """UNMAPPED lines, one per folder when a folder holds many, with a pack / .drivesyncignore suggestion for a top
+    folder of the working copy that has no §11.3 mapping (demo-*/, test renders...)."""
+    groups = {}
+    for u in plan["unmapped"]:
+        p = packmod.project_of(u["local"])
+        top = "/".join(u["local"].split("/")[:3]) if p and "/" in p[2] else None
+        groups.setdefault((top, u["reason"]), []).append(u["local"])
+    out = []
+    for (top, reason), keys in groups.items():
+        if top and len(keys) > UNMAPPED_GROUP:
+            out.append(f"UNMAPPED {top}/ ({len(keys)} files): {reason}")
+        else:
+            out += [f"UNMAPPED {k}: {reason}" for k in keys]
+        if top and top.startswith("projects/") and reason.startswith("no CONVENTIONS"):
+            name = top.split("/", 2)[2]
+            out.append(f"  suggest: python3 tools/drive_sync.py pack {project_arg} --dir {name} --drive-folder "
+                       f"{ARCHIVE}/_packs   (or add `{name}/` to {project_arg.rstrip('/')}/{packmod.IGNORE_FILE})")
+    return out
 
 
 def print_plan(plan, project_arg):
@@ -902,10 +1202,18 @@ def print_plan(plan, project_arg):
     print(f"Plan  {rel(plan['project_dir'])} -> ClaudeFilmLab/{plan['drive_name']} (root {plan['drive_root']})")
     print(f"      snapshot {plan['snapshot']['entries']} file(s) · pulled at {plan['pulled_at'] or '?'} · "
           f"{len(plan['pushed_ids'])} upload(s) in .pushed.log · archive time {plan['archive_time_utc']} UTC")
+    f = plan.get("filtered")
+    if f:
+        print(f"      --{f['mode']}: only {'state' if f['mode'] == 'state' else 'state and core'} files"
+              + (f" of {', '.join(f['episodes'])}" if f["episodes"] else "")
+              + " (EPISODE, ASSETS, HANDOFF, CHARACTER, ledger...)")
     for w in plan["warnings"]:
         print(f"WARN  {w}")
     banner = unsaved_banner(plan, project_arg)
     for line in banner:
+        print(line)
+    stale = stale_banner(plan, project_arg)
+    for line in stale:
         print(line)
     if plan["create_folders"]:
         print(f"\nFolders to create first (create_file title=<name> mimeType={FOLDER_MIME} parentId=<parent>):")
@@ -916,6 +1224,10 @@ def print_plan(plan, project_arg):
     if plan["ignored_temp"]:
         print(f"\nignored temp files ({len(plan['ignored_temp'])}, never pushed; delete them when done): "
               + ", ".join(plan["ignored_temp"]))
+    ign = plan.get("ignored_patterns") or []
+    if ign:
+        print(f"\nignored by {packmod.IGNORE_FILE} / built-in patterns ({len(ign)}, never pushed): "
+              + ", ".join(ign[:LIST_IGNORED]) + (f" ... and {len(ign) - LIST_IGNORED} more" if len(ign) > LIST_IGNORED else ""))
     planned = plan["actions"] + ([plan["sheet"]] if plan["sheet"] else [])
     if any(x["status"] == "changed" for x in planned) and plan["pulled_at"]:
         print(f"\nBefore uploading a CHANGED file: its archive search_files result with modifiedTime after "
@@ -930,16 +1242,25 @@ def print_plan(plan, project_arg):
         print_entry(plan["sheet"], "[sheet]", project_arg, rel)
     for d in plan["deleted"]:
         print(f"\nDELETED locally (still on Drive): {d} – to retire it, move it to 99_LuuTru (§11.7)")
-    for u in plan["unmapped"]:
-        print(f"UNMAPPED {u['local']}: {u['reason']}")
+    for line in unmapped_lines(plan, project_arg):
+        print(line)
     if banner:
         print()
         print(banner[0])
+    for line in stale:
+        print(line)
     k = plan["counts"]
     print(f"\nSummary: {k['new']} new, {k['changed']} changed, {k['unchanged']} unchanged, "
           f"{k['folders_to_create']} folder(s) to create, {k['unmapped']} unmapped, {k['deleted']} deleted locally"
           + (", TienDo_SanXuat changed" if plan["sheet"] else "")
+          + (f", {k['packed']} file(s) in packs" if k.get("packed") else "")
+          + (f", {k['stale_packs']} stale pack(s)" if k.get("stale_packs") else "")
           + (f", {plan['skipped_media']} media file(s) not pushed (plates/clips go in bundles)" if plan["skipped_media"] else ""))
+    if f:
+        tops = ", ".join(f"{t} {n}" for t, n in list(f["not_checked_by_top"].items())[:8])
+        print(f"--{f['mode']}: {f['not_checked']} other file(s) not checked" + (f" ({tops})" if tops else "")
+              + f": pack working folders (python3 tools/drive_sync.py pack {project_arg} --dir <folder>) or run plan "
+              f"without --{f['mode']}")
     if not plan["actions"] and not plan["sheet"]:
         if plan["unbundled_media"]:
             print(f"Nothing to push (text). {plan['unbundled_media']} plate/clip file(s) are in no bundle: they exist "
@@ -956,7 +1277,7 @@ def cmd_plan(a):
         print(json.dumps(plan, ensure_ascii=False, indent=2))
     else:
         print_plan(plan, a.project)
-    return 1 if plan["create_folders"] or plan["unmapped"] else 0
+    return 1 if plan["create_folders"] or plan["unmapped"] or plan["stale_packs"] else 0
 
 
 def cmd_record(a):
@@ -990,6 +1311,178 @@ def cmd_record(a):
     if not shas:
         print("note      recorded the file's hash as it is now; pass --sha256 <hex> as the plan prints it, so that "
               "an edit made after the upload stays to push")
+    return 0
+
+
+# --- pack / unpack: one zip per working folder (#85, tools/packs.py) ---------------------------------------------
+
+def folder_arg(pd, arg):
+    """(key, absolute path) of a --dir folder: relative to the project folder, projects/<p>/... | out/<p>/... from the
+    repo root, or absolute; SyncError when it is not a folder of this project."""
+    p = arg.replace("\\", "/").rstrip("/")
+    if os.path.isabs(p):
+        full = p
+    elif p.startswith(("projects/", "out/")):
+        full = os.path.join(lab_root(pd), p)
+    else:
+        full = os.path.join(pd, p)
+    full = os.path.normpath(full)
+    if not os.path.isdir(full):
+        raise SyncError(f"--dir {arg}: no such folder")
+    key = key_for(pd, full)
+    if key in (key_for(pd, pd), out_prefix(pd).rstrip("/")):
+        raise SyncError(f"--dir {arg}: the whole working copy is never one pack: pack its working folders")
+    own = (key_for(pd, pd) + "/", out_prefix(pd))
+    if not key.startswith(own) or escapes(full, real_roots(pd)):
+        raise SyncError(f"--dir {arg}: not a folder of this project (expected a folder under {own[0]} or {own[1]})")
+    if ignored(key + "/x") or key.split("/")[2] == packmod.PACK_SUBDIR:
+        raise SyncError(f"--dir {arg}: dot folders, __pycache__ and {packmod.PACK_SUBDIR}/ are never packed")
+    return key, full
+
+
+def pack_members(pd, key, full, rules):
+    """([(name in zip, abs path, key)], ignored count, [state/core keys inside]) of a folder."""
+    members, n_ign, held = [], 0, []
+    for rel in walk(full):
+        k = key + "/" + rel
+        if is_temp(k) or is_ledger_copy(k) or packmod.ignored_by(packmod.inner_rel(k), rules):
+            n_ign += 1
+            continue
+        if escapes(os.path.join(full, rel), real_roots(pd)):
+            raise SyncError(f"{k}: {ESCAPE_REASON}")
+        if file_class(k):
+            held.append(k)
+        members.append((rel, os.path.join(full, rel), k))
+    return members, n_ign, held
+
+
+def cmd_pack(a):
+    pd = project_dir_of(a.project)
+    man = load_manifest(pd)
+    rules = packmod.read_ignore(pd)
+    packs, _problems = packmod.read_packs(lab_root(pd), os.path.basename(pd))
+    others = [pk for pk in packs if pk.kind == "dir" and pk.source]
+
+    def one_episode_dir(eid):
+        eps = episode_dirs(pd, man, eid)
+        return eps[0] if len(eps) == 1 else None
+    jobs = []
+    for arg in a.dir:
+        key, full = folder_arg(pd, arg)
+        for pk in others:
+            if pk.source != key and (packmod.under(key, pk.source) or packmod.under(pk.source, key)):
+                raise SyncError(f"--dir {arg}: overlaps the pack {os.path.basename(pk.path)} of {pk.source}: "
+                                "one folder belongs to one pack")
+        members, n_ign, held = pack_members(pd, key, full, rules)
+        if held:
+            raise SyncError(f"--dir {arg}: holds state/core files that stay single uploads ({', '.join(held[:5])}"
+                            + (f" and {len(held) - 5} more" if len(held) > 5 else "")
+                            + "): pack its working sub-folders instead (film3d-blender/, wip/ ...)")
+        if not members:
+            raise SyncError(f"--dir {arg}: nothing to pack ({n_ign} ignored file(s))")
+        drive = (a.drive_folder or "").strip("/") or packmod.default_drive_folder(key, one_episode_dir)
+        if not drive:
+            raise SyncError(f"--dir {arg}: no default Drive folder for {key} (CONVENTIONS §11.6 Gói thư mục làm việc): "
+                            f"give --drive-folder <logical path>, e.g. {ARCHIVE}/_packs")
+        jobs.append((key, full, members, n_ign, drive))
+    names = [packmod.pack_name(k) for k, *_ in jobs]
+    if len(set(names)) != len(names):
+        raise SyncError("the same folder is given twice")
+    out = []
+    for (key, full, members, n_ign, drive), name in zip(jobs, names):
+        zpath = os.path.join(packmod.pack_dir(lab_root(pd), os.path.basename(pd)), name)
+        size = sum(os.path.getsize(m[1]) for m in members)
+        big = [m[2] for m in members if os.path.getsize(m[1]) >= packmod.BIG_MEMBER]
+        row = {"zip": key_for(pd, zpath), "path": os.path.abspath(zpath), "source": key, "files": len(members),
+               "ignored": n_ign, "bytes_in": size, "drive_folder": drive, "folder_id": folder_id(man, drive),
+               "missing": [] if folder_id(man, drive) else missing_chain(man, drive), "big": big}
+        if not a.dry_run:
+            packmod.write_pack(zpath, members, {"kind": "dir", "source": key, "drive_folder": drive,
+                                                "ignored": n_ign})
+            row["bytes"], row["sha256"] = os.path.getsize(zpath), sha256(zpath)
+        out.append(row)
+    if a.json:
+        print(json.dumps({"dry_run": a.dry_run, "packs": out}, ensure_ascii=False, indent=2))
+        return 0
+    for r in out:
+        print(f"pack    {r['zip']}" + ("   (dry run: not written)" if a.dry_run else ""))
+        print(f"  from     {r['source']}/ · {r['files']} file(s), {r['ignored']} ignored · {r['bytes_in'] / 1e6:.1f} MB in")
+        if r["folder_id"]:
+            print(f"  folder   {r['drive_folder']} = {r['folder_id']}")
+        else:
+            first = r["missing"][0]
+            print(f"  folder   {r['drive_folder']} = MISSING – create folder {first['path']} under "
+                  f"{first['parent_id'] or first['parent_path'] + ' (also missing)'} first")
+        for b in r["big"]:
+            print(f"  WARN     {b}: 1 GiB or more – slow through the connector; leave it out (.drivesyncignore) "
+                  "if it can be made again")
+        if not a.dry_run:
+            print(f"  size     {r['bytes']} bytes ({r['bytes'] / 1e6:.2f} MB)")
+            print(f"  drive    sha256:{r['sha256']}:{r['path']}")
+    if not a.dry_run:
+        print(f"next    python3 tools/drive_sync.py plan {a.project}"
+              + (" --include-out out/<project>" if any(r["source"].startswith("out/") for r in out) else "")
+              + "  (each pack is one upload; its files are no longer listed one by one)")
+    return 0
+
+
+def cmd_unpack(a):
+    pd = project_dir_of(a.project)
+    project = os.path.basename(pd)
+    zpath = a.zip if os.path.isabs(a.zip) or os.path.exists(a.zip) else os.path.join(lab_root(pd), a.zip)
+    if not os.path.isfile(zpath):
+        raise SyncError(f"{a.zip}: file not found")
+    try:
+        man = packmod.read_manifest(zpath)
+    except packmod.PackError as e:
+        raise SyncError(str(e))
+    root = lab_root(pd)
+    todo, same, clash = [], [], []
+    with zipfile.ZipFile(zpath) as z:
+        names = set(z.namelist())
+        for f in man["files"]:
+            src, arc = f.get("src"), f.get("path")
+            if not packmod.safe_member_key(src, project) or ignored(src):
+                raise SyncError(f"{os.path.basename(zpath)}: member {src!r} would leave projects/{project}/ and "
+                                f"out/{project}/ (refused, nothing written)")
+            if arc not in names:
+                raise SyncError(f"{os.path.basename(zpath)}: {arc} is in {packmod.MANIFEST} but not in the zip")
+            data = z.read(arc)
+            if hashlib.sha256(data).hexdigest() != f.get("sha256"):
+                raise SyncError(f"{os.path.basename(zpath)}: {arc} does not match its sha256 in {packmod.MANIFEST} "
+                                "(damaged download?): nothing written")
+            dest = os.path.join(root, src)
+            if escapes(dest, real_roots(pd)):
+                raise SyncError(f"{src}: resolves outside the project (symlink?): nothing written")
+            if os.path.isfile(dest):
+                if sha256(dest) == f["sha256"]:
+                    same.append(src)
+                    continue
+                clash.append(src)
+            todo.append((src, dest, data, f["sha256"]))
+    if clash and not a.force:
+        for k in clash[:20]:
+            print(f"  {k}", file=sys.stderr)
+        print(f"{len(clash)} local file(s) differ from the pack: push or move them first, or --force overwrites. "
+              "Nothing was written.", file=sys.stderr)
+        return 1
+    if a.dry_run:
+        print(f"unpack  {os.path.basename(zpath)} (dry run): {len(todo)} to write, {len(same)} identical"
+              + (f", {len(clash)} differ (--force)" if clash else ""))
+        return 0
+    for _src, dest, data, _h in todo:
+        write_bytes_atomic(dest, data)
+    with locked_state(pd) as st:
+        st.save = st.existed
+        if st.existed:
+            st.snap.update({src: h for src, _d, _data, h in todo})
+            st.snap.update({src: sha256(os.path.join(root, src)) for src in same})
+            zkey = key_for(pd, zpath)
+            if zkey.startswith((key_for(pd, pd) + "/", out_prefix(pd))):
+                st.snap[zkey] = sha256(zpath)
+    print(f"unpack  {os.path.basename(zpath)}: {len(todo)} file(s) written, {len(same)} identical"
+          + (f" ({len(clash)} overwritten, --force)" if clash else "")
+          + ("; marked pulled" if st.existed else f"; no {SNAPSHOT} yet (snapshot after the pull)"))
     return 0
 
 
@@ -1386,6 +1879,30 @@ class SaveGroup(argparse.Action):
         ns.jobs = jobs
 
 
+MTIME_SLACK = 2.0               # seconds: file systems and Drive round times differently
+
+
+def newer_local(j, cur, st, pulled_epoch, pushed):
+    """Why the Drive copy must not replace the local file (#103: a local session keeps newer work than Drive), or
+    None. j: the --id group (modified_at = Drive modifiedTime, epoch); cur: the local file's sha256."""
+    key, m = j["key"], j.get("modified_at")
+    if m is not None:
+        local = os.path.getmtime(j["full"])
+        if m < local - MTIME_SLACK:
+            return (f"local copy is newer than the Drive file (local {utc_iso(datetime.datetime.fromtimestamp(local, datetime.timezone.utc))}"
+                    f" > Drive {j['modified']}): push it first (plan --state), or --force")
+        if pulled_epoch is not None and m <= pulled_epoch:
+            return (f"Drive file not modified since the last pull (.pulled.at "
+                    f"{utc_iso(datetime.datetime.fromtimestamp(pulled_epoch, datetime.timezone.utc))}): the local copy "
+                    "is the source")
+        return None
+    if key in pushed and pushed[key][1] != j["id"] and st.existed and st.snap.get(key) == cur:
+        ts, fid = pushed[key]
+        return (f"this file was pushed from here as {fid} at {ts}; {j['id']} may be an older copy: pass --modified "
+                "<modifiedTime> (newer copies are accepted) or --force")
+    return None
+
+
 def cmd_save(a):
     jobs = a.jobs or []
     if not jobs:
@@ -1409,6 +1926,11 @@ def cmd_save(a):
             j["from_file"] = src
         if j.get("size") is not None and j["size"] < 0:
             raise SyncError(f"--size {j['size']}: expected Drive's fileSize in bytes")
+        if j.get("modified") is not None:
+            j["modified_at"] = iso_epoch(j["modified"])
+            if j["modified_at"] is None:
+                raise SyncError(f"--modified {j['modified']!r}: expected the modifiedTime search_files printed "
+                                "(RFC 3339, e.g. 2026-11-27T10:15:00.000Z)")
         j["key"], j["full"] = save_target(pd, j["to"])
         if j["key"] in targets:
             raise SyncError(f"--to {j['to']}: given twice")
@@ -1447,6 +1969,8 @@ def cmd_save(a):
         os.makedirs(pd)                              # the very first pull of a container (PROJECT.md)
         print(f"created   {os.path.relpath(pd)}/")
     refused, notes = [], []
+    pulled_epoch = iso_epoch((read_text(os.path.join(pd, PULLED_AT)) or "").strip())
+    pushed = pushed_log(pd)
     with locked_state(pd) as st:
         st.save = st.existed                         # no snapshot yet: `snapshot` runs after the first pull
         for j in jobs:
@@ -1454,10 +1978,14 @@ def cmd_save(a):
             if not (j["track"] and os.path.isfile(j["full"])) or a.force:
                 continue
             cur = sha256(j["full"])
-            if cur == j["sha"] or (st.existed and st.snap.get(j["key"]) == cur):
-                continue                             # same bytes, or untouched since the last pull/push
-            why = ("no snapshot yet: cannot tell a pulled file from local work" if not st.existed else
-                   "not in the snapshot: made locally" if j["key"] not in st.snap else "local changes not pushed yet")
+            if cur == j["sha"]:
+                continue                             # same bytes
+            why = newer_local(j, cur, st, pulled_epoch, pushed)
+            if why is None and st.existed and st.snap.get(j["key"]) == cur:
+                continue                             # untouched since the last pull/push, Drive copy not older
+            why = why or ("no snapshot yet: cannot tell a pulled file from local work" if not st.existed else
+                          "not in the snapshot: made locally" if j["key"] not in st.snap else
+                          "local changes not pushed yet")
             refused.append(f"{j['key']}: {why}")
         if refused:
             st.save = False
@@ -1496,6 +2024,7 @@ def cmd_save(a):
 
 
 def main(argv=None):
+    utf8_stdio()
     p = argparse.ArgumentParser(prog="drive_sync.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("save", help="after download_file_content: write the file from the session transcript, mark it pulled")
@@ -1504,6 +2033,9 @@ def main(argv=None):
     s.add_argument("--to", action=SaveGroup, metavar="PATH",
                    help="where to write it: relative to the project folder, or projects/<p>/... | out/<p>/...")
     s.add_argument("--size", action=SaveGroup, type=int, metavar="BYTES", help="Drive fileSize: the decoded size must match")
+    s.add_argument("--modified", action=SaveGroup, metavar="RFC3339",
+                   help="Drive modifiedTime of that file (search_files): refused when the local copy is newer or Drive "
+                        "did not change since .pulled.at")
     s.add_argument("--from-file", action=SaveGroup, metavar="BLOB",
                    help="the file the connector saved (`Binary content ... saved to <file>`): copy it, no transcript "
                         "search; needs --size")
@@ -1527,16 +2059,37 @@ def main(argv=None):
     s.add_argument("--json", action="store_true", help="emit the plan as JSON")
     s.add_argument("--now", metavar="YYYYMMDD-HHMM", help="UTC time for archive names (default: now)")
     s.add_argument("--date", metavar="YYYY-MM-DD", help="04_SanXuat/<date>/ folder for drafts (default: today UTC)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--state", action="store_true",
+                   help="only the state files (EPISODE, ASSETS, HANDOFF, CHARACTER, LOCATION, budget, prompts, shots, "
+                        "ledger...): the push before a session stops")
+    g.add_argument("--core", action="store_true", help="--state plus the core documents (script, CAMERA-BIBLE, "
+                                                       "STYLE-FRAMES, review/*.md ...)")
+    s.add_argument("--episode", action="append", metavar="ID|FOLDER",
+                   help="with --state/--core: only this episode's files (ep01, q01t03 or the folder name); repeatable")
     s = sub.add_parser("record", help="after a successful create_file: update the snapshot line, log the new ID")
     s.add_argument("project")
     s.add_argument("--uploaded", action="append", required=True, metavar="PATH")
     s.add_argument("--id", action="append", required=True, metavar="NEW_DRIVE_FILE_ID")
     s.add_argument("--sha256", action="append", metavar="HEX",
                    help="hash that was uploaded (the plan prints it), one per --uploaded: a later edit stays CHANGED")
+    s = sub.add_parser("pack", help="zip working folders (one upload each) into out/<project>/_packs/")
+    s.add_argument("project")
+    s.add_argument("--dir", action="append", required=True, metavar="FOLDER",
+                   help="folder to pack: relative to the project folder, or projects/<p>/... | out/<p>/...; repeatable")
+    s.add_argument("--drive-folder", metavar="LOGICAL",
+                   help="Drive folder of the zip (logical path, e.g. 99_LuuTru/_packs); default from the folder")
+    s.add_argument("--dry-run", action="store_true", help="list what would be packed, write nothing")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("unpack", help="restore the files of a pack (a new container, after downloading the zip)")
+    s.add_argument("project")
+    s.add_argument("zip", help="the pack zip (out/<project>/_packs/<name>.zip)")
+    s.add_argument("--dry-run", action="store_true", help="check and count, write nothing")
+    s.add_argument("--force", action="store_true", help="overwrite local files that differ from the pack")
     a = p.parse_args(argv)
     try:
         return {"save": cmd_save, "snapshot": cmd_snapshot, "pulled": cmd_pulled, "plan": cmd_plan,
-                "record": cmd_record}[a.cmd](a)
+                "record": cmd_record, "pack": cmd_pack, "unpack": cmd_unpack}[a.cmd](a)
     except SyncError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

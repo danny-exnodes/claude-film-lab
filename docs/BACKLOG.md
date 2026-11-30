@@ -96,7 +96,7 @@ Sinh từ báo cáo của đội agent (11 lượt kiểm toán, 10 gói triển
 
 ### episode-status
 - tools/status.py read_budget / shots_section: an empty budget.yaml loads as 'no caps' with no note and passes the G1 line `budget.yaml present and loadable (ok)`; an empty shots.csv gives an empty SHOTS section with no note. Both mirror what ark.load_budget accepts today and the spec does not ask for more; the other package that makes load_budget stricter will turn the first into a note. Not fixed.
-- tools/status.py:552 print: with PYTHONIOENCODING=ascii the Vietnamese stage name raises UnicodeEncodeError (traceback). LANG=C / LC_ALL=C works (Python coerces to UTF-8). Contrived and shared by the other tools; not fixed.
+- ~~tools/status.py:552 print: with PYTHONIOENCODING=ascii the Vietnamese stage name raises UnicodeEncodeError (traceback).~~ Đã sửa (#103): `tools/textio.py` `utf8_stdio()` ở đầu `main()` của status, check_episode, drive_sync, bundle, styleframes, rename_episode, ark; test `tests/test_textio.py`.
 
 ### seedance-clip-layer
 - tools/layers/matte_seq.py main loop (around line 296-303): when a frame fails mid-run (unreadable, or a size different from the first frame) the frames keyed so far stay in OUT_DIR and with --overwrite the previous keyed set is already deleted; the rerun then needs --overwrite. Keyed frames are derived data (the paid .mp4 and raw/ are never touched), so I left it; the message now says so.

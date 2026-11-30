@@ -483,8 +483,7 @@
     for (const c of fs.chars) sh.push([c.J.rootPos[0], c.J.rootPos[2], c.J.ch.proportions.body_w * 0.7, 0.3]);
     S.ground.uniforms.uShadow.value.forEach((v, i) => (sh[i] ? v.set(...sh[i]) : v.set(0, 0, 1, 0)));
     const r = L3.renderer(THREE, fs.W, fs.H, false);
-    r.render(S.scene, cam);
-    g.drawImage(r.domElement, 0, 0, fs.W, fs.H);
+    L3.present(r, S.scene, cam, fs, g);
     T.inkPaper(g, fs, pal, o);
   };
 

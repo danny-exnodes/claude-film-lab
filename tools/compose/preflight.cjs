@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-// Preflight of a plates film (film-compose-shot) under node, before any render: free, no browser, writes nothing.
+// Preflight of a film (film-compose-shot) under node, before any render: free, no browser, writes nothing.
 //
 //   node tools/compose/preflight.cjs <film>/film.html [--fps 12]      (or: python3 tools/compose/inline.py <film.html> --preflight)
 //
 // It evaluates the COMPOSE kit embedded in film.html (the block inline.py writes, with its anchors) against a fake
 // canvas and a fake Image whose size is read from each plate file's header (PNG, JPEG), then the FILM section of the
 // page (unknown helpers of cinecode's template are inert stubs), runs COMPOSE.preflight.plates on PLATES, the film's own
-// loadPlates(), and COMPOSE.preflight.run over SCENES (tools/compose/preflight.js). Prints ERROR / WARN lines and one
-// summary line; exit 1 when there is an ERROR, 0 otherwise, 2 when the page cannot be read at all.
+// loadPlates(), and COMPOSE.preflight.run over SCENES (tools/compose/preflight.js). A `method: code` film (its FILM
+// section has loadToon and no PLATES, inline.py --toon) is run with { toon: true }: no plates, loadToon is not called
+// (no three.js), every TOON.render only computes the frame state (camera, keys, focus) of its shot.
+// Prints ERROR / WARN lines and one summary line; exit 1 when there is an ERROR, 0 otherwise, 2 when the page cannot be
+// read at all.
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -133,30 +136,39 @@ function main(argv) {
   if (f0 < 0 || f1 < f0) die(`${file}: FILM section markers not found (not a cinecode Quick film?)`);
   const filmSrc = html.slice(f0, f1);
   const seed = Number((html.match(/SEED = \+q\.get\('seed'\) \|\| (\d+)/) || [])[1]) || 7;
-  const provided = { COMPOSE: C, SEED: seed, W: 1920, H: 1080, S: { W: 1920, H: 1080, u: 1080 }, location: { search: '' },
+  const provided = { COMPOSE: C, TOON: env.window.TOON, SEED: seed, W: 1920, H: 1080, S: { W: 1920, H: 1080, u: 1080 }, location: { search: '' },
                      console: env.quiet, window: env.window, document: env.window.document, Image: FakeImage };
   const scope = new Proxy(provided, {
     has: (t, k) => typeof k === 'string' && (k in t || !(k in globalThis)),
     get: (t, k) => (k === Symbol.unscopables ? undefined : k in t ? t[k] : STUB),
     set: (t, k, v) => { t[k] = v; return true; },
   });
+  const toon = /^(async )?function loadToon\b/m.test(filmSrc) && !/^const PLATES\b/m.test(filmSrc);
+  if (toon && !(env.window.TOON && env.window.TOON.frameState)) die(`${file}: a method: code film without the TOON kit in its compose-kit block (python3 tools/compose/inline.py ${file} --toon)`);
   let film;
   try {
-    film = new Function('__scope', `with (__scope) {\n${filmSrc}\nreturn { PLATES, SCENES, DURATION, loadPlates };\n}`)(scope);
+    film = new Function('__scope', `with (__scope) {\n${filmSrc}\nreturn { PLATES, SCENES, DURATION, loadPlates, loadToon };\n}`)(scope);
   } catch (err) { die(`the FILM section does not run: ${err.message}`); }
-  for (const k of ['PLATES', 'SCENES', 'DURATION', 'loadPlates']) {
-    if (film[k] === STUB) die(`the FILM section has no ${k} (a plates film: templates/plates-film-section.js; a method: code film is not checked here)`);
+  for (const k of toon ? ['SCENES', 'DURATION'] : ['PLATES', 'SCENES', 'DURATION', 'loadPlates']) {
+    if (film[k] === STUB) die(`the FILM section has no ${k} (a plates film: templates/plates-film-section.js; method: code: templates/toon-film-section.js)`);
   }
 
   const done = (frames) => {
     const lines = out.errors.concat(out.warnings);
     for (const l of lines) console.log(l);
-    console.log(`preflight: ${out.errors.length} error(s), ${out.warnings.length} warning(s); ${Object.keys(film.PLATES || {}).length} plate(s), ` +
+    const plates = toon ? 'method: code, 0 plate(s)' : `${Object.keys(film.PLATES || {}).length} plate(s)`;
+    console.log(`preflight: ${out.errors.length} error(s), ${out.warnings.length} warning(s); ${plates}, ` +
                 `${(film.SCENES || []).length} shot(s), ${frames} frame(s) drawn at ${fps} fps of film time`);
     process.exit(out.errors.length ? 1 : 0);
   };
   const add = (r) => { for (const x of r.errors) if (!out.errors.includes(x)) out.errors.push(x); for (const x of r.warnings) if (!out.warnings.includes(x)) out.warnings.push(x); };
 
+  if (toon) {                                     // no plates to load, no three.js: the frame states only
+    const r = C.preflight.run({ toon: true, scenes: film.SCENES, duration: film.DURATION, fps, canvas: env.makeCanvas(1920, 1080) });
+    add(r);
+    done(r.frames);
+    return;
+  }
   add(C.preflight.plates(film.PLATES, { exists }));
   Promise.resolve().then(() => film.loadPlates()).then(() => {
     const r = C.preflight.run({ scenes: film.SCENES, duration: film.DURATION, fps, canvas: env.makeCanvas(1920, 1080) });

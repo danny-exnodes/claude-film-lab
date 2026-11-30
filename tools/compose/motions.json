@@ -16,6 +16,8 @@
     "breath": {"module": "breath.js", "call": "PLATES.<id>.rig.breath", "needs": ["anchors point for the pivot (or bottom)"]},
     "parallax": {"module": "stage.js", "call": "COMPOSE.stage + PLATES.<id>.depth", "needs": []},
     "push-in": {"module": "stage.js", "call": "COMPOSE.camera({ zoom, toward, events })", "needs": ["anchors point subject"]},
+    "camera-keys": {"module": "keys.js", "call": "COMPOSE.camera(t, { keys: { zoom, lens, pan, toward, center, shake, focus, aperture } }): tracks [{ t, v, ease }] (linear, in, out, inOut, sine, hold, spline, bezier:[x1,y1,x2,y2]); dolly = keys.zoom (+ keys.pan), crane = keys.pan y, dolly-zoom = keys.zoom up + keys.lens down", "needs": []},
+    "rack-focus": {"module": "stage.js", "call": "COMPOSE.camera(t, { focus: <depth or plate id> | keys: { focus: [{ t, v: 'L3' }, { t, v: 'L4' }] }, aperture }): layers off the focus depth blur by aperture x |depth - focus|; method: code: TOON camera focus / move.keys.focus on the 3D looks (tools/toon/dof.js)", "needs": []},
     "walk-cycle": {"module": "toon/motion.js", "call": "TOON timeline clip { do: 'walk', t: [a, b], to: [x, z] } (feet never slide)", "needs": [], "engine": "toon"},
     "run-cycle": {"module": "toon/motion.js", "call": "TOON timeline clip { do: 'run', t: [a, b], to: [x, z] }", "needs": [], "engine": "toon"},
     "jump": {"module": "toon/motion.js", "call": "TOON timeline clip { do: 'jump', t: [a, b], height }", "needs": [], "engine": "toon"},

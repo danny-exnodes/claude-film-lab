@@ -8,7 +8,7 @@
 //   seed: 7,
 //   cast: [{ character: <character.json>, timeline: <motion.js timeline> }
 //          | { creature: <creature spec, creature.js>, timeline: <creature timeline> }],
-//   camera: <project.js camera spec>, env: <project.js props spec>, pal: { ... look colours }, opts: { ... look options },
+//   camera: <project.js camera spec: pos, target, fov, move | move.keys, focus, aperture>, env: <project.js props spec>, pal: { ... look colours }, opts: { ... look options },
 //   write: [{ text: '山海', t: [a, b], x: 0.86, y: 0.12, size: 0.09, vertical: true, color: '#1A1714', font }]
 // }                                               // write: brush-write, glyphs appear stroke-down one after another
 // Pure: the frame depends only on (SCENE, t). Character and props are memoised by value.
@@ -64,7 +64,7 @@
     const hold = Math.max(1, Math.round(scene.hold || look.hold || 1));
     const tp = hold > 1 ? Math.floor(t * fps / hold + 1e-6) * hold / fps : t;
     const cast = [], beasts = [];
-    let follow = null;
+    let follow = null, subject = null;
     (scene.cast || []).forEach((c, i) => {
       if (c.creature) {                    // a creature.js beast: { creature: <spec>, timeline }
         const cr = once('cr' + JSON.stringify(c.creature), () => T.creature(c.creature));
@@ -72,6 +72,7 @@
         const J = T.creatureJoints(cr, T.creaturePose(cr, tl, tp, s));
         beasts.push({ J, cr, tl, seed: s });
         follow = follow || J.rootPos;
+        subject = subject || J.center;
         return;
       }
       const ch = once('ch' + JSON.stringify(c.character || {}), () => T.character(c.character));
@@ -79,14 +80,21 @@
       const J = T.joints(ch, pose);
       cast.push(J);
       follow = follow || J.rootPos;
+      subject = subject || J.center;
     });
     if (beasts.length && !look.creatures) T.warn(`look '${scene.look}' does not draw creatures (ink-wash-3d, clay-3d, lowpoly-90s do)`);
     const cam = T.camera(Object.assign({ seed }, scene.camera), tp, follow);
     const P = T.projector(cam, W, H);
+    // focus (camera.focus / move.keys.focus): resolved at this frame; drawn by the 3D looks only (tools/toon/dof.js)
+    let focus = T.focusOf(cam, tp, subject);
+    if (focus && look.engine !== 'three') {
+      if (T.LOOKS[scene.look]) T.warn(`look '${scene.look}' draws no depth of field (focus is drawn by ${Object.keys(T.LOOKS).filter((k) => T.LOOKS[k].engine === 'three').join(', ')}): focus ignored`);
+      focus = null;
+    }
     const chars = cast.map((J) => ({ J, items: T.drawList(J, P, { hose: !!look.hose }) }));
     const props = once('pr' + seed + JSON.stringify(scene.env || {}), () => T.props(scene.env, seed));
     return { t, tp, W, H, P, chars, beasts, props, seed, pal: scene.pal || {}, opts: scene.opts || {}, envKey: scene.env || null,
-             look: scene.look };
+             look: scene.look, focus };
   };
 
   T.render = (g, W, H, scene, t) => {

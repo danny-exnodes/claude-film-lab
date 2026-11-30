@@ -6,6 +6,7 @@
   python3 tools/compose/inline.py --lint                                # check the kit itself (no film)
   python3 tools/compose/inline.py <film>/film.html --init --toon         # method: code (characters drawn in code)
   python3 tools/compose/inline.py <film>/film.html --preflight          # dry run before a render (node), writes nothing
+  python3 tools/compose/inline.py <film>/film.html --init --section <file.js> [--toon]   # another FILM section (a sample)
 
 --toon (method: code, .claude/skills/film-compose-shot/references/code-method.md): the TOON kit (tools/toon/*.js, in
 TOON_ORDER) is inlined after the COMPOSE kit, with TOON.THREE_URL = file://$FILM_THREE (default
@@ -41,11 +42,19 @@ Every argument is checked and every edit is made in memory first: an error is `F
 film.html nor STATE.md is changed. STATE.md is written after film.html. Both are written atomically (a temporary file
 in the same folder, then a rename) and keep their line endings (a CRLF file stays CRLF).
 
+--section <file.js> (with --init only): that FILM section goes in place of the examples instead of the plates (or,
+with --toon, the TOON) template, e.g. .claude/skills/film-compose-shot/templates/plates-keys-section.js (keyed camera
+and rack focus on the demo plates) or toon-keys-section.js (with --toon). Without --init it is refused (exit 1, nothing
+written).
+
 --preflight (tools/compose/preflight.cjs under node, a fake canvas; free, writes nothing): loads the kit embedded in
 film.html, its anchors, the plate files' sizes and the FILM section, then draws every SCENES shot at 12 frames a second
 of film time. ERROR lines (exit 1): unknown keys in PLATES, missing anchors, plate or seq frame files, a cover plate
 whose edge shows under the camera move, a figure over 25 % of the frame, a shot that throws, kit warnings that hold a
-rig still. WARN lines (exit 0): parameters outside the documented ranges, unknown keys in a call's options.
+rig still, key tracks (COMPOSE.keys) with a key outside the shot, a value that is not a number, an unknown ease or
+times that do not increase. WARN lines (exit 0): parameters outside the documented ranges, unknown keys in a call's
+options. A method: code film (FILM section with loadToon, no PLATES) is checked the same way without plates or
+three.js: each TOON frame's state (look, post, camera, move.keys, focus); a 2D look given a focus is a WARN.
 """
 import argparse
 import hashlib
@@ -65,13 +74,13 @@ TEMPLATE = REPO / ".claude" / "skills" / "film-compose-shot" / "templates" / "pl
 TOON_TEMPLATE = TEMPLATE.parent / "toon-film-section.js"
 TOON_DIR = HERE.parent / "toon"
 # tools/toon/*.js for method: code, inlined after ORDER with --toon (tests/js/toon.test.cjs loads the same list)
-TOON_ORDER = ["rig.js", "motion.js", "creature.js", "project.js", "look2d.js", "look3d.js", "ink3d.js", "post.js", "toon.js"]
+TOON_ORDER = ["rig.js", "motion.js", "creature.js", "project.js", "look2d.js", "look3d.js", "dof.js", "ink3d.js", "post.js", "toon.js"]
 TOON_MARK = "// ---- tools/toon/"
 THREE_DEFAULT = "/opt/film-lab/vendor/three/build/three.module.js"
 # cloth.js cuts its region out of the plate at load, so it comes after strip-warp.js and eyelid.js, which sample the
 # whole plate in their own prepare step.
 # figure.js draws through ink.js and takes the shot wind from cloth.js: both come before it.
-ORDER = ["core.js", "plates.js", "stage.js", "breath.js", "strip-warp.js", "foliage.js", "eyelid.js", "cloth.js",
+ORDER = ["core.js", "keys.js", "plates.js", "stage.js", "breath.js", "strip-warp.js", "foliage.js", "eyelid.js", "cloth.js",
          "pose.js", "ink.js", "figure.js", "mist.js", "embers.js", "glow.js", "smoke.js", "fire.js"]
 # Registered in ORDER and in motions.json ahead of their files: skipped while the file is not there. Any other file
 # of ORDER that is missing fails the run.
@@ -252,16 +261,28 @@ def main():
     ap.add_argument("--size", default="1920x1080", help="the page's default WxH (default 1920x1080)")
     ap.add_argument("--lint", action="store_true", help="only check the kit")
     ap.add_argument("--toon", action="store_true", help="method: code: inline the TOON kit (tools/toon/) too")
+    ap.add_argument("--section", help="with --init: this FILM section file instead of the template (a sample)")
     ap.add_argument("--preflight", action="store_true",
                     help="dry run of the film's shots under node (errors, warnings); writes nothing")
     a = ap.parse_args()
     if a.preflight:
         if not a.film:
             ap.error("--preflight needs film.html")
-        if a.init or a.anchors or a.lint or a.toon:
+        if a.init or a.anchors or a.lint or a.toon or a.section:
             ap.error("--preflight runs alone (it checks a film, it changes nothing)")
         preflight(a.film)
 
+    if a.section and not a.init:
+        fail("--section only goes with --init (it replaces cinecode's example scenes of a fresh film.html)")
+    section = None
+    if a.section:
+        try:
+            section = Path(a.section).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            fail(f"--section {a.section}: cannot be read ({getattr(e, 'strerror', None) or e})")
+        bad = lint("--section", section)
+        if bad:
+            fail("the --section file uses unseeded time or randomness (use COMPOSE.rng/noise, rng(), t):\n  " + "\n  ".join(bad))
     kit, errors, used, skipped = kit_source(toon=a.toon)
     toon_used = []
     if a.lint and (TOON_DIR / "toon.js").is_file():   # the TOON kit is linted too, and counted apart
@@ -309,8 +330,12 @@ def main():
         if i < 0 or j < 0:
             sys.exit("FAILED: film.html does not look like cinecode's Quick template (markers not found)")
         tpl = TOON_TEMPLATE if toon else TEMPLATE
-        html = html[:i] + tpl.read_text(encoding="utf-8").rstrip() + "\n\n" + html[j:]
-        notes.append(f"FILM section: {tpl.relative_to(REPO)} in place of the example scenes")
+        if section is not None:
+            html = html[:i] + section.rstrip() + "\n\n" + html[j:]
+            notes.append(f"FILM section: {a.section} in place of the example scenes")
+        else:
+            html = html[:i] + tpl.read_text(encoding="utf-8").rstrip() + "\n\n" + html[j:]
+            notes.append(f"FILM section: {tpl.relative_to(REPO)} in place of the example scenes")
         if LOOK_LINE in html:
             name = "toon" if toon else "plates"
             html = html.replace(LOOK_LINE, (TOON_LOOK if toon else PLATES_LOOK) + LOOK_LINE.replace("'cinematic-realistic';", f"'{name}';"))

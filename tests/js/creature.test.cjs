@@ -10,7 +10,7 @@ const path = require('node:path');
 const REPO = path.resolve(__dirname, '..', '..');
 const py = fs.readFileSync(path.join(REPO, 'tools', 'compose', 'inline.py'), 'utf8');
 const ORDER = py.match(/^TOON_ORDER = \[([^\]]+)\]/m)[1].split(',').map((s) => s.trim().replace(/^["']|["']$/g, ''));
-for (const f of ['tools/compose/core.js', ...ORDER.map((f) => 'tools/toon/' + f)]) {
+for (const f of ['tools/compose/core.js', 'tools/compose/keys.js', ...ORDER.map((f) => 'tools/toon/' + f)]) {
   (new Function(fs.readFileSync(path.join(REPO, f), 'utf8')))();
 }
 const T = globalThis.TOON;

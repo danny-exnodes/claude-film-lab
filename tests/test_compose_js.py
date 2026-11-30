@@ -1,4 +1,4 @@
-"""The COMPOSE kit's own tests (tests/js/compose.test.cjs, atmosphere.test.cjs, preflight.test.cjs) run under `node --test`. Free: no browser, no API.
+"""The COMPOSE kit's own tests (tests/js/compose.test.cjs, atmosphere.test.cjs, preflight.test.cjs, keys.test.cjs, camera.test.cjs) run under `node --test`. Free: no browser, no API.
 
 Skipped when node is not installed, so `python3 -m unittest discover -s tests` stays the one test command.
 """
@@ -21,6 +21,14 @@ class TestComposeKitJs(unittest.TestCase):
     def test_atmosphere_suite(self):
         """smoke.js, fire.js, foliage.js: the code-only atmosphere of the `layers` method."""
         self.node("atmosphere.test.cjs")
+
+    def test_keys_suite(self):
+        """COMPOSE.keys: hold, bezier, spline, bad input, check windows (keys.py: test_compose_keys.py)."""
+        self.node("keys.test.cjs")
+
+    def test_camera_suite(self):
+        """COMPOSE.camera keys, lens, rack focus; the legacy options pinned to kit v1.4.0; the keys sample section."""
+        self.node("camera.test.cjs")
 
     def test_preflight_suite(self):
         """COMPOSE.preflight: key lists, anchors needed by each rig, the dry run (the CLI: test_compose_preflight.py)."""

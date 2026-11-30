@@ -98,9 +98,10 @@ test('rack focus: plate ids or depths; blur = aperture x |d - focus| per layer, 
   const kit = await platesKit(), { C } = kit, { g, S } = kit.screen(960, 540);
   const focus = [{ t: 0, v: 'L3', ease: 'hold' }, { t: 2, v: 'L3', ease: 'inOut' }, { t: 3, v: 'L4', ease: 'hold' },
                  { t: 5, v: 'L4', ease: 'inOut' }, { t: 6, v: 'L1' }];
+  // what lands on the frame: a blurred layer is drawn sharp into a scratch canvas, which goes on the frame blurred
   const draw = (t) => kit.record(() => C.stage(g, S, C.camera(t, { keys: { focus }, aperture: 8 }), (st) => {
     st.plate('L1'); st.plate('L4'); st.plate('L3');
-  })).map((c) => c.filter);
+  })).filter((c) => c.on === 'screen').map((c) => c.filter);
   const k = 0.5;                                          // 960x540: half the stage
   assert.deepEqual(draw(1), [blur(8 * (1.3 - 0.12) * k), blur(8 * 0.3 * k), 'none']);
   assert.deepEqual(draw(4), [blur(8 * 0.88 * k), 'none', blur(8 * 0.3 * k)]);
@@ -115,11 +116,12 @@ test('rack focus: plate ids or depths; blur = aperture x |d - focus| per layer, 
     st.plate('L1', { filter: 'brightness(0.9)' });
     st.layer(1.05, (q) => q.drawImage({ label: 'y' }, 0, 0));
   }));
-  assert.deepEqual(calls.map((c) => c.filter), ['none', `${blur(8 * 0.88 * k)} brightness(0.9)`, 'none']);
+  assert.deepEqual(calls.filter((c) => c.on === 'screen').map((c) => c.filter), ['none', blur(8 * 0.88 * k), 'none']);
+  assert.deepEqual(calls.filter((c) => c.on !== 'screen').map((c) => c.filter), ['brightness(0.9)'], 'the plate filter, sharp, on the scratch');
   assert.deepEqual(C.warnings, []);
 });
 
-test('a rigged plate off focus is drawn once through its flat canvas (the rig strips are not blurred apart)', async () => {
+test('a rigged plate off focus goes on the frame in one blurred draw (the rig strips are not blurred apart)', async () => {
   const kit = loadKit({ sizeOf: () => [800, 1200] });
   const { C } = kit;
   C.ANCHORS = { 'l4.png': { tail_tl: [100, 100], tail_br: [300, 400], tail_root: [300, 250], tail_tip: [100, 250] } };
@@ -130,7 +132,7 @@ test('a rigged plate off focus is drawn once through its flat canvas (the rig st
   const soft = kit.record(() => C.stage(g, S, C.camera(1, { focus: 0.12 }), (st) => st.plate('L4')));
   assert.ok(sharp.filter((c) => c.on === 'screen').length > 1, 'in focus: body and strips straight onto the frame');
   const onScreen = soft.filter((c) => c.on === 'screen');
-  assert.equal(onScreen.length, 1, 'off focus: one drawImage of the flattened plate');
+  assert.equal(onScreen.length, 1, 'off focus: one drawImage of the layer, blurred');
   assert.match(onScreen[0].filter, /^blur\(/);
   assert.ok(soft.filter((c) => c.on !== 'screen').every((c) => c.filter === 'none'), 'the strips themselves are not blurred');
 });
@@ -167,4 +169,25 @@ test('the keys sample section: same draw log forward, in reverse and twice at on
   assert.notDeepEqual(filters(4), filters(7.9), 'and on to the far peaks');
   assert.deepEqual(kit.C.warnings, [], 'the sample draws without a kit warning');
   assert.equal(g.stack.length, 0, 'save/restore balanced');
+});
+
+test('blurred layers share one blur when blur and blend match; a sharp layer or a new blend flushes in order', async () => {
+  const kit = await platesKit(), { C } = kit, { g, S } = kit.screen(960, 540);
+  const sprite = { label: 'sprite' };
+  const calls = kit.record(() => C.stage(g, S, C.camera(0, { focus: 1 }), (st) => {
+    st.plate('L1');                                                    // 0.12: blurred
+    st.layer(0.12, (q) => q.drawImage(sprite, 0, 0));                  // same blur, same blend: same scratch
+    st.layer(0.12, (q) => { q.globalCompositeOperation = 'screen'; q.drawImage(sprite, 0, 0); });   // a new blend
+    st.plate('L4');                                                    // sharp: flushes first
+    st.layer(1.7, (q) => q.drawImage(sprite, 0, 0));                   // near: blurred, flushed at the end
+  }));
+  const screen = calls.filter((c) => c.on === 'screen').map((c) => [c.filter, c.comp]);
+  const b = (d) => `blur(${(8 * Math.abs(d - 1) * 0.5).toFixed(2)}px)`;
+  assert.deepEqual(screen, [[b(0.12), 'source-over'], [b(0.12), 'screen'], ['none', 'source-over'], [b(1.7), 'source-over']]);
+  const scratches = C.blurScratch.map((c) => c.label);
+  assert.equal(calls.filter((c) => scratches.includes(c.on) && scratches.includes(c.img)).length, 1, 'one merge of a scratch into the group');
+  // the scene's alpha (a fade) reaches the blurred layers through their scratch
+  const faded = kit.record(() => { g.globalAlpha = 0.5; C.stage(g, S, C.camera(0, { focus: 1 }), (st) => st.plate('L1')); g.globalAlpha = 1; });
+  assert.equal(faded.find((c) => c.on !== 'screen').alpha, 0.5, 'the plate goes onto its scratch at the scene alpha');
+  assert.equal(faded.filter((c) => c.on === 'screen')[0].alpha, 1);
 });

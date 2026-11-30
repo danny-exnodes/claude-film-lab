@@ -138,33 +138,87 @@
       const b = (fin(cam.aperture) ? cam.aperture : 8) * Math.abs(d - cam.focus);
       return b * k >= 0.3 ? b : 0;
     };
-    // st.layer(depth, draw, plateForCover?, { focus: false }?) draws in stage px through the camera at that depth;
-    // with a camera focus, everything drawn is blurred by st.blurAt(depth) (focus: false keeps the layer sharp).
-    st.layer = (d, draw, coverPlate, lo) => {
-      const zd = st.zoomAt(d), blur = lo && lo.focus === false ? 0 : st.blurAt(d);
+    // st.layer(depth, draw, plateForCover?, { focus: false }?) draws in stage px through the camera at that depth.
+    // With a camera focus, a layer off the focus depth is drawn sharp into a scratch canvas of the frame's size and
+    // that canvas is drawn once, blurred by st.blurAt(depth) (a canvas blur costs about the same for a whole frame
+    // as for one small sprite, so the blur is never set per draw). Consecutive layers with the same blur and the same
+    // composite operation share one scratch, so they cost one blur. focus: false keeps the layer sharp.
+    const zoomFor = (cover, d, blur) => {
+      const zd = st.zoomAt(d);
       let f = 1;
-      if (coverPlate) {
-        f = coverFactor(cam, d, zd, coverPlate, blur);
+      if (cover) {
+        f = coverFactor(cam, d, zd, cover, blur);
         // keyed per plate: one entry that keeps the worst zoom (fix: more overscan, or a smaller move)
-        if (f > 1.0005) C.warn(`plate ${coverPlate.id} shows its edge: up to +${((f - 1) * 100).toFixed(1)} % extra zoom`, 'edge:' + coverPlate.id, f);
+        if (f > 1.0005) C.warn(`plate ${cover.id} shows its edge: up to +${((f - 1) * 100).toFixed(1)} % extra zoom`, 'edge:' + cover.id, f);
       }
+      return zd * f;
+    };
+    const place = (q, d, z) => {
+      q.setTransform(...st.base);
+      q.translate(CX() + cam.sx, CY() + cam.sy);
+      if (cam.roll) q.rotate(cam.roll);
+      q.scale(z, z);
+      q.translate(-CX() - cam.x * d, -CY() - cam.y * d);
+    };
+    let pending = null;                          // { canvas, blur (device px, 2 decimals), op }
+    const scratch = (i) => {
+      const list = C.blurScratch = C.blurScratch || [];
+      if (!list[i] || list[i].width !== W || list[i].height !== H) list[i] = C.canvas(W, H);
+      return list[i];
+    };
+    const flush = () => {
+      if (!pending) return;
+      const p = pending;
+      pending = null;
       g.save();
-      g.setTransform(...st.base);
-      g.translate(CX() + cam.sx, CY() + cam.sy);
-      if (cam.roll) g.rotate(cam.roll);
-      g.scale(zd * f, zd * f);
-      g.translate(-CX() - cam.x * d, -CY() - cam.y * d);
-      if (blur) g.filter = `blur(${(blur * k).toFixed(2)}px)`;     // device px: a canvas filter ignores the transform
-      draw(g);
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = p.op;
+      g.filter = `blur(${p.blur}px)`;              // device px: a canvas filter ignores the transform
+      g.drawImage(p.canvas, 0, 0);
       g.restore();
     };
+    st.layer = (d, draw, coverPlate, lo) => {
+      const blur = lo && lo.focus === false ? 0 : st.blurAt(d);
+      const z = zoomFor(coverPlate, d, blur);
+      if (!blur) {
+        flush();
+        g.save();
+        place(g, d, z);
+        draw(g);
+        g.restore();
+        return;
+      }
+      const px = (blur * k).toFixed(2);
+      const cur = scratch(pending && pending.canvas === scratch(0) ? 1 : 0), q = cur.getContext('2d');
+      q.setTransform(1, 0, 0, 1, 0, 0);
+      q.globalAlpha = 1; q.globalCompositeOperation = 'source-over'; q.filter = 'none';
+      q.clearRect(0, 0, W, H);                   // redrawn whole on every call: nothing is carried between frames
+      q.save();
+      q.globalAlpha = g.globalAlpha;             // a film fading its scene fades the blurred layers too
+      place(q, d, z);
+      draw(q);
+      const op = q.globalCompositeOperation;     // the blend the layer drew with: used when it goes onto the frame
+      q.restore();
+      if (pending && pending.blur === px && pending.op === op) {
+        const pq = pending.canvas.getContext('2d');
+        pq.save();
+        pq.setTransform(1, 0, 0, 1, 0, 0);
+        pq.globalAlpha = 1; pq.globalCompositeOperation = op; pq.filter = 'none';
+        pq.drawImage(cur, 0, 0);
+        pq.restore();
+        return;
+      }
+      flush();
+      pending = { canvas: cur, blur: px, op };
+    };
     // st.screen(draw) draws in stage px without the camera (a title, a fixed veil).
-    st.screen = (draw) => { g.save(); g.setTransform(...st.base); draw(g); g.restore(); };
+    st.screen = (draw) => { flush(); g.save(); g.setTransform(...st.base); draw(g); g.restore(); };
     st.plate = (id, o) => C.drawPlate(st, id, o);
     const before = C.time;
     C.time = cam.t;                              // only read by C.warn (the film time a warning first appeared)
     g.save();
-    try { fn(st); } finally { g.restore(); C.time = before; }
+    try { fn(st); flush(); } finally { g.restore(); C.time = before; }
     return st;
   };
 
@@ -174,10 +228,10 @@
   //        sway: false | { <name>: {...} | false }, eyes: { <name>: { blinks, keys } | false },
   //        cloth: false | { <name>: {...} | false }, wind: {...}, poses: false | {...} }
   // A plate with a pose rig (pose.js) draws the pose plate(s) of the moment instead, each through this function.
-  // When the plate is drawn in more than one pass (a rig) AND with alpha < 1, a filter, a blend or a focus blur, the
-  // passes are first put together on a scratch canvas of the plate's size, which is then drawn once: the overlap at a
-  // rig's joint is not composited twice and a blur is applied to the whole plate, not to the body and the cloth apart.
-  // o.filter is added to the focus blur (both apply).
+  // When the plate is drawn in more than one pass (a rig) AND with alpha < 1, a filter or a blend, the passes are first
+  // put together on a scratch canvas of the plate's size, which is then drawn once: the overlap at a rig's joint is
+  // not composited twice and a blur is applied to the whole plate, not to the body and the cloth apart. (A focus blur
+  // applies to the whole layer at once in st.layer: no seam either.)
   const FLAT_BLENDS = new Set([undefined, null, '', 'source-over']);
   C.drawPlate = (st, id, o = {}) => {
     const p = C.get(id);
@@ -191,8 +245,7 @@
     const passes = (warp ? 1 : 0) + (cloth ? 1 : 0) + (eyes ? 1 : 0);
     const alpha = o.alpha != null && Number.isFinite(+o.alpha) ? C.clamp(+o.alpha) : null;
     const filter = o.filter && o.filter !== 'none' ? o.filter : null;
-    const blurred = st.blurAt ? st.blurAt(d) > 0 : false;
-    const flat = passes > 0 && ((alpha != null && alpha < 1) || filter || blurred || !FLAT_BLENDS.has(o.blend));
+    const flat = passes > 0 && ((alpha != null && alpha < 1) || filter || !FLAT_BLENDS.has(o.blend));
     const paint = (g) => {
       g.drawImage(img, 0, 0);
       if (warp) C.stripWarp.draw(g, p, t, o.warp, o.sway);

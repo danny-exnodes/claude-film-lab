@@ -1,0 +1,26 @@
+Microsoft (R) Windows Debugger Version 10.0.29680.1004 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+
+Loading Dump File [D:\lab\out\_crash\112926-11111-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+*******************************************************************************
+*                        Bugcheck Analysis                                    *
+*******************************************************************************
+
+DPC_WATCHDOG_VIOLATION (133)
+Arguments:
+Arg1: 0000000000000000, A single DPC or ISR exceeded its time allotment.
+
+BUGCHECK_CODE:  133
+
+PROCESS_NAME:  blender.exe
+
+MODULE_NAME: nvlddmkm
+
+IMAGE_NAME:  nvlddmkm.sys
+
+FAILURE_BUCKET_ID:  0x133_DPC_nvlddmkm!unknown_function
+
+quit:

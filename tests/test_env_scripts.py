@@ -971,5 +971,80 @@ class TestSetupScriptTts(unittest.TestCase):
                 self.assertRegex(line, r"timeout \d+ ", line)
 
 
+
+@unittest.skipUnless(BASH and GIT, "needs bash and git")
+class TestDoctorGpuHealth(unittest.TestCase):
+    """#100 / #102: the gpu-tdr, gpu-resets and bugcheck lines, through FILM_GPU_HEALTH_FIXTURE only (the host's
+    registry and event log are never read here); n/a off Windows and without tools/gpu_health.py; never FAIL."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.td = Path(os.path.realpath(tempfile.mkdtemp(prefix="film-doctor-gh-")))
+        doctor = REPO / "tools" / "doctor.sh"
+        must_be_redirectable(doctor)
+        for lab, with_tool in (("ghlab", True), ("ghbare", False)):
+            (cls.td / lab / "tools").mkdir(parents=True)
+            shutil.copy2(doctor, cls.td / lab / "tools" / "doctor.sh")
+            (cls.td / lab / "tools" / "ark.py").write_text(FAKE_ARK)
+            if with_tool:
+                shutil.copy2(REPO / "tools" / "gpu_health.py", cls.td / lab / "tools" / "gpu_health.py")
+        fix = helpers.FIX / "gpu_health"
+        events = {"System": (fix / "system.xml").read_text(encoding="utf-8"),
+                  "Application": (fix / "application.xml").read_text(encoding="utf-8")}
+
+        def fixture(name, **over):
+            data = {"windows": True, "now": "2026-11-30T06:00:00Z", "tdr": {"TdrDelay": 60, "TdrDdiDelay": 60},
+                    "events": {"System": "", "Application": ""}, "lkr_bytes": 2**30,
+                    "bugcheck_dir": str(cls.td / "none"), "cuda_envs": str(cls.td / "none.json")}
+            data.update(over)
+            path = cls.td / f"{name}.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            return str(path)
+        base = {"FAKE_ARK": "exit"}
+        jobs = {
+            "gh_unset": ("ghlab", dict(base, FILM_GPU_HEALTH_FIXTURE=fixture("unset", tdr={"TdrDelay": None}))),
+            "gh_ok": ("ghlab", dict(base, FILM_GPU_HEALTH_FIXTURE=fixture("ok"))),
+            "gh_events": ("ghlab", dict(base, FILM_GPU_HEALTH_FIXTURE=fixture("events", events=events))),
+            "gh_default": ("ghlab", dict(base, FILM_GPU_HEALTH_FIXTURE="")),
+            "gh_bare": ("ghbare", dict(base)),
+        }
+
+        def go(item):
+            name, (lab, extra) = item
+            env = base_env(cls.td, **extra)
+            return name, run([BASH, cls.td / lab / "tools" / "doctor.sh", "--quick"], env)
+
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            cls.r = dict(pool.map(go, jobs.items()))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.td, ignore_errors=True)
+
+    def line(self, name, check):
+        out = self.r[name][1]
+        found = [l for l in out.splitlines() if re.match(r"\s+(OK|FAIL|WARN|INFO)\s+%s\s" % re.escape(check), l)]
+        self.assertEqual(len(found), 1, f"{check} lines in:\n{out}\n{self.r[name][2]}")
+        return found[0]
+
+    def test_tdr_unset_warns(self):
+        self.assertRegex(self.line("gh_unset", "gpu-tdr"),
+                         r"WARN .*TdrDelay unset \(Windows default 2 s\): long H3 steps reset the driver")
+
+    def test_tdr_set_and_quiet_machine_is_ok(self):
+        self.assertRegex(self.line("gh_ok", "gpu-tdr"), r"OK .*TdrDelay 60 s, TdrDdiDelay 60 s")
+        self.assertRegex(self.line("gh_ok", "gpu-resets"), r"OK .*no GPU reset in 24 h, LiveKernelReports 1\.0 GB")
+        self.assertRegex(self.line("gh_ok", "bugcheck"), r"OK .*no bugcheck in 48 h")
+
+    def test_resets_and_bugchecks_warn_never_fail(self):
+        self.assertRegex(self.line("gh_events", "gpu-resets"), r"WARN .*GPU reset\(s\) in 24 h \(.*LiveKernelEvent 141")
+        self.assertRegex(self.line("gh_events", "bugcheck"), r"WARN .*2 in 48 h: 0x133 DPC_WATCHDOG_VIOLATION")
+        for name in self.r:
+            self.assertNotRegex(self.r[name][1], r"FAIL\s+(gpu-tdr|gpu-resets|bugcheck|gpu-health)\s", name)
+
+    def test_not_applicable_off_windows_and_without_the_tool(self):
+        self.assertRegex(self.line("gh_default", "gpu-health"), r"INFO .*n/a: not a Windows host")
+        self.assertRegex(self.line("gh_bare", "gpu-health"), r"INFO .*n/a: tools/gpu_health.py not in this checkout")
+
 if __name__ == "__main__":
     unittest.main()

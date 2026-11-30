@@ -850,10 +850,12 @@ def say_machine(m, c):
         disks = " ".join(f"{d['name']} {gb(d['free'])} GB free" for d in s.get("disks") or [])
         jobs = ", ".join(p["name"] + (f" x{p['count']}" if p["count"] > 1 else "") for p in s.get("procs") or [])
         owner = s.get("gpu_owner") or {}
+        queue = ", ".join(q.get("label") or "?" for q in s.get("gpu_queue") or [])
         say(f"machine ({'live' if m.get('online') else 'stale'}, {m.get('age')} s ago): CPU {s.get('cpu')}% · "
             f"RAM {gb(s.get('ram_used'))}/{gb(s.get('ram_total'))} GB · GPU {g.get('util')}% · VRAM "
             f"{gb(g.get('mem_used'))}/{gb(g.get('mem_total'))} GB · {g.get('temp')} C · {g.get('power')} W · "
-            f"{disks}{' · jobs: ' + jobs if jobs else ''} · GPU lock: {owner.get('label') or 'free'}")
+            f"{disks}{' · jobs: ' + jobs if jobs else ''} · GPU lock: {owner.get('label') or 'free'}"
+            f"{' · queue: ' + queue if queue else ''}")
     cs = c.get("comfy") or {}
     if cs:
         cur = cs.get("current") or {}

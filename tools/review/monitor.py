@@ -21,13 +21,16 @@ monitor backs off (2 s -> 60 s) and keeps collecting; the loop never exits on an
 server's ranges before sending; a 4xx answer is logged (once per distinct message) and a reduced event (core numbers
 only) is sent instead, without backing off. `review.py up` starts it detached
 (out/_review/monitor.pid), `review.py down` or `review.py monitor --stop` stops it.
-Env: FILM_REVIEW_URL, FILM_COMFY_URL (default http://127.0.0.1:8188), FILM_COMFY_LOG (default
-$FILM_COMFY_WORK/server.log, else out/_comfy/server.log of the lab's main checkout or of this checkout, whichever exists
-and is newer: the log that `comfy.py start` writes, found from a git worktree too). For the Comfy Desktop app pass
+Env: FILM_REVIEW_URL, FILM_COMFY_URL (default http://127.0.0.1:8188), FILM_COMFY_LOG (default: the log `comfy.py start`
+writes, in $FILM_COMFY_WORK, else in out/_comfy of the lab's main checkout or of this checkout: the one named in
+server.json, the newest server-<date>.log, the old server.log; the newest existing one wins, found from a git worktree
+too, and looked up again every LOG_FOLLOW seconds so a restarted server's new log is followed). For the Comfy Desktop app pass
 --comfy-log %LOCALAPPDATA%\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\logs\\comfyui.log and its URL.
 FILM_GPU_LOCK (default <main checkout>/out/_gpu/gpu.lock): the GPU lock of tools/gpu_run.py; the JSON file gpu.owner
 next to it ({"label", "pid", "since"}) names who holds the GPU. A dead pid or no file = free. The label goes to the
 public page sanitised (gpu_owner_label(): [A-Za-z0-9 _.:/-], at most 60 characters, paths cut to their base name).
+The jobs waiting in gpu_run's FIFO queue (queue/*.ticket next to the lock) go as gpu_queue [{"label", "since"}], at
+most 10, same labels; a review server too old for that key gets the metrics without it.
 """
 import argparse
 import codecs
@@ -550,24 +553,53 @@ def comfy_queue(url, timeout=QUEUE_TIMEOUT):
             "pending": len(pend) if isinstance(pend, list) else 0, "prompt_id": pid}
 
 
-def comfy_log_candidates():
-    """Where `comfy.py start` writes its log: FILM_COMFY_LOG; else $FILM_COMFY_WORK/server.log; else out/_comfy/server.log
-    of the main checkout (git rev-parse --git-common-dir: the lab's out/ lives there) and of this checkout (a worktree
-    that ran comfy.py start itself)."""
-    env = os.environ.get("FILM_COMFY_LOG")
-    if env:
-        return [os.path.abspath(env)]
+LOG_FOLLOW = 30.0               # seconds between looks for a newer ComfyUI log (comfy.py start: one per day)
+DATED_LOG = re.compile(r"server-[\d-]+\.log")
+
+
+def comfy_work_dirs():
+    """Folders where `comfy.py start` writes its log and server.json: $FILM_COMFY_WORK, else out/_comfy of the main
+    checkout (git rev-parse --git-common-dir: the lab's out/ lives there) and of this checkout (a worktree that ran
+    comfy.py start itself)."""
     work = os.environ.get("FILM_COMFY_WORK")
     if work:
-        return [os.path.join(os.path.abspath(work), "server.log")]
+        return [os.path.abspath(work)]
     out = {}
-    for p in (client.lab_out("_comfy", "server.log"), os.path.join(LAB, "out", "_comfy", "server.log")):
+    for p in (client.lab_out("_comfy"), os.path.join(LAB, "out", "_comfy")):
         out.setdefault(os.path.normcase(os.path.abspath(p)), os.path.abspath(p))
     return list(out.values())
 
 
+def comfy_log_candidates():
+    """Where `comfy.py start` writes its log: FILM_COMFY_LOG; else, per work folder (comfy_work_dirs()), the log named
+    in server.json, the newest server-<date>.log, then the old single server.log."""
+    env = os.environ.get("FILM_COMFY_LOG")
+    if env:
+        return [os.path.abspath(env)]
+    out = {}
+    for work in comfy_work_dirs():
+        cands = []
+        try:
+            with open(os.path.join(work, "server.json"), encoding="utf-8") as f:
+                srv = json.loads(f.read(4096) or "null")
+            if isinstance(srv, dict) and isinstance(srv.get("log"), str) and srv["log"]:
+                cands.append(srv["log"])
+        except (OSError, ValueError):
+            pass
+        try:
+            dated = [os.path.join(work, n) for n in os.listdir(work) if DATED_LOG.fullmatch(n)]
+            cands += sorted(dated, key=lambda p: (os.path.getmtime(p), p))[-1:]
+        except OSError:
+            pass
+        cands.append(os.path.join(work, "server.log"))
+        for p in cands:
+            out.setdefault(os.path.normcase(os.path.abspath(p)), os.path.abspath(p))
+    return list(out.values())
+
+
 def default_comfy_log():
-    """The candidate that exists (the newest when both do), else the main checkout's path (followed once it appears)."""
+    """The candidate that exists (the newest by mtime: the log being written), else the first work folder's
+    server.log (followed once a log appears: Monitor re-resolves it every LOG_FOLLOW seconds)."""
     cands = comfy_log_candidates()
     found = []
     for p in cands:
@@ -575,7 +607,9 @@ def default_comfy_log():
             found.append((os.stat(p).st_mtime, p))
         except OSError:
             pass
-    return max(found)[1] if found else cands[0]
+    if found:
+        return max(found)[1]
+    return cands[0] if os.environ.get("FILM_COMFY_LOG") else os.path.join(comfy_work_dirs()[0], "server.log")
 
 
 # ------------------------------------------------------------------ who holds the GPU (tools/gpu_run.py)
@@ -660,6 +694,48 @@ def read_gpu_owner(path=None, alive=pid_alive):
             "since": since if since is not None and 0 <= since <= 1e11 else None}
 
 
+TICKET_RE = re.compile(r"^(\d{1,20})-(\d+)-[0-9a-f]+\.ticket$")
+QUEUE_MAX = 10
+PRIORITY_CAP = 1200.0           # = tools/gpu_run.py: a normal ticket older than this ranks with the high ones
+
+
+def gpu_queue_dir():
+    return os.path.join(os.path.dirname(gpu_lock_path()), "queue")
+
+
+def read_gpu_queue(path=None, alive=pid_alive, now=None):
+    """The jobs waiting for the GPU (tools/gpu_run.py tickets in out/_gpu/queue/), in queue order: [{"label",
+    "since"}], at most QUEUE_MAX. Tickets of dead pids are skipped (gpu_run cleans them); labels as gpu_owner_label()."""
+    qdir = path or gpu_queue_dir()
+    try:
+        names = os.listdir(qdir)
+    except OSError:
+        return []
+    now = time.time() if now is None else now
+    try:
+        cap = float(os.environ.get("FILM_GPU_PRIORITY_CAP") or PRIORITY_CAP)
+    except ValueError:
+        cap = PRIORITY_CAP
+    rows = []
+    for name in names:
+        m = TICKET_RE.match(name)
+        if not m or not alive(int(m.group(2))):
+            continue
+        try:
+            with open(os.path.join(qdir, name), "rb") as f:
+                d = json.loads(f.read(4096).decode("utf-8", "replace").strip() or "null")
+        except (OSError, ValueError):
+            d = None
+        d = d if isinstance(d, dict) else {}
+        t_ns = int(m.group(1))
+        since = round(t_ns / 1e9, 1)
+        high = d.get("priority") == "high" or now - since > cap
+        rows.append(((0 if high else 1, t_ns), {"label": gpu_owner_label(d.get("label")) or "GPU job",
+                                               "since": since if 0 <= since <= 1e11 else None}))
+    rows.sort(key=lambda r: r[0])
+    return [r[1] for r in rows[:QUEUE_MAX]]
+
+
 def comfy_port(url):
     m = re.match(r"^\w+://[^/:]+:(\d+)", url or "")
     return int(m.group(1)) if m else 80
@@ -710,6 +786,10 @@ def clamp_event(ev):
                                 "since": clamp(owner.get("since"), 0, 1e11)}
         else:
             out.pop("gpu_owner", None)
+        if "gpu_queue" in ev:
+            out["gpu_queue"] = [{"label": gpu_owner_label(q.get("label")), "since": clamp(q.get("since"), 0, 1e11)}
+                                for q in (ev.get("gpu_queue") or [])[:QUEUE_MAX]
+                                if isinstance(q, dict) and gpu_owner_label(q.get("label"))]
         return out
     if kind == "comfy":
         out = dict(ev, running=clamp(ev.get("running"), 0, 100000, True),
@@ -744,10 +824,13 @@ def minimal(ev):
 
 # ------------------------------------------------------------------ the collector
 class Monitor:
-    def __init__(self, ingest=None, comfy_url=None, comfy_log=None, interval=2.0, clock=time.time):
+    def __init__(self, ingest=None, comfy_url=None, comfy_log=None, interval=2.0, clock=time.time, follow=None):
         self.ingest = client.ingest_url(ingest)
         self.comfy_url = (comfy_url or os.environ.get("FILM_COMFY_URL") or DEFAULT_COMFY_URL).rstrip("/")
         self.tail = LogTail(comfy_log) if comfy_log else None
+        self.follow = follow                # callable -> the log to follow now (comfy.py start makes a new one)
+        self.follow_next = 0.0
+        self.queue_off = False              # the review server is older and refuses gpu_queue: not sent again
         self.log = ComfyLog()
         self.interval = max(0.5, float(interval))
         self.clock = clock
@@ -797,8 +880,12 @@ class Monitor:
     def metrics(self):
         ev = {"type": "metrics", "t": round(self.clock(), 2), "cpu": None, "ram_used": None, "ram_total": None,
               "gpus": [], "disks": [], "procs": [], "gpu_owner": None}
-        for key, fn in (("cpu", self.cpu), ("ram", win_memory if IS_WIN else proc_meminfo), ("gpus", self.gpus),
-                        ("disks", disks), ("procs", self.procs), ("gpu_owner", read_gpu_owner)):
+        readers = [("cpu", self.cpu), ("ram", win_memory if IS_WIN else proc_meminfo), ("gpus", self.gpus),
+                   ("disks", disks), ("procs", self.procs), ("gpu_owner", read_gpu_owner)]
+        if not self.queue_off:
+            ev["gpu_queue"] = []
+            readers.append(("gpu_queue", read_gpu_queue))
+        for key, fn in readers:
             try:
                 v = fn()
             except Exception:              # one broken reader never stops the others
@@ -811,8 +898,21 @@ class Monitor:
         return ev
 
     # --- ComfyUI
+    def follow_log(self, now):
+        """Re-resolve the log every LOG_FOLLOW s: `comfy.py start` writes a dated log per day and server.json."""
+        if not self.follow or now < self.follow_next:
+            return
+        self.follow_next = now + LOG_FOLLOW
+        try:
+            path = self.follow()
+        except Exception:
+            return
+        if path and (self.tail is None or os.path.normcase(path) != os.path.normcase(self.tail.path)):
+            self.tail = LogTail(path)
+
     def comfy(self):
         now = self.clock()
+        self.follow_log(now)
         q = comfy_queue(self.comfy_url)
         found = False
         if self.tail:
@@ -853,6 +953,10 @@ class Monitor:
         except urllib.error.HTTPError as e:
             if e.code >= 500:
                 raise
+            if "gpu_queue" in ev and not self.queue_off:     # an older review server: the rest still goes through
+                self.queue_off = True
+                say("review server does not take gpu_queue (rebuild it: docs/RUNBOOK.md); sending metrics without it")
+                return self.deliver({k: v for k, v in ev.items() if k != "gpu_queue"})
             self.refused(ev.get("type"), e)
         small = minimal(ev)
         try:
@@ -929,7 +1033,8 @@ def main(argv=None):
     p.add_argument("--print", dest="show", action="store_true", help="print the events (with --once: send nothing)")
     a = p.parse_args(argv)
     log = None if (a.comfy_log or "").lower() == "off" else os.path.abspath(a.comfy_log or default_comfy_log())
-    mon = Monitor(a.url, a.comfy_url, log, a.interval)
+    follow = default_comfy_log if log and not a.comfy_log else None
+    mon = Monitor(a.url, a.comfy_url, log, a.interval, follow=follow)
     if a.once:
         mon.cpu()
         time.sleep(0.5)

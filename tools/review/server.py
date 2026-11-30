@@ -1431,7 +1431,8 @@ class PublicHandler(Base):
             url = urllib.parse.urlsplit(self.path)
             raw = url.path
             if raw.startswith("/media/"):
-                return self.serve_media(raw[len("/media/"):])
+                dl = "dl" in urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                return self.serve_media(raw[len("/media/"):], download=dl)
             if raw == "/api/stream":
                 return self.stream()
             if raw.startswith("/api/"):
@@ -1547,7 +1548,7 @@ class PublicHandler(Base):
         cache = "public, max-age=86400" if "/vendor/" in "/" + rel else "no-cache"
         return self.send_file(full, WEB_TYPES[ext], cache, ranges=False)
 
-    def serve_media(self, rel_raw):
+    def serve_media(self, rel_raw, download=False):
         rel = urllib.parse.unquote(rel_raw)
         full = resolve_under(self.app.media, rel)
         if full is None:
@@ -1555,9 +1556,14 @@ class PublicHandler(Base):
         ext = os.path.splitext(full)[1].lower()
         if ext not in MEDIA_TYPES or not os.path.isfile(full):
             return self.send_json({"error": "not found"}, 404)
-        return self.send_file(full, MEDIA_TYPES[ext], "public, max-age=300", ranges=True)
+        disp = None
+        if download:   # ?dl=1: save instead of playing inline (phones open mp4 in the player otherwise)
+            name = os.path.basename(full)
+            safe = "".join(c if (c.isascii() and (c.isalnum() or c in "._-")) else "_" for c in name)
+            disp = f"attachment; filename=\"{safe}\"; filename*=UTF-8''{urllib.parse.quote(name)}"
+        return self.send_file(full, MEDIA_TYPES[ext], "public, max-age=300", ranges=True, disposition=disp)
 
-    def send_file(self, full, ctype, cache, ranges):
+    def send_file(self, full, ctype, cache, ranges, disposition=None):
         try:
             fh = open(full, "rb")
         except OSError:
@@ -1592,6 +1598,8 @@ class PublicHandler(Base):
             self.send_header("Cache-Control", cache)
             if ranges:
                 self.send_header("Accept-Ranges", "bytes")
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
             if rng:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.common_headers()

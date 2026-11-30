@@ -27,7 +27,7 @@
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
   python tools/comfy/comfy.py run qwen-edit --image IN.png [--ref R.png ...] (--prompt TEXT | --prompt-file F.txt)
                      --out <dir>/<id>_v<NN>.png [--lightning 4|8] [--steps N] [--cfg C] [--denoise D] [--seed N]
-                     [--size WxH] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)]
+                     [--size WxH] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)] [--lora FILE[:S] ...]
   python tools/comfy/comfy.py run hunyuan3d --image <concept on white>.png --out <asset>_raw_v<NN>.glb
                      [--octree 256|512] [--steps 30] [--cfg 5] [--seed N] [--allow-bg]
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
@@ -50,6 +50,8 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
            center-cropped when the aspect differs). 40 steps, cfg 4; --lightning 4|8 = lightx2v LoRA (4/8 steps,
            cfg 1). --negative only when cfg > 1 (refused at cfg 1: no effect). --denoise < 1 keeps more of image 1.
            --ref-mode vl: refs only seen by the VL encoder. Ledger kind image, model comfy:qwen-edit.
+           --lora FILE[:STRENGTH] (repeat, at most 3; strength -2..2, not 0, default 1): extra LoRAs chained after the
+           speed LoRA; each must be a comfy.lock.json entry (folder loras, workflow qwen-edit, optional "--lora").
   hunyuan3d Hunyuan3D 2.1 image-to-3D (one untextured GLB, a sculpt blank for tools/blender/blender.py mesh-prep):
            --image = the approved concept, whole subject on plain white (else refused; --allow-bg); --octree 256
            (default, ~40 s) | 512 (with --steps 50, ~3 min). Ledger kind image, model comfy:hunyuan3d. The code is
@@ -474,6 +476,15 @@ def build_graph(template, meta, v):
             g[str(nid + i)] = {"class_type": "LoadImage", "inputs": {"image": name}}
             for node in refs.get("nodes") or [refs["node"]]:
                 g[node]["inputs"][f"{refs['prefix']}{refs['first'] + i}"] = [str(nid + i), 0]
+    xl = meta.get("extra_loras")
+    if xl and v.get("loras"):                    # qwen-edit --lora: LoraLoaderModelOnly chain before the sampler
+        prev = [xl["after"] if xl["after"] in g else xl["after_no_speed"], 0]
+        for i, (name, strength) in enumerate(v["loras"]):
+            nid = str(xl["ids_from"] + i)
+            g[nid] = {"class_type": "LoraLoaderModelOnly",
+                      "inputs": {"model": prev, "lora_name": name, "strength_model": float(strength)}}
+            prev = [nid, 0]
+        g[xl["consumer"][0]]["inputs"][xl["consumer"][1]] = prev
     gd = meta.get("guides")
     if gd and v.get("guides"):
         prev, nid = list(gd["positive"]), gd["ids_from"]
@@ -1194,6 +1205,8 @@ def mesh3d():
 
 def run(a):
     wid = a.workflow
+    if getattr(a, "lora", None) and wid != "qwen-edit":
+        refuse(f"{wid}: --lora is qwen-edit only (extra LoRAs of the image edit)")
     template, meta, wf_sha = load_workflow(wid)
     if meta.get("kind") == "mesh":
         return mesh3d().run(_Helpers(), a, wid, template, meta, wf_sha)
@@ -1578,6 +1591,7 @@ def check_edit_inputs(a, meta, wid):
     if not 0 <= seed <= 0xFFFFFFFFFFFFFFFF:
         refuse("--seed must be 0..2^64-1")
     ref_mode = a.ref_mode or d["ref_mode"]
+    loras = extra_loras(a, meta, wid)
     mp = float(d["megapixels"])
     e = meta.get("estimate") or {}
     est = (e.get("setup_seconds", 8.0) + steps * e.get("seconds_per_step", 3.0) * (2 if cfg != 1.0 else 1) * mp
@@ -1586,7 +1600,47 @@ def check_edit_inputs(a, meta, wid):
             "seed": seed, "turbo": bool(light), "lightning": a.lightning if light else None,
             "lora": light["lora"] if light else None, "negative": a.negative if a.negative is not None
             else d.get("negative", ""), "denoise": float(denoise), "refs": refs, "ref_mode": ref_mode,
-            "megapixels": mp, "work": working_size(in_w, in_h, mp), "estimate": est}
+            "megapixels": mp, "work": working_size(in_w, in_h, mp), "estimate": est, "loras": loras}
+
+
+def lora_arg(text):
+    """'FILE[:STRENGTH]' -> (file, strength); the file is a bare model file name (no folder)."""
+    name, sep, val = str(text).strip().rpartition(":")
+    if not sep or not re.fullmatch(r"[-+]?[0-9]*\.?[0-9]+", val):
+        name, val = str(text).strip(), "1"
+    bad = name_problem(name, "file")
+    if bad:
+        refuse(f"--lora {text!r}: {bad} (give the file name in ComfyUI's loras/ folder, optionally :STRENGTH)")
+    strength = float(val)
+    if not -2.0 <= strength <= 2.0 or strength == 0:
+        refuse(f"--lora {text!r}: strength must be -2..2 and not 0 (default 1)")
+    return name, strength
+
+
+def extra_loras(a, meta, wid):
+    """--lora FILE[:S] of qwen-edit -> [{file, strength, size, sha256}] checked against the lock (set qwen-edit-loras):
+    an unknown LoRA is refused (2) before anything is sent."""
+    raw = getattr(a, "lora", None) or []
+    if not raw:
+        return []
+    xl = meta.get("extra_loras")
+    if not xl:
+        refuse(f"{wid}: --lora is not supported by this workflow")
+    if len(raw) > xl["max"]:
+        refuse(f"--lora: at most {xl['max']} extra LoRAs (got {len(raw)})")
+    lock = load_lock()
+    out = []
+    for text in raw:
+        name, strength = lora_arg(text)
+        if any(x["file"] == name for x in out):
+            refuse(f"--lora {name}: given twice")
+        e = next((m for m in lock["models"] if m["file"] == name and m["folder"] == "loras"
+                  and wid in (m.get("workflows") or []) and m.get("optional") == "--lora"), None)
+        if not e:
+            refuse(f"--lora {name}: not a LoRA of the lock for {wid}: add it to comfy.lock.json (set "
+                   "qwen-edit-loras: folder loras, workflows [qwen-edit], optional \"--lora\", size, sha256, licence)")
+        out.append({"file": name, "strength": strength, "size": e.get("size"), "sha256": e.get("sha256")})
+    return out
 
 
 def run_image(a, wid, template, meta, wf_sha):
@@ -1607,6 +1661,8 @@ def run_image(a, wid, template, meta, wf_sha):
                       drop=meta["ref_modes"][plan["ref_mode"]]["drop"])
         if plan["lora"]:
             values["lora"] = plan["lora"]
+        if plan["loras"]:
+            values["loras"] = [(x["file"], x["strength"]) for x in plan["loras"]]
     graph = build_graph(template, meta, values)
     bad = disallowed(graph) or dangling(graph)
     if bad:
@@ -1623,6 +1679,8 @@ def run_image(a, wid, template, meta, wf_sha):
               + (" (center crop)" if plan["crop"] == "center" else "") + " lanczos")
         for i, p in enumerate(plan["refs"], 2):
             print(f"Picture {i}: {p} (ref-mode {plan['ref_mode']})")
+        for x in plan["loras"]:
+            print(f"extra LoRA {x['file']} strength {x['strength']:g}")
     print("models: " + ", ".join(f for *_, f in models))
     print(f"estimate ~{est:.0f} s of GPU (estimate; a session's first run also loads the models)")
     mdir = models_dir(layout(comfy_home()))
@@ -1670,6 +1728,8 @@ def run_image(a, wid, template, meta, wf_sha):
     client_id = "film-lab-" + rid[:12]
     req = {"kind": "image", "model": model, "size": f"{w}x{h}", "count": 1, "out": a.out, "task_id": pid}
     seed_note = f"seed={plan['seed']}"
+    if edit and plan["loras"]:
+        seed_note += "; " + "; ".join(f"lora={x['file']}:{x['strength']:g}" for x in plan["loras"])
     ark.make_out_dir(a.out)
     hook = None
     steps = StepListener(client_id, meta.get("progress_node"))
@@ -1798,7 +1858,9 @@ def run_image(a, wid, template, meta, wf_sha):
         if edit:
             sidecar.update(lightning=plan["lightning"], denoise=plan["denoise"], ref_mode=plan["ref_mode"],
                            megapixels=plan["megapixels"], working_size=list(plan["work"]), crop=plan["crop"],
-                           input_size=[plan["in_width"], plan["in_height"]], inputs=inputs)
+                           input_size=[plan["in_width"], plan["in_height"]], inputs=inputs,
+                           loras=[{"file": x["file"], "strength": x["strength"], "sha256": x["sha256"]}
+                                  for x in plan["loras"]])
         write_json_atomic(a.out + ".json", sidecar)
         final("ok", "", usage)
         if hook:
@@ -2729,6 +2791,9 @@ r.add_argument("--denoise", type=float, default=None,
                help="qwen-edit: 1.0 (default) redraws image 1; 0.6-0.85 keeps its shapes")
 r.add_argument("--ref-mode", choices=["full", "vl"], default=None,
                help="qwen-edit: full (default: refs are also reference latents) | vl (refs only seen by the VL encoder)")
+r.add_argument("--lora", action="append", default=None, metavar="FILE[:S]",
+               help="qwen-edit: an extra LoRA of the lock (set qwen-edit-loras), strength -2..2 (default 1); "
+                    "repeat, at most 3")
 r.add_argument("--octree", type=int, default=None, help="hunyuan3d: mesh grid 256 (default) | 512 (finer, ~3 min)")
 r.add_argument("--allow-bg", action="store_true", help="hunyuan3d: send an image whose border is not plain white")
 r.add_argument("--out", required=True,

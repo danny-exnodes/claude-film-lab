@@ -751,7 +751,23 @@ def style_frames_section(ep_dir, method, creatures, notes):
     notes += (sf or {}).get("problems", [])
     return {"gated": method in check_episode.STYLEFRAME_METHODS, "present": sf is not None,
             "frames": sf["frames"] if sf else 0, "refs": sf["refs"] if sf else [],
-            "gaps": check_episode.style_frame_gaps(sf, (creatures or {}).get("rows"))}
+            "gaps": check_episode.style_frame_gaps(sf, (creatures or {}).get("rows")),
+            "locations": location_checks(ep_dir, method)}
+
+
+def location_checks(ep_dir, method):
+    """Locations compared with their style frame (#94, check_episode.read_location_checks): informational, never a
+    gate item. None when the episode has neither E- locations (method blender) nor the table."""
+    table = check_episode.read_location_checks(ep_dir)
+    settings = check_episode.location_settings(ep_dir) if method == "blender" else []
+    if table is None and not settings:
+        return None
+    rows = (table or {}).get("rows", [])
+    return {"table": table is not None, "settings": len(settings),
+            "compared": len([x for x in settings if x in {r["slug"] for r in rows}]) if settings else len(rows),
+            "missing": check_episode.location_check_gaps(table, settings),
+            "drift": [r["slug"] for r in rows if r["result"] == "drift"],
+            "problems": (table or {}).get("problems", [])}
 
 
 def style_frames_text(s, notes):
@@ -769,6 +785,14 @@ def style_frames_text(s, notes):
                        f"({r['date']})")
     if s["gated"] and s["gaps"]:
         out.append("  not approved yet: " + "; ".join(s["gaps"]))
+    loc = s.get("locations")
+    if loc:
+        bad = [m.group(1) for m in (re.search(r" row \d+ \(([^)]+)\)", p) for p in loc["problems"]) if m]
+        out.append(f"  locations vs style frame: {loc['compared']}/{loc['settings'] or loc['compared']} compared"
+                   + (f" (missing: {', '.join(loc['missing'])})" if loc["missing"] else "")
+                   + (f" (DRIFT: {', '.join(loc['drift'])})" if loc["drift"] else "")
+                   + (f" (to fix: {', '.join(dict.fromkeys(bad))})" if bad else "")
+                   + ("" if loc["table"] else f" – no '{check_episode.LOC_HEADING}' table in {name}"))
     return out + notes_text(notes)
 
 

@@ -1601,6 +1601,113 @@ def style_frame_gaps(sf, creature_rows):
     return gaps
 
 
+# --- locations compared with their style frame (#94) -------------------------------------------------------------
+# A 3D location starts from the approved style-frame scene (<slug>_style.blend) and is compared with that frame before
+# it is shown to the owner: `styleframes.py compare <sf> <render> --board review/styleframes/<id>_<slug>_vs-sf_v<NN>.png`,
+# one row per location in the `## Bối cảnh đối chiếu` table of STYLE-FRAMES.md. WARN/INFO only, never an ERROR.
+LOC_HEADING = "## Bối cảnh đối chiếu"
+LOC_COLS = {"bối cảnh": "location", "style frame": "sf", "bảng so": "board", "kết quả": "result", "ngày": "date"}
+LOC_NO_SF = {"không có sf", "khong co sf", "no sf", "none"}
+LOC_WARN_STAGE = 4            # sample shots for G2 onwards: locations are shown to the owner
+
+
+def read_location_checks(ep_dir):
+    """The `## Bối cảnh đối chiếu` table of STYLE-FRAMES.md: None when the file or the section is missing, else
+    {"rows": [{"slug", "sf", "board", "result", "reason", "date"}], "problems": [...]}. A row needs a board file
+    (review/styleframes/ or the episode folder), a result ok | DRIFT, and a reason when DRIFT or when the location has
+    no style frame (`không có sf`)."""
+    path = os.path.join(ep_dir, STYLEFRAMES_FILE)
+    if not os.path.isfile(path):
+        return None
+    try:
+        lines = section_lines(read_text(path), LOC_HEADING)
+    except (OSError, CheckError):
+        return None
+    if lines is None:
+        return None
+    out = {"rows": [], "problems": []}
+    head, rows = md_table(lines)
+    if not head:
+        return out
+    idx = {}
+    for i, h in enumerate(head):
+        if h in LOC_COLS:
+            idx[LOC_COLS[h]] = i
+        elif h.startswith("lý do") or h.startswith("ly do"):
+            idx["reason"] = i
+    missing = [k for k in ("location", "sf", "board", "result") if k not in idx]
+    if missing:
+        out["problems"].append(f"{LOC_HEADING}: column(s) {', '.join(missing)} missing (header: | Bối cảnh | Style frame "
+                               "| Bảng so | Kết quả | Lý do (khi DRIFT) | Ngày |)")
+        return out
+    for n, cells in enumerate(rows, 1):
+        get = lambda k: cells[idx[k]].strip().strip("`* ") if k in idx and idx[k] < len(cells) else ""
+        slug = get("location")
+        slug = slug[2:] if slug[:2].lower() == "e-" else slug
+        if not slug or RE_SF_PLACEHOLDER.match(nfc(slug)):
+            continue
+        row = {"slug": slug, "sf": get("sf"), "board": get("board"), "result": cell_word(get("result")),
+               "reason": get("reason"), "date": get("date")}
+        out["rows"].append(row)
+        why = []
+        board = row["board"].replace("\\", "/")
+        if not board or RE_SF_PLACEHOLDER.match(nfc(board)):
+            why.append("no comparison board (Bảng so)")
+        elif not any(os.path.isfile(os.path.join(ep_dir, d, board)) for d in ("review/styleframes", ".")):
+            why.append(f"board '{board}' not found in review/styleframes/")
+        if row["result"] not in ("ok", "drift"):
+            why.append(f"Kết quả '{get('result')}' is neither ok nor DRIFT")
+        no_reason = not row["reason"] or RE_SF_PLACEHOLDER.match(nfc(row["reason"]))
+        if row["result"] == "drift" and no_reason:
+            why.append("DRIFT without a reason (write why, or do not present the location)")
+        if " ".join(nfc(row["sf"]).lower().split()) in LOC_NO_SF and no_reason:
+            why.append("built without a style frame: say why in Lý do")
+        for w in why:
+            out["problems"].append(f"{LOC_HEADING} row {n} ({slug}): {w}")
+    return out
+
+
+def location_settings(ep_dir):
+    """Location slugs of the episode: the E-<slug> layers of shots.csv (sorted, unique)."""
+    path = os.path.join(ep_dir, "shots.csv")
+    found = set()
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                for code in (r.get("layers") or "").split(";"):
+                    code = code.strip()
+                    if code.startswith("E-") and len(code) > 2:
+                        found.add(code[2:])
+    except (OSError, UnicodeDecodeError, csv.Error):
+        pass
+    return sorted(found)
+
+
+def location_check_gaps(table, settings):
+    """Location slugs of shots.csv with no row in the `## Bối cảnh đối chiếu` table."""
+    have = {r["slug"] for r in (table or {}).get("rows", [])}
+    return [s for s in settings if s not in have]
+
+
+def check_location_frames(ep_dir, meta, method, stage, rep):
+    """method blender: every location of shots.csv compared with its style frame (#94). Row problems WARN; missing
+    rows WARN from stage 4 when the table exists, INFO when the episode has no table yet (older episodes)."""
+    table = read_location_checks(ep_dir)
+    for msg in (table or {}).get("problems", []):
+        rep.warn(STYLEFRAMES_FILE, msg)
+    if method != "blender" or stage < LOC_WARN_STAGE:
+        return
+    gaps = location_check_gaps(table, location_settings(ep_dir))
+    if not gaps:
+        return
+    msg = (f"location(s) not compared with their style frame: {', '.join(gaps)} – render at the style frame's camera, "
+           f"styleframes.py compare ... --board, one row each in {LOC_HEADING} before presenting (film-3d-artist)")
+    if table is None:
+        rep.info(f"{STYLEFRAMES_FILE}: {msg} (no {LOC_HEADING} table yet)")
+    else:
+        rep.warn(STYLEFRAMES_FILE, msg)
+
+
 def check_style_frames(ep_dir, meta, rep):
     """method blender/code: STYLE-FRAMES.md well-formed, 5-8 frames, the reference frames approved before G2
     (WARN from stage 4, the sample shot for G2: stage 3 holds 3a, 3b and 3 and the frames are made there; INFO once
@@ -1612,6 +1719,7 @@ def check_style_frames(ep_dir, meta, rep):
     stage = meta.get("stage") if isinstance(meta.get("stage"), int) else -1
     for msg in (sf or {}).get("problems", []):
         rep.warn(STYLEFRAMES_FILE, msg)
+    check_location_frames(ep_dir, meta, method, stage, rep)
     if sf is not None and stage >= SF_WARN_STAGE and not SF_COUNT[0] <= sf["frames"] <= SF_COUNT[1]:
         rep.warn(STYLEFRAMES_FILE, f"{sf['frames']} frame(s) in the {SF_FRAMES_HEADING} table: "
                                    f"{SF_COUNT[0]}-{SF_COUNT[1]} expected (one per chapter)")

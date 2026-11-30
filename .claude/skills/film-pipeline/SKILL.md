@@ -343,6 +343,13 @@ shot mẫu G2.
    độ nhạt, tương phản, bão hoà hay bảng màu quá ngưỡng: xem bằng mắt, sửa look/grade trước khi làm tiếp).
    `status.py --gate G2` báo `[MISSING] approved style frames` khi bảng chưa đủ; `check_episode.py` WARN từ khâu 4 (tập
    đã qua G2 trước khi có bước này: INFO).
+   **Bối cảnh 3D (#94):** bối cảnh có style frame được dựng tiếp từ cảnh của khung đó
+   (`out/<project>/locations/<slug>/<slug>_style.blend` → `<slug>_v<NN>.blend`), không dựng lại từ đầu; trước khi trình
+   ảnh bối cảnh, `film-3d-artist` render ở camera của style frame và chạy `styleframes.py compare … --board
+   <tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png --label <slug>`, ghi bảng `## Bối cảnh đối chiếu` của
+   `STYLE-FRAMES.md` (`DRIFT` phải có lý do). Đạo diễn gửi người dùng ảnh bối cảnh **kèm bảng so**; bối cảnh chưa có dòng
+   thì chưa trình. `status.py` in `locations vs style frame: N/M compared`; `check_episode.py` WARN dòng thiếu bảng so,
+   `DRIFT` không lý do, và từ khâu 4 bối cảnh chưa có dòng.
 
 ### 2.4 Đạo diễn hình ảnh (khâu 2b): `CAMERA-BIBLE.md`
 
@@ -413,6 +420,10 @@ Ghi chú người dùng đã đổi thành tham số: <nếu có>
   `gpu_run.py`), nên đội song song chủ yếu cho phần dựng model, không cho render. Agent hết lượt giữa chừng: đọc
   `NOTES.md` của nó rồi giao tiếp đúng phần "còn lại", không giao lại từ đầu. Xong cả đội: **đạo diễn** gộp các
   `NOTES.md` vào `ASSETS.md` (một người sửa một file), chạy `check_episode.py`.
+  Hợp đồng dựng **bối cảnh** ghi: `out/<project>/locations/<slug>/<slug>_style.blend` (điểm xuất phát, chỉ đọc), khung
+  style frame để so, tên bảng so `<tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png`, và "Xong khi: dòng `ok` (hoặc
+  `DRIFT` có lý do) trong `## Bối cảnh đối chiếu`" (mục 2.3). Script của đội nằm trong `<tập>/film3d-blender/`; đạo diễn
+  gói thư mục đó khi đẩy (`drive_sync.py pack`, mục 0).
 - Agent không có Bash (`film-writer`, `film-dop`, `film-art-director`, `film-researcher`, `film-publisher`, `film-reviewer`)
   không chạy được `check_episode.py`: bạn chạy sau khi agent xong, ERROR thì giao lại kèm nguyên văn dòng lỗi.
 - `film-reviewer` chỉ nhận đường dẫn sản phẩm và `review/check-v<N>.txt`, không nhận mô tả quá trình làm. Trước khâu 9

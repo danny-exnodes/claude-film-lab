@@ -3,7 +3,7 @@
 
   python3 tools/styleframes.py sheet <frame|dir>... --out <sheet>.png [--palette-out <palette>.png] [--colors 8]
                                      [--cols 4] [--tile 480] [--json]
-  python3 tools/styleframes.py compare <reference>.png <frame|dir>... [--tol 1.0] [--json]
+  python3 tools/styleframes.py compare <reference>.png <frame|dir>... [--tol 1.0] [--board <board>.png] [--label TEXT] [--json]
 
 sheet    one contact sheet of the frames (file-name order, each tile labelled with its file name) and, with
          --palette-out, a palette strip: the --colors main colours of all frames together, with hex and share.
@@ -12,6 +12,10 @@ sheet    one contact sheet of the frames (file-name order, each tile labelled wi
 compare  the same numbers for a reference frame ("khung chuẩn") and for each later frame, with the difference and the
          palette distance (how far each main colour of the reference is from the nearest colour of the frame, 0-100).
          DRIFT when a number differs by more than its tolerance (LIMITS) times --tol. Exit 1 when a frame drifts.
+         --board: also a labelled board to show the owner (#94: a 3D location next to its approved style frame before
+         it is presented): the reference tile first ("SF"), then every frame with `ok|DRIFT <file>` and its
+         differences under it; DRIFT tiles get a red border. --label: header text (location slug; default the
+         reference file name). Saved under <episode>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png.
 
 The numbers measure, they do not judge: the director and the owner still look at the frames. Local, free, Pillow
 only, no network. Never overwrites: an existing --out / --palette-out is refused (take the next _v<NN>).
@@ -173,22 +177,66 @@ def cmd_sheet(a):
     return 0
 
 
+DRIFT_RED, OK_FG, BOARD_LABEL_H, HEADER_H, BORDER = (220, 40, 40), (150, 220, 150), 44, 30, 5
+
+
+def compare_board(ref_path, ref_im, rows, thumbs, label, tol, tile=480, cols=4):
+    """Labelled comparison board: reference tile, then one tile per frame (status, file, differences)."""
+    Image, ImageDraw, ImageFont, _ = pil()
+    ratio = ref_im.height / ref_im.width
+    th = max(1, round(tile * ratio))
+    n = len(rows) + 1
+    cols = max(1, min(cols, n))
+    nrows = -(-n // cols)
+    w = GAP + cols * (tile + GAP)
+    board = Image.new("RGB", (w, HEADER_H + GAP + nrows * (th + BOARD_LABEL_H + GAP)), SHEET_BG)
+    draw, font = ImageDraw.Draw(board), ImageFont.load_default()
+    n_drift = sum(1 for r in rows if r["drift"])
+    draw.text((GAP, 9), f"{label} · vs style frame {os.path.basename(ref_path)} · {len(rows)} frame(s), "
+                        f"{n_drift} DRIFT · tol x{tol:g}", fill=LABEL_FG, font=font)
+    tiles = [("SF", ref_im, os.path.basename(ref_path), "reference (approved style frame)", False)]
+    for r, t in zip(rows, thumbs):
+        d = r["diff"]
+        tiles.append(("DRIFT" if r["drift"] else "ok", t, os.path.basename(r["frame"]),
+                      " · ".join(f"{k} {d[k]:+g}" for k in LIMITS), bool(r["drift"])))
+    for k, (tag, im, fname, line2, bad) in enumerate(tiles):
+        x, y = GAP + (k % cols) * (tile + GAP), HEADER_H + GAP + (k // cols) * (th + BOARD_LABEL_H + GAP)
+        t = im.copy()
+        t.thumbnail((tile, th))
+        board.paste(t, (x + (tile - t.width) // 2, y + (th - t.height) // 2))
+        if bad:
+            for i in range(BORDER):
+                draw.rectangle((x + i, y + i, x + tile - 1 - i, y + th - 1 - i), outline=DRIFT_RED)
+        fg = DRIFT_RED if bad else (LABEL_FG if tag == "SF" else OK_FG)
+        draw.text((x + 4, y + th + 6), f"{tag}  {fname}", fill=fg, font=font)
+        draw.text((x + 4, y + th + 24), line2, fill=LABEL_FG, font=font)
+    return board
+
+
 def cmd_compare(a):
+    refuse_existing(a.board)
     ref_im = load(a.reference)
     paths = frames(a.frames)
     ref, ref_pal = numbers(ref_im), palette([ref_im], 6)
-    rows, drift = [], False
+    rows, drift, thumbs = [], False, []
     for p in paths:
         im = load(p)
+        if a.board:
+            t = im.copy()
+            t.thumbnail((960, 960))
+            thumbs.append(t)
         n = numbers(im)
         n["palette"] = palette_distance(ref_pal, palette([im], 6))
         diff = {k: round(n[k] - ref.get(k, 0.0), 1) for k in LIMITS}
         bad = [k for k in LIMITS if abs(diff[k]) > LIMITS[k] * a.tol]
         drift = drift or bool(bad)
         rows.append({"frame": p, "numbers": n, "diff": diff, "drift": bad})
+    if a.board:
+        save(compare_board(a.reference, ref_im, rows, thumbs, a.label or os.path.basename(a.reference), a.tol),
+             a.board)
     if a.json:
-        print(json.dumps({"reference": a.reference, "numbers": ref, "limits": LIMITS, "tol": a.tol, "frames": rows},
-                         ensure_ascii=False, indent=1))
+        print(json.dumps({"reference": a.reference, "numbers": ref, "limits": LIMITS, "tol": a.tol, "frames": rows,
+                          "board": a.board}, ensure_ascii=False, indent=1))
         return 1 if drift else 0
     print(f"reference {os.path.basename(a.reference)}: luma {ref['luma']:g} · contrast {ref['contrast']:g} · "
           f"saturation {ref['saturation']:g}")
@@ -198,6 +246,8 @@ def cmd_compare(a):
               + " · ".join(f"{k} {d[k]:+g}" for k in LIMITS)
               + (f"  ({', '.join(r['drift'])} beyond {', '.join(f'{LIMITS[k] * a.tol:g}' for k in r['drift'])})"
                  if r["drift"] else ""))
+    if a.board:
+        print(f"board: {a.board}")
     return 1 if drift else 0
 
 
@@ -218,6 +268,8 @@ def main(argv=None):
     c.add_argument("reference", help="the reference frame (khung chuẩn)")
     c.add_argument("frames", nargs="+", help="frame files or folders to compare")
     c.add_argument("--tol", type=float, default=1.0, help="multiply every tolerance of LIMITS (default 1.0)")
+    c.add_argument("--board", default=None, help="also write a labelled board png (must not exist)")
+    c.add_argument("--label", default=None, help="board header text, e.g. the location slug")
     c.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:

@@ -33,8 +33,10 @@ RE_SHOT_TAG = re.compile(rf"_({SHOT})_")            # the shot of any media file
 ASSET = r"[a-z0-9][a-z0-9_-]*"                      # use inside larger regexes (no group)
 # out/<project>/<id>/renders3d/<folder>/: s<NN>/ (blender.py render), s<NN>_v<NN>/ (render again: --out never
 # overwrites), s<NN>_preview[_v<NN>]/ (--preview), s<NN>_keys[_v<NN>]/ (keyframes: first/last frame of a local H3
-# clip), turntable-<asset>[_v<NN>]/. Group 1 = shot (None for a turntable), group 2 = preview | keys | None.
-RE_RENDER3D_DIR = re.compile(rf"^(?:({SHOT})(?:_(preview|keys))?|turntable-{ASSET})(?:_v\d{{2}})?$")
+# clip), turntable-<asset>[_v<NN>]/, motion-<asset>[_v<NN>]/ (blender.py motion-test: the rig's actions seen move,
+# G2). Group 1 = shot (None for a turntable or a motion test), group 2 = preview | keys | None.
+RE_RENDER3D_DIR = re.compile(rf"^(?:({SHOT})(?:_(preview|keys))?|turntable-{ASSET}|motion-{ASSET})(?:_v\d{{2}})?$")
+RE_MOTION_DIR = re.compile(rf"^motion-({ASSET}?)(?:_v(\d{{2}}))?$")    # group 1 = asset, group 2 = version or None
 
 
 def shot_number(sid):

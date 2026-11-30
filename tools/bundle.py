@@ -18,7 +18,7 @@ uses; render.json; keys: first.png, last.png, keyframes.json). The PNG frame fol
 mask/: ~3 MB a 1080p frame, hundreds of MB a shot) stay out: the compositor uses beauty.mp4, and the frames are
 rendered again from shots3d/s03.json. A folder without beauty.mp4 (render --no-mp4) brings its beauty/ frames, its
 only picture; --with-frames brings every frame folder. --with-turntables adds renders3d/turntable-<asset>[_v<NN>]/
-(the G2 model review; put it in the bundle of the G2 sample shot).
+and the motion tests renders3d/motion-<asset>[_v<NN>]/ (the G2 model review; put it in the bundle of the G2 sample shot).
 Without --episode-dir the episode text folder is looked up in the project working copy
 projects/<project>/<ep<NN>|q<NN>-t<NN>>-*/ (git-ignored, pulled from Drive), then in the legacy series/<project>/.
 The zip goes to Drive ClaudeFilmLab/<ProjectName>/04_SanXuat/<episode folder>/<YYYY-MM-DD>/ (docs/CONVENTIONS.md §11).

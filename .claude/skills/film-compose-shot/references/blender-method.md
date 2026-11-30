@@ -18,6 +18,7 @@ python tools/blender/blender.py render <shot3d.json> --out <dir> [--preview] [--
 python tools/blender/blender.py still <shot3d.json> --frame N --out <png>
 python tools/blender/blender.py turntable <asset.glb|preset:id> --out <dir> [--look L]
 python tools/blender/blender.py keyframes <shot3d.json> --out <dir>   # khung đầu + khung cuối → clip H3 nối hai khung
+python tools/blender/blender.py keyframes <shot3d.json> --out <dir> --scene <cảnh>.blend#Camera   # giữ trời, sương, mặt trời của cảnh .blend đã duyệt
 python tools/blender/blender.py lookbook --out <dir>                  # một khung mỗi look
 python tools/blender/blender.py mesh-check <mesh.glb> [--concept <concept>.png]   # báo cáo lưới + IoU bóng, không cần Blender
 python tools/blender/blender.py mesh-prep <c>_raw_v<NN>.glb --out <dir> --concept <concept>.png   # phôi → nền điêu khắc (§8)
@@ -93,7 +94,7 @@ nén ngay trong `out/<project>/<id>/` → file về đúng `renders3d/<thư mụ
 | 3 | `film-3d-artist`: model (preset, GLB có giấy phép, hoặc `.blend` tự dựng theo concept đã duyệt; sinh vật: phôi Hunyuan3D theo §8) + `ASSETS.md` + bản nháp `shots3d/s<NN>.json` (`blender.py check` sạch); nhiều nhóm sinh vật: đội song song theo `templates/episode/TEAM-3d.md` |
 | 4 | `film-3d-artist`: `turntable` mỗi model chính + một shot mẫu `render --preview` → **G2** (`status.py --gate G2`: turntable, shot mẫu, không vượt trần); duyệt xong: `bundle.py … --shot <shot mẫu> --with-turntables` (§3) |
 | 5 | `film-3d-artist`: `render` mọi shot không dùng lại (`renders3d/s<NN>/`); Nhật ký ghi phút GPU; mỗi shot duyệt: `bundle.py … --shot s<NN>` (§3) |
-| 6 | chỉ khi có `ai_motion`: `video_engine: comfy` → `film-animator` chạy `comfy.py run h3-i2v` với khung `keyframes` (`local-video.md`); `seedance` → như tập `seedance`; không có thì bỏ qua (Nhật ký: `khâu 6 bỏ qua`) |
+| 6 | chỉ khi có `ai_motion`: `video_engine: comfy` → `film-animator` chạy `comfy.py run h3-i2v` với khung `keyframes` (`local-video.md`); shot lai `hybrid.py` lấy khung khoá thẳng từ cảnh style frame đã duyệt bằng `--scene <cảnh>.blend#Camera` (`local-video.md` §9); `seedance` → như tập `seedance`; không có thì bỏ qua (Nhật ký: `khâu 6 bỏ qua`) |
 | 7–10 | `film-compositor`: style có khối `grade:` (vd. `chan-thuc-blender`) thì grade mỗi render trước (§7), rồi dùng chuỗi đã grade (hoặc `beauty/`, `beauty.mp4`) như một clip; sương, nắng, chữ bằng compose kit; âm thanh như mọi tập |
 
 ## 5. `shots.csv` của tập `blender`

@@ -108,7 +108,16 @@ python tools/comfy/comfy.py run qwen-edit --image <khung>.png --prompt "<mô t�
   chậm ~12 lần).
 - **Ảnh tham chiếu:** đưa concept làm `--ref` (mặc định `--ref-mode full`) thì model chép nguyên concept (dáng, nền) và
   bỏ ảnh 1: không làm. Mô tả thiết kế bằng chữ trong prompt. `--ref-mode vl` (ảnh tham chiếu chỉ cho bộ mã hoá đọc) giữ
-  bố cục ảnh 1, chỉ kéo màu về concept: để dành khi cần ép bảng màu.
+  bố cục ảnh 1, chỉ kéo màu và chất về ảnh tham chiếu: dùng khi ảnh tham chiếu là style frame (`hybrid.py` mặc định `vl`).
+
+**Chọn denoise và ref** (thử SHK Q1·T3 ngày 2026-11-27, 4 shot s19/s21/s38/s40; khung khoá Blender 1344×768):
+
+| Cách chạy | Kết quả |
+|---|---|
+| denoise 1.0 + `--ref <style frame>` `--ref-mode full` | Qwen chép bố cục của style frame (sinh vật ở chỗ của style frame), bỏ bố cục Blender; cả khung trống cũng bị vẽ thêm sinh vật. **Không dùng.** |
+| denoise 1.0 + `--ref <style frame>` `--ref-mode vl` | giữ bố cục Blender, nâng bề mặt lên chất style frame. **Mặc định cho khung khoá.** |
+| denoise 0.55–0.7 (mọi ref) | giữ bố cục nhưng gần như không nâng bề mặt; thêm hạt và chấm trắng lạ. Không dùng cho khung khoá |
+| khung đầu trống (sinh vật chưa vào khung) | prompt riêng "the scene only, no creature" (`--edit-prompt-k k1=…`) và không ref (`--edit-ref-k k1=none`): prompt chung của shot làm Qwen tự vẽ thêm con vật |
 - **Prompt âm vô tác dụng ở cfg 1** (`--lightning`): `comfy.py` từ chối `--negative` khi cfg 1. Điều cần tránh viết vào
   prompt; muốn prompt âm thật thì bỏ `--lightning` (40 bước, cfg 4).
 - Cỡ ra = cỡ khung vào (khung Blender cho H3 nên đúng 1344×768): chồng ảnh đã sửa lên render để soát lệch khung trước
@@ -131,7 +140,22 @@ python tools/comfy/hybrid.py approve <tập>/shots3d/s03.json k1=k1_e01.png,k2=k
 python tools/comfy/hybrid.py run <tập>/shots3d/s03.json --media out/<project>/<id> --ledger out/<project>/<id>/ledger.csv \
     --edit-prompt-file edit_s03.txt --motion-prompt-file s03.json      # H3 + ghép → clips/<id>_s03_h3_v01.mp4
 python tools/comfy/hybrid.py status <tập>/shots3d/s03.json --media out/<project>/<id>
+python tools/comfy/hybrid.py run <tập>/shots3d/s21.json --media out/<project>/<id> --ledger out/<project>/<id>/ledger.csv     --scene <tập>/film3d-blender/sf02.blend#Camera --ref <style frame>.png --ref-mode vl     --edit-prompt-file edit_s21.txt --edit-prompt-k k1=edit_s21_k1_empty.txt --edit-ref-k k1=none     --motion-prompt-file s21.json --dry-run      # khung khoá từ cảnh .blend đã duyệt, prompt riêng cho khung trống
 ```
+
+- **Khung khoá từ cảnh `.blend` có sẵn** (`--scene FILE.blend[#Camera]`): `blender.py keyframes|still --scene` mở đúng
+  cảnh đó (trời, mặt trời, sương volume, engine, compositor của cảnh) và chỉ thêm asset của shot (sinh vật); máy quay =
+  camera `#Camera` của cảnh (theo animation của nó, khung shot f = khung cảnh `frame_start + f − 1`), không ghi thì camera
+  của shot3d. Không cần script render phụ. `--look` bị từ chối khi có `--scene` (look là của cảnh). Cảnh được ghi vào
+  `hybrid.json` (đường dẫn, camera, sha256) và vào dấu vân tay asset: đổi cảnh, đổi camera hay sửa file `.blend` → cần
+  `--root` mới.
+- **Ref và prompt từng khung**: `--ref-mode vl|full` chuyển thẳng xuống `comfy.py run qwen-edit` (chỉ khi khung có ref);
+  `--edit-prompt-k k1=F.txt` là prompt của một khung, `--edit-ref-k k1=a.png[,b.png]|none` là ref của một khung (`none` =
+  không ref). Khung không có cờ riêng dùng `--edit-prompt[-file]` và `--ref` chung. Cờ sai (khung không có, file không
+  đọc được) bị từ chối trước khi Blender chạy. Prompt, ref và chế độ được giữ trong `hybrid.json`: lệnh sau không cần ghi
+  lại; đổi prompt của k1 chỉ đánh dấu k1 "made with other settings".
+- **Thư mục làm trước v1.7** (chưa có `ref_mode`) giữ `full` (mặc định cũ) cho tới khi ghi `--ref-mode`: khung đã duyệt
+  không bị đánh dấu chỉ vì mặc định đổi sang `vl`. `vl` là mặc định của thư mục khung khoá mới.
 
 - Các bước (mỗi bước chạy riêng được: `keyframes`, `edit`, `animate`, `assemble`): `blender.py keyframes` (k1 = khung
   đầu, k cuối = khung cuối; `--keys 3` thêm khung giữa bằng `blender.py still`, `--mid <khung>` chọn khung) → `comfy.py run
@@ -159,8 +183,9 @@ python tools/comfy/hybrid.py status <tập>/shots3d/s03.json --media out/<projec
 - **Giới hạn.** Qwen-Edit không nhất quán khung-nối-khung; khối sai (mỏ tròn, mắt lồi, thừa sừng) phải **sửa trong
   Blender trước** – edit chỉ lo bề mặt, khối càng đúng thì càng ít trôi. Ở cận cảnh denoise 1.0 có thể dàn lại khung
   (chủ thể nhỏ đi, dịch ngang): khung khoá lệch render làm H3 giật. Hai khung khoá cùng shot cần khớp nhau: nếu trôi, hạ
-  `--denoise 0.8` (0.75–0.85 giữ dáng, nhưng ở cận cảnh gần như chỉ đổi màu). Không dùng concept làm `--ref` (model chép
-  nguyên concept, bỏ render). Hai đoạn H3 liền nhau lặp lại khung khoá ở chỗ nối (một khung): compositor cắt khi dựng.
+  `--denoise 0.8` (0.75–0.85 giữ dáng, nhưng ở cận cảnh gần như chỉ đổi màu). Không dùng concept làm `--ref` ở chế độ
+  `full` (model chép nguyên concept, bỏ render); style frame làm `--ref` thì để `--ref-mode vl` (bảng "Chọn denoise và
+  ref", §8). Hai đoạn H3 liền nhau lặp lại khung khoá ở chỗ nối (một khung): compositor cắt khi dựng.
 - **Kiểm bằng mắt (người dùng, trước H3)** – mỗi khung đã edit: đếm sừng, chân, ngón/móng, mắt, cánh, dải đuôi đúng thiết
   kế đã duyệt (`CHARACTER.md`); **không mắt công**, không mọc thêm đầu/mặt/chi; chủ thể nằm đúng chỗ của render (khung
   không dịch, không thu nhỏ); mọi khung là cùng một con (màu, hoa văn, mào) và cùng ánh sáng; không chữ, không viền.

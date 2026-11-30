@@ -13,6 +13,12 @@ A spec with `turntable` (blender.py turntable) turns that asset in place in fron
 bounding box, builds a preset:cyc backdrop around both, adds studio lamps (`studio`) and writes still_<view>.png
 before the beauty frames; render.json gets a `turntable` entry. Imported actions (.blend/glTF anim.action) play as an
 NLA strip scaled to the action's own fps (render.json `actions`), so --preview keeps their timing.
+--pose-only builds the shot, poses frame 1 and writes pose.json (objects, camera, world, scene), rendering nothing.
+--scene-mode (blender.py --scene FILE.blend[#Camera] with a spec; Blender opened that .blend): nothing is deleted, no
+look, world or compositor is applied; the .blend's world, sun, volumes, colour management, compositor and (with
+--keep-engine) engine and samples are kept; size, fps and the frame range come from the spec; the shot's assets are
+added; the camera is --scene-camera (its own animation: shot frame f = scene frame frame_start + f - 1) or film_camera
+from the shot3d camera. No passes (the scene's compositor stays); render.json gets "scene": {file, sha256, camera}.
 Progress lines on stdout start with "film-blender:". Exit code 1 (via --python-exit-code) on any error.
 """
 import argparse
@@ -60,6 +66,13 @@ def parse(argv):
     p.add_argument("--samples", type=int, default=None)
     p.add_argument("--size", default=None)
     p.add_argument("--mp4", default=None)
+    p.add_argument("--pose-only", action="store_true", help="build and pose the shot, write pose.json, render nothing")
+    p.add_argument("--scene-mode", action="store_true",
+                   help="the .blend Blender opened is the scene (blender.py --scene): keep its world, sun, volumes, "
+                        "colour management and compositor, add the shot's assets")
+    p.add_argument("--scene-camera", default=None, help="--scene-mode: camera object of the .blend (default: the "
+                                                         "shot3d camera as film_camera)")
+    p.add_argument("--keep-engine", action="store_true", help="--scene-mode: keep the .blend's engine and samples")
     return p.parse_args(argv)
 
 
@@ -634,6 +647,185 @@ def encode_mp4(frames_dir, frames, fps, size, path):
 
 
 # ------------------------------------------------------------------ main
+def write_pose(out, objects, camera, world, scene_info, frames=(1,)):
+    """pose.json v1 (DECISIONS 2.2) of --pose-only: frames, checks, objects, camera, world, scene."""
+    os.makedirs(out, exist_ok=True)
+    data = {"version": 1, "frames": [{"frame": int(f), "focus": None} for f in frames], "checks": {"rotation": []},
+            "objects": sorted(o.name for o in objects), "camera": camera.name if camera else None,
+            "world": world.name if world else None, "scene": scene_info}
+    with open(os.path.join(out, "pose.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    say(f"pose.json: {len(data['objects'])} objects, camera {data['camera']}, world {data['world']} (nothing rendered)")
+
+
+def _cycles_device(sc):
+    """Cycles on the GPU (OptiX, CUDA) when there is one, else CPU: --factory-startup resets the preferences, so a
+    kept Cycles scene would otherwise render on the CPU. -> device label."""
+    want = os.environ.get("FILM_BLENDER_DEVICE", "auto").upper()
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    if want in ("AUTO", "GPU", "OPTIX", "CUDA"):
+        for kind in (("OPTIX", "CUDA") if want in ("AUTO", "GPU") else (want,)):
+            try:
+                prefs.compute_device_type = kind
+            except TypeError:
+                continue
+            prefs.get_devices()
+            gpus = [d for d in prefs.devices if d.type == kind]
+            if gpus:
+                for d in prefs.devices:
+                    d.use = d.type == kind
+                sc.cycles.device = "GPU"
+                return f"{kind}: {gpus[0].name}"
+    prefs.compute_device_type = "NONE"
+    sc.cycles.device = "CPU"
+    return "CPU"
+
+
+def scene_mode(a, shot):
+    """--scene-mode: build the shot's assets into the .blend Blender opened (blender.py --scene), keep its look."""
+    sc = bpy.context.scene
+    blend = bpy.data.filepath
+    if not blend:
+        raise SystemExit("--scene-mode: no .blend is open (blender.py --scene FILE.blend)")
+    out = os.path.abspath(a.out)
+    base_dir = os.path.dirname(os.path.abspath(a.spec))
+    W, H, fps, n = spec.timeline(shot, a.preview)
+    if a.size:
+        W, H = (int(x) for x in a.size.lower().split("x"))
+    frames = spec.parse_frames(a.frames, n) if a.frames else list(range(1, n + 1))
+    seed = int(shot["seed"])
+    start = int(sc.frame_start)
+    scam = None
+    if a.scene_camera:
+        scam = bpy.data.objects.get(a.scene_camera)
+        if scam is None or scam.type != "CAMERA":
+            cams = ", ".join(o.name for o in bpy.data.objects if o.type == "CAMERA") or "none"
+            raise SystemExit(f"--scene-camera {a.scene_camera}: no camera object of that name in {blend} "
+                             f"(cameras: {cams})")
+    sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = W, H, 100
+    sc.render.fps, sc.render.fps_base = fps, 1.0
+    sc.frame_start, sc.frame_end = start, start + n - 1
+    for name in dir(sc.render):
+        if name.startswith("use_stamp"):
+            try:
+                setattr(sc.render, name, False)
+            except (AttributeError, TypeError):
+                pass
+    sc.render.film_transparent = False
+    sc.render.image_settings.media_type = "IMAGE"
+    sc.render.image_settings.file_format = "PNG"
+    sc.render.image_settings.color_mode = "RGB"
+    sc.render.image_settings.color_depth = "8"
+    blend_engine = sc.render.engine
+    keep = a.keep_engine and not (blend_engine.startswith("BLENDER_EEVEE") and a.engine == "cycles")
+    if a.pose_only:                       # no engine or GPU setup: nothing is rendered
+        device, samples = "none (pose only)", None
+    elif keep:
+        if blend_engine == "CYCLES":
+            if a.samples:
+                sc.cycles.samples = a.samples
+            device = _cycles_device(sc)
+            samples = sc.cycles.samples
+        else:
+            if a.samples and blend_engine.startswith("BLENDER_EEVEE"):
+                sc.eevee.taa_render_samples = a.samples
+            device = "GPU (EEVEE)" if blend_engine.startswith("BLENDER_EEVEE") else blend_engine
+            samples = getattr(sc.eevee, "taa_render_samples", None)
+    else:
+        engine = a.engine or shot["engine"]
+        samples = a.samples or shot.get("samples") or (64 if engine == "cycles" else 32)
+        device = setup_engine(sc, engine, samples, seed)
+    if shot["passes"] and a.passes not in ("", "none"):
+        say("--scene-mode: no depth/normal/line/mask passes (the scene's compositor is kept)")
+    coll = sc.collection
+    before = set(bpy.data.objects)
+    built = []
+    for k, asset in enumerate(shot["assets"], 1):
+        root, rig, meshes = build_asset(asset, k, base_dir, seed, coll, fps, shot["fps"])
+        built.append((asset, root, rig))
+    added = [o for o in bpy.data.objects if o not in before]
+    if start != 1:                       # imported actions start at frame 1: move them to the scene's first frame
+        for o in added:
+            ad = o.animation_data
+            for tr in (ad.nla_tracks if ad else []):
+                if tr.name == "film_action":
+                    for st in tr.strips:
+                        st.frame_start_ui = st.frame_start_ui + start - 1
+    if scam is not None:
+        cam = scam
+    else:
+        cam = bpy.data.objects.new("film_camera", bpy.data.cameras.new("film_camera"))
+        coll.objects.link(cam)
+        cam.data.sensor_fit = "VERTICAL"
+        cam.data.sensor_height = sensor_height(shot["size"])
+        cam.data.sensor_width = 36.0
+        cam.data.clip_start = min(0.05, shot["depth_range"][0] * 0.5)
+        cam.data.clip_end = max(1000.0, shot["depth_range"][1] * 4)
+    sc.camera = cam
+
+    def pose(f):
+        t = spec.frame_time(f, fps)
+        sc.frame_set(start + f - 1)
+        for asset, root, rig in built:
+            root.location = spec.asset_position(asset, t)
+            rot = [math.radians(x) for x in asset["rot"]]
+            yaw = spec.path_heading(asset, t, 1.0 / fps)
+            if yaw is not None:
+                rot[2] += math.radians(yaw)
+            root.rotation_euler = rot
+            root.scale = spec.scale3(asset["scale"])
+            anim = asset.get("anim") or {}
+            if rig and (anim.get("action") or rig["kind"] == "giot"):
+                presets.animate(rig, anim.get("action", "idle"), t, anim.get("speed", 1.0))
+        if scam is None:
+            place_camera(cam, spec.camera_at(shot, t, fps))
+
+    with open(blend, "rb") as f:
+        bsha = hashlib.sha256(f.read()).hexdigest()
+    scene_info = {"file": blend, "sha256": bsha, "camera": a.scene_camera}
+    say(f"scene built: {W}x{H} {fps} fps, {len(frames)} of {n} frames, scene {os.path.basename(blend)} (frame "
+        f"{start}..{start + n - 1}), engine {sc.render.engine} ({device}), camera {cam.name}, {len(added)} objects added")
+    if a.pose_only:
+        pose(frames[0])
+        write_pose(out, bpy.data.objects, cam, sc.world, {"file": blend, "camera": a.scene_camera}, frames[:1])
+        return
+    os.makedirs(os.path.join(out, "beauty"), exist_ok=True)
+    times = []
+    t_all = time.perf_counter()
+    for i, f in enumerate(frames, 1):
+        pose(f)
+        sc.render.filepath = os.path.join(out, "beauty", f"{f:04d}.png")
+        t0 = time.perf_counter()
+        bpy.ops.render.render(write_still=True)
+        dt = time.perf_counter() - t0
+        times.append(round(dt, 3))
+        say(f"frame {f} ({i}/{len(frames)}) {dt:.2f} s")
+    total = time.perf_counter() - t_all
+    mp4 = None
+    if a.mp4:
+        encode_mp4(os.path.join(out, "beauty"), frames, fps, (W, H), os.path.abspath(a.mp4))
+        mp4 = {"file": os.path.relpath(os.path.abspath(a.mp4), out).replace(os.sep, "/"), "encoder": "blender"}
+        say(f"mp4 {a.mp4}")
+    with open(a.spec, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    info = {
+        "tool": "tools/blender/scene.py", "spec": os.path.abspath(a.spec), "spec_sha256": sha,
+        "blender": bpy.app.version_string, "engine": sc.render.engine, "device": device, "look": "scene",
+        "size": [W, H], "fps": fps, "frame_count": n, "frames": [frames[0], frames[-1]] if frames == list(
+            range(frames[0], frames[-1] + 1)) else frames, "preview": bool(a.preview), "samples": samples, "seed": seed,
+        "passes": [], "depth_range": shot["depth_range"], "masks": [],
+        "camera": a.scene_camera or shot["camera"]["move"], "seconds_per_frame": times,
+        "mean_seconds_per_frame": round(sum(times) / len(times), 3), "total_seconds": round(total, 2), "mp4": mp4,
+        "scene": scene_info, "scene_frames": [start, start + n - 1],
+        "world": sc.world.name if sc.world else None,
+    }
+    if ACTIONS:
+        info["actions"] = ACTIONS
+    with open(os.path.join(out, "render.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2)
+    say(f"done: {len(frames)} frames, {info['mean_seconds_per_frame']} s/frame -> {out}")
+
+
 def main():
     a = parse(sys.argv)
     data, errors = spec.load(a.spec)
@@ -642,6 +834,8 @@ def main():
             print(f"film-blender: spec error {e}", file=sys.stderr)
         raise SystemExit(2)
     shot = spec.normalize(data)
+    if a.scene_mode:
+        return scene_mode(a, shot)
     if a.look:
         if a.look not in spec.look_ids():
             raise SystemExit(f"unknown look {a.look}")
@@ -706,6 +900,14 @@ def main():
     cam.data.clip_start = min(0.05, shot["depth_range"][0] * 0.5)
     cam.data.clip_end = max(1000.0, shot["depth_range"][1] * 4)
     tstate = turntable_setup(shot, built, coll, seed, (W, H)) if shot.get("turntable") else None
+    if a.pose_only:                         # minimal --pose-only: frame 1 posed, pose.json, nothing rendered
+        t = spec.frame_time(frames[0], fps)
+        sc.frame_set(frames[0])
+        for asset, root, rig in built:
+            root.location = spec.asset_position(asset, t)
+        place_camera(cam, tstate["camera"] if tstate else spec.camera_at(shot, t, fps))
+        write_pose(out, bpy.data.objects, cam, sc.world, None, frames[:1])
+        return
 
     ctx = looks.Context(sc, cfg, shot, engine, masks, H / 1080.0)
     if "hdri" in shot["world"]:

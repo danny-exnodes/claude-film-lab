@@ -80,7 +80,7 @@ class Cp1252Console(TmpDirCase, unittest.TestCase):
         self.assertIn(code, (0, 1), err)
 
     def test_help_of_every_cli(self):
-        for tool in ("bundle.py", "styleframes.py", "ark.py", "rename_episode.py", "drive_sync.py"):
+        for tool in ("bundle.py", "styleframes.py", "ark.py", "rename_episode.py", "drive_sync.py", "georef.py"):
             code, out, err = self.run_tool(str(TOOLS / tool), "--help", cwd=REPO)
             self.assertEqual(code, 0, tool + err)
 

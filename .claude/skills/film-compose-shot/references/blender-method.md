@@ -238,3 +238,27 @@ Lỗi đã gặp, soi trước khi nộp:
 
 Ví dụ trong dự án (dữ liệu dự án, không nằm trong repo): công thức bối cảnh đàn tế, file LOCATION-RECIPE.md trong thư mục
 film3d-blender/dan-te của tập Q1·T3 – thứ tự dựng, camera, vật liệu, matte, số đo so với style frame.
+
+## Bố cục từ địa lý thật (`tools/georef.py`)
+
+Sa bàn (bối cảnh rộng: dãy trùng điệp, sông, ruộng, làng) có thể lấy **bố cục** từ một vùng có thật bằng dữ liệu mở
+(#104), thay cho dựng tay từ đầu. Dữ liệu quyết định bố cục (dãy, thung lũng, lòng sông, làng, đường); công cụ của lab
+quyết định **hình vách và đỉnh**: DEM 30 m quá mềm (thử nghiệm 2026-11-28: 11–18 % diện tích dốc hơn 45° so với 31 % ở sa
+bàn dựng tay) nên `build` dựng vách bằng `--steep`, `--cliff`, chi tiết ridged, lọc xói mòn `--erosion`, rồi Hunyuan cho
+khối đá chính khi cần.
+
+1. `python3 tools/georef.py plan --center <lat>,<lon> --size-km 6 --out out/<project>/georef/<slug>` – không gọi mạng: ô
+   DEM/WorldCover, cửa sổ, dung lượng ước lượng, dòng credit. Báo chủ lab dung lượng, **hỏi trước khi tải**.
+2. `python3 tools/georef.py fetch … --yes` chỉ sau khi chủ lab đồng ý (đọc cửa sổ bằng range request: vài MB mỗi lớp).
+   Ô DEM đã có trên máy: `--dem-file <tile.tif>` (không tải, không cần `--yes` cho lớp đó).
+3. `python3 tools/georef.py build --out out/<project>/georef/<slug> --grid 1280 --cliff 0.85 --erosion 12 --preview` →
+   `build_v<NN>/terrain.npz` (khoá như `k3_terrain.npz`: `height` float32, hàng 0 = bắc, `size_m`, `river`,
+   `water_level`), `region/region.npz` (`cls` 0 rừng · 1 ruộng lúa · 2 làng · 3 sông · 4 bãi cát · 5 đá · 6 cỏ, `names`),
+   `region/layout.json` (làng, đường, nhà từ OSM), `vectors.json`, `s2_rgb.png` + `palette.json` (màu tham chiếu),
+   `georef.json` (gốc toạ độ = tâm, x đông, y bắc, cùng hệ với `route.json` của flycam). Mỏ đá / khu công nghiệp gần vách
+   (WorldCover xây dựng/đất trống cạnh dốc > 35°) được thay bằng đá/rừng (`--keep-quarries` để giữ).
+4. Ghi credit vào `ASSETS.md`: `python3 tools/georef.py credits --out out/<project>/georef/<slug> --markdown`.
+
+**Ảnh Google Maps/Earth, Bing, Esri, Mapbox không bao giờ là đầu vào dựng** (điều khoản cấm thu thập tự động và tạo nội
+dung từ ảnh của họ): chỉ làm tham chiếu tinh thần cho người xem, như ảnh sách của chủ dự án. Nguồn, giấy phép, định dạng:
+`tools/geo/README.md`.

@@ -26,6 +26,19 @@ with `git rev-parse --git-common-dir`; outside git: this repo). The holder write
 a path (callers pass short job names such as "blender render s21"). The operating system frees the lock when the
 holder dies (Windows msvcrt.locking, POSIX flock); a stale gpu.owner is ignored and cleaned by `status`.
 
+LIGHT JOBS - a second slot (2026-11-30, the lab owner: "thử áp dụng quy tắc cho chạy 2 agent song song khi GPU còn dư
+xem. nhớ đặt rules và có các cổng check kỹ"): `gpu_run.py --light [--vram GB] -- <cmd>` (or gpu_lock(light=True,
+vram=GB), or FILM_GPU_LIGHT=<GB> for in-process callers) declares a small job (clip/still/turntable preview, TRELLIS,
+Qwen-Edit; at most LIGHT_VRAM_MAX GB). A light job takes slot 1 when it is free; otherwise it may take slot 2
+(gpu2.lock, holder in gpu2.owner) only when ALL gates pass at that moment:
+  gate 1  slot 1 is held by a job that declared itself light (a heavy or unknown holder always runs alone);
+  gate 2  nvidia-smi answers, and free VRAM >= the declared vram + LIGHT_VRAM_MARGIN GB;
+  gate 3  GPU temperature < LIGHT_TEMP_MAX C;
+  gate 4  the declared vram <= LIGHT_VRAM_MAX GB (bigger declarations run as heavy).
+A heavy job (the default: Cycles film renders, simulations, H3, anything not declared light) takes slot 1 and then
+waits for slot 2 too, so it always runs alone. Lock order is always slot 1 then slot 2 (no deadlock); a light job never
+holds both. While a light job runs in slot 2, gpu_run checks VRAM every LIGHT_WATCH s and warns on stderr when free
+VRAM falls under LIGHT_VRAM_FLOOR GB. `status` shows both slots.
 Env: FILM_GPU_LOCK (another lock file; gpu.owner goes next to it), FILM_GPU_QUEUE=0 (no lock at all: gpu_run runs
 the command at once, gpu_lock() does nothing), FILM_GPU_WAIT (default seconds to wait in blender.py/comfy.py),
 FILM_GPU_HELD (set by the holder for its children; never set it by hand).
@@ -54,6 +67,12 @@ LABEL_MAX = 60
 LABEL_BAD = re.compile(r"[^A-Za-z0-9 _.:/-]+")
 HELD_ENV = "FILM_GPU_HELD"
 TERM_GRACE = 10.0               # seconds the command gets to exit after terminate() before it is killed
+LIGHT_VRAM_DEFAULT = 6.0        # GB a light job is assumed to need when it does not say
+LIGHT_VRAM_MAX = 8.0            # a job declaring more than this is not light (gate 4)
+LIGHT_VRAM_MARGIN = 3.0         # GB that must stay free on top of the declared need (gate 2)
+LIGHT_TEMP_MAX = 83             # C (gate 3)
+LIGHT_VRAM_FLOOR = 1.0          # GB: warn while two jobs run and free VRAM drops under this
+LIGHT_WATCH = 15.0              # seconds between VRAM checks of a slot-2 job
 
 if os.name == "nt":
     import msvcrt
@@ -102,6 +121,49 @@ def owner_path(lock=None):
     return os.path.join(os.path.dirname(lock or lock_path()), "gpu.owner")
 
 
+def lock2_path(lock=None):
+    return os.path.join(os.path.dirname(lock or lock_path()), "gpu2.lock")
+
+
+def owner2_path(lock=None):
+    return os.path.join(os.path.dirname(lock or lock_path()), "gpu2.owner")
+
+
+def gpu_query():
+    """(free_gb, total_gb, temp_c) from nvidia-smi, or None when it cannot be read (then no second slot).
+    FILM_GPU_FAKE_SMI="free,total,temp" (MiB, MiB, C) replaces nvidia-smi in tests."""
+    fake = os.environ.get("FILM_GPU_FAKE_SMI")
+    try:
+        if fake:
+            first = fake
+        else:
+            r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free,memory.total,temperature.gpu",
+                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
+            first = r.stdout.strip().splitlines()[0]
+        free, total, temp = (float(x) for x in first.split(","))
+        return free / 1024.0, total / 1024.0, temp
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def light_gate(vram, lock=None):
+    """(ok, reason): the four gates for running a light job in slot 2 next to the slot-1 holder."""
+    if vram > LIGHT_VRAM_MAX:
+        return False, f"declared {vram:g} GB > {LIGHT_VRAM_MAX:g} GB: not a light job"
+    owner = read_owner(lock)
+    if not owner or not owner.get("light"):
+        return False, "slot 1 holder is heavy or unknown: it runs alone"
+    q = gpu_query()
+    if q is None:
+        return False, "nvidia-smi unreadable"
+    free, _total, temp = q
+    if free < vram + LIGHT_VRAM_MARGIN:
+        return False, f"free VRAM {free:.1f} GB < {vram:g} + {LIGHT_VRAM_MARGIN:g} GB"
+    if temp >= LIGHT_TEMP_MAX:
+        return False, f"GPU {temp:.0f} C >= {LIGHT_TEMP_MAX} C"
+    return True, f"free VRAM {free:.1f} GB, {temp:.0f} C"
+
+
 def enabled():
     return (os.environ.get("FILM_GPU_QUEUE") or "1").strip().lower() not in ("0", "off", "no", "false")
 
@@ -122,10 +184,10 @@ def clean_label(label):
 
 
 # --- owner file --------------------------------------------------------------------------------------------------
-def read_owner(lock=None):
+def read_owner(lock=None, path=None):
     """The owner JSON as a dict, or None (no file, unreadable)."""
     try:
-        with open(owner_path(lock), encoding="utf-8") as f:
+        with open(path or owner_path(lock), encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
@@ -135,13 +197,16 @@ def read_owner(lock=None):
 def describe(owner):
     if not owner:
         return "unknown (no gpu.owner)"
-    return f"{owner.get('label', '?')} · pid {owner.get('pid', '?')} · since {owner.get('since', '?')}"
+    kind = f" · light {owner.get('vram')} GB" if owner.get("light") else ""
+    return f"{owner.get('label', '?')} · pid {owner.get('pid', '?')} · since {owner.get('since', '?')}{kind}"
 
 
-def _write_owner(lock, label):
-    path = owner_path(lock)
+def _write_owner(lock, label, light=False, vram=None, path=None):
+    path = path or owner_path(lock)
     data = {"label": label, "pid": os.getpid(),
             "since": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+    if light:
+        data["light"], data["vram"] = True, vram
     tmp = f"{path}.{os.getpid()}.tmp"
     for _ in range(5):                  # Windows: a reader may have the file open for a moment
         try:
@@ -157,10 +222,10 @@ def _write_owner(lock, label):
     return data                         # the owner file is advisory: the lock itself is what counts
 
 
-def _remove_owner(lock):
+def _remove_owner(lock, path=None):
     for _ in range(5):
         try:
-            os.remove(owner_path(lock))
+            os.remove(path or owner_path(lock))
             return
         except FileNotFoundError:
             return
@@ -201,8 +266,11 @@ def held_by_parent(lock=None):
     held = (os.environ.get(HELD_ENV) or "").strip()
     if not held:
         return False
-    owner = read_owner(lock)
-    return bool(owner) and str(owner.get("pid")) == held
+    for path in (owner_path(lock), owner2_path(lock)):
+        owner = read_owner(lock, path)
+        if owner and str(owner.get("pid")) == held:
+            return True
+    return False
 
 
 def status(lock=None):
@@ -218,12 +286,36 @@ def status(lock=None):
     return read_owner(lock), False
 
 
+def status2(lock=None):
+    """(holder dict or None, free?) of slot 2."""
+    lock2 = lock2_path(lock)
+    if not os.path.exists(lock2):
+        return None, True
+    with _open(lock2) as f:
+        if _try_lock(f):
+            _remove_owner(lock, owner2_path(lock))
+            _unlock(f)
+            return None, True
+    return read_owner(lock, owner2_path(lock)), False
+
+
+def _light_default():
+    """FILM_GPU_LIGHT=<GB> makes in-process callers light (blender.py, comfy.py); empty/0 = heavy."""
+    try:
+        v = float(os.environ.get("FILM_GPU_LIGHT") or 0)
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
 @contextlib.contextmanager
-def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False):
-    """Hold the lab's GPU lock for the block. wait: seconds before GpuBusy is raised (None = no limit).
+def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, light=None, vram=None):
+    """Hold the lab's GPU for the block. wait: seconds before GpuBusy is raised (None = no limit).
+    light=True (or FILM_GPU_LIGHT=<GB>): a small job that may share the GPU with another light job (slot 2, gated:
+    see the module doc); vram: GB it needs (default LIGHT_VRAM_DEFAULT). Heavy jobs (default) hold both slots.
     on_wait(owner dict or None): called when the wait starts and when the holder changes (for a progress line).
-    Yields the owner dict written for this job, or None when no lock was taken (FILM_GPU_QUEUE=0, or the lock is
-    already held by this process or by the parent job that started us)."""
+    Yields the owner dict written for this job (with "slot": 1|2), or None when no lock was taken (FILM_GPU_QUEUE=0,
+    or the lock is already held by this process or by the parent job that started us)."""
     global _depth
     lock = lock_path()
     if not enabled() or _depth > 0 or held_by_parent(lock):
@@ -233,15 +325,34 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False):
         finally:
             _depth -= 1
         return
+    if light is None:
+        env_gb = _light_default()
+        light, vram = (True, vram or env_gb) if env_gb else (False, vram)
+    vram = float(vram or LIGHT_VRAM_DEFAULT) if light else None
+    if light and vram > LIGHT_VRAM_MAX:
+        light, vram = False, None             # gate 4: too big to share, runs alone
     label = clean_label(label)
-    f = _open(lock)
-    t0, last = time.monotonic(), ()
+    f1, f2 = _open(lock), _open(lock2_path(lock))
+    t0, last, held = time.monotonic(), (), []
+    slot = 0
     try:
-        while not _try_lock(f):
+        while True:
+            if _try_lock(f1):
+                held.append(f1)
+                slot = 1
+                break
+            if light:
+                ok, _why = light_gate(vram, lock)
+                if ok and _try_lock(f2):
+                    if light_gate(vram, lock)[0]:          # re-check: the slot-1 holder may have changed
+                        held.append(f2)
+                        slot = 2
+                        break
+                    _unlock(f2)
             owner = read_owner(lock)
             waited = time.monotonic() - t0
             if owner is None and waited < OWNER_GRACE and (wait is None or waited < wait):
-                time.sleep(0.05)            # the holder took the lock a moment ago: its owner file is on the way
+                time.sleep(0.05)
                 continue
             key = (owner or {}).get("pid"), (owner or {}).get("label")
             if key != last:
@@ -255,11 +366,31 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False):
             if wait is not None and waited >= wait:
                 raise GpuBusy(waited, owner)
             time.sleep(POLL if wait is None else max(0.0, min(POLL, wait - waited)))
-        if last and not quiet:
-            print(f"gpu: got the GPU after {time.monotonic() - t0:.0f} s ({label})", file=sys.stderr, flush=True)
-        owner = _write_owner(lock, label)
+        if slot == 1:
+            owner = _write_owner(lock, label, light, vram)
+            if not light:                         # heavy: also wait for a light job in slot 2 to finish
+                said = False
+                while not _try_lock(f2):
+                    other = read_owner(lock, owner2_path(lock))
+                    if not said and not quiet:
+                        said = True
+                        print(f"gpu: waiting for slot 2 to empty (held by: {describe(other)})",
+                              file=sys.stderr, flush=True)
+                    waited = time.monotonic() - t0
+                    if wait is not None and waited >= wait:
+                        raise GpuBusy(waited, other)
+                    time.sleep(POLL)
+                held.append(f2)
+        else:
+            owner = _write_owner(lock, label, light, vram, path=owner2_path(lock))
+        if (last or slot == 2) and not quiet:
+            kind = f", light {vram:g} GB" if light else ""
+            print(f"gpu: got the GPU (slot {slot}{kind}) after {time.monotonic() - t0:.0f} s ({label})",
+                  file=sys.stderr, flush=True)
+        if slot == 2:
+            owner = dict(owner, slot=2)          # slot 1 yields the owner file as before
         prev = os.environ.get(HELD_ENV)
-        os.environ[HELD_ENV] = str(os.getpid())         # children (Blender, a nested tool) inherit it
+        os.environ[HELD_ENV] = str(os.getpid())
         _depth += 1
         try:
             yield owner
@@ -269,14 +400,16 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False):
                 os.environ.pop(HELD_ENV, None)
             else:
                 os.environ[HELD_ENV] = prev
-            _remove_owner(lock)
-            _unlock(f)
+            _remove_owner(lock, owner2_path(lock) if slot == 2 else None)
     finally:
-        f.close()
+        for f in reversed(held):
+            _unlock(f)
+        f1.close()
+        f2.close()
 
 
 # --- CLI -----------------------------------------------------------------------------------------------------------
-USAGE = "usage: gpu_run.py [--label L] [--wait SEC] -- <command ...>  |  gpu_run.py status"
+USAGE = "usage: gpu_run.py [--label L] [--wait SEC] [--light [--vram GB]] -- <command ...>  |  gpu_run.py status"
 
 
 def _parse(argv):
@@ -340,7 +473,50 @@ def stop_child(proc, grace=None):
         proc.wait()
 
 
-def _run_locked(cmd, label, wait):
+def _split_light(argv):
+    """Take --light / --vram GB out of argv (before the command); returns (argv, light, vram)."""
+    out, light, vram, i = [], False, None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            out += argv[i:]
+            break
+        if a == "--light":
+            light = True
+        elif a == "--vram" and i + 1 < len(argv):
+            try:
+                vram = float(argv[i + 1])
+            except ValueError:
+                raise SystemExit(f"gpu_run: --vram must be GB, not {argv[i + 1]!r}\n{USAGE}") from None
+            i += 1
+        elif a.startswith("--vram="):
+            return _split_light(argv[:i] + ["--vram", a.split("=", 1)[1]] + argv[i + 1:])
+        elif not a.startswith("-") and (not out or out[-1] not in ("--label", "--wait")):
+            out += argv[i:]                    # the command starts here
+            break
+        else:
+            out.append(a)
+        i += 1
+    return out, light, vram
+
+
+def _watch_vram(proc, label):
+    """Slot-2 job: warn on stderr while free VRAM is under LIGHT_VRAM_FLOOR (two jobs share the GPU)."""
+    warned = False
+    while proc.poll() is None:
+        try:
+            proc.wait(timeout=LIGHT_WATCH)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        q = gpu_query()
+        if q and q[0] < LIGHT_VRAM_FLOOR and not warned:
+            warned = True
+            print(f"gpu: WARNING free VRAM {q[0]:.1f} GB < {LIGHT_VRAM_FLOOR:g} GB while sharing the GPU ({label})",
+                  file=sys.stderr, flush=True)
+
+
+def _run_locked(cmd, label, wait, light=False, vram=None):
     """Run cmd under the GPU lock; a stop signal stops the command before the lock is released."""
     fired = []
 
@@ -355,13 +531,15 @@ def _run_locked(cmd, label, wait):
             prev[sig] = signal.signal(sig, on_stop)
     proc = None
     try:
-        with gpu_lock(label, wait):
+        with gpu_lock(label, wait, light=light or None, vram=vram) as held:
             try:
                 try:
                     proc = subprocess.Popen(cmd)
                 except OSError as e:
                     print(f"gpu_run: cannot run {cmd[0]}: {e}", file=sys.stderr)
                     return 127
+                if held and held.get("slot") == 2:
+                    _watch_vram(proc, label)
                 while True:
                     try:
                         return proc.wait()
@@ -392,8 +570,12 @@ def main(argv=None):
             return 0
         owner, free = status()
         print("free" if free else describe(owner))
+        owner2, free2 = status2()
+        if not free2 and owner2:            # a heavy job holds slot 2 silently (no gpu2.owner)
+            print(f"slot 2: {describe(owner2)}")
         return 0
     try:
+        argv, light, vram = _split_light(argv)
         label, wait, cmd = _parse(argv)
     except SystemExit as e:
         print(e, file=sys.stderr)
@@ -405,7 +587,7 @@ def main(argv=None):
         print("gpu: FILM_GPU_QUEUE=0: running without the GPU lock", file=sys.stderr, flush=True)
         return subprocess.call(cmd)
     try:
-        return _run_locked(cmd, label, wait)
+        return _run_locked(cmd, label, wait, light, vram)
     except GpuBusy as e:
         print(f"gpu_run: {e}; the command was not run", file=sys.stderr)
         return BUSY_EXIT

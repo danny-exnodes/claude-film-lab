@@ -26,8 +26,8 @@ with `git rev-parse --git-common-dir`; outside git: this repo). The holder write
 a path (callers pass short job names such as "blender render s21"). The operating system frees the lock when the
 holder dies (Windows msvcrt.locking, POSIX flock); a stale gpu.owner is ignored and cleaned by `status`.
 
-LIGHT JOBS - a second slot (2026-11-30, the lab owner: "thử áp dụng quy tắc cho chạy 2 agent song song khi GPU còn dư
-xem. nhớ đặt rules và có các cổng check kỹ"): `gpu_run.py --light [--vram GB] -- <cmd>` (or gpu_lock(light=True,
+LIGHT JOBS - a second slot (2026-11-30, asked by the lab owner: let two agents share the GPU when it has room,
+with rules and careful gates): `gpu_run.py --light [--vram GB] -- <cmd>` (or gpu_lock(light=True,
 vram=GB), or FILM_GPU_LIGHT=<GB> for in-process callers) declares a small job (clip/still/turntable preview, TRELLIS,
 Qwen-Edit; at most LIGHT_VRAM_MAX GB). A light job takes slot 1 when it is free; otherwise it may take slot 2
 (gpu2.lock, holder in gpu2.owner) only when ALL gates pass at that moment:

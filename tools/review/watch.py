@@ -25,6 +25,14 @@ two consecutive scans saw the same size and mtime and that mtime is 3 s old (a .
 did not take is tried again on the next scan. Only folders and files inside out/<project>/ are read: --dir must be
 relative without '..', and symlinks, junctions and anything whose real path leads outside are skipped.
 Offline-safe like every publisher: without a server it keeps scanning and retries.
+GLB (review-models): one Blender run writes the full GLB (actions with skins when the .blend has any: --animations
+auto), its light <stem>_preview.glb (<= --preview-tris rendered triangles, Draco) and the mesh sidecar <stem>_mesh.json;
+the step shows the preview, the full file loads on request (glbstep.py). A .blend saved again with the same content
+fingerprint is not exported (bpy_export_glb.py --skip-if); a GLB with the same bytes as the last export is removed.
+<blend stem>_motion.json beside the .blend (blender.py motion-check --json) goes into the sidecar. Options: flags
+--no-preview --no-full --preview-tris N --no-draco, or out/<project>/watch.json (--config; keys dirs, rules, glb
+{preview, full, preview_tris, draco, animations, max_glb_mb, decimate, preview_from_glb}, since, interval; CLI wins;
+tools/review/watch.example.json).
 """
 import argparse
 import json
@@ -56,6 +64,119 @@ BLEND_SETTLE = 20.0               # ... before a saved .blend is exported
 DEFAULT_DIRS = ("characters", "locations")
 MAX_PER_SCAN = 40                 # publishes per scan (a big first run is spread over a few scans)
 EXPORT_TIMEOUT = 1800
+# --- GLB export options and watch.json (review-models) ------------------------------------------------------------
+GLBSTEP = os.path.join(HERE, "glbstep.py")
+WEB_GLB = os.path.join(LAB, "tools", "blender", "web_glb.py")
+GLB_DEFAULTS = {"preview": True, "full": True, "preview_tris": 300_000, "draco": True, "animations": "auto",
+                "max_glb_mb": 60.0, "decimate": None, "preview_from_glb": True}
+CONFIG_KEYS = {"dirs", "rules", "glb", "since", "interval"}
+UNCHANGED = object()              # run_export: the content fingerprint did not change (nothing written)
+_GLBSTEP = []
+
+
+class ConfigError(Exception):
+    """A watch.json that cannot be used (exit 2)."""
+
+
+def load_glbstep():
+    """tools/review/glbstep.py loaded by path (None when missing)."""
+    if not _GLBSTEP:
+        mod = None
+        if os.path.isfile(GLBSTEP):
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("film_review_glbstep", GLBSTEP)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+            except Exception as e:
+                say(f"glbstep.py not loaded ({type(e).__name__}: {e})")
+                mod = None
+        _GLBSTEP.append(mod)
+    return _GLBSTEP[0]
+
+
+def _sha256(path):
+    import hashlib
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def load_config(root, rel="watch.json", explicit=False):
+    """out/<project>/watch.json -> dict of the known keys (validated). The file must be a plain file inside the
+    project folder (relative path, no '..', no link); a missing default file is {} (an explicit --config must exist).
+    Unknown keys: one warning each. Raises ConfigError on bad values."""
+    why = bad_dir(rel)
+    if why:
+        raise ConfigError(f"--config {rel!r} {why}")
+    path = os.path.join(root, rel)
+    if not os.path.lexists(path):
+        if explicit:
+            raise ConfigError(f"no {path}")
+        return {}
+    real_root = os.path.realpath(root)
+    if is_link(path) or not os.path.realpath(path).startswith(real_root.rstrip(os.sep) + os.sep) \
+            or not os.path.isfile(path):
+        raise ConfigError(f"{path}: not a plain file inside {root} (links are never followed)")
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ConfigError(f"{path}: {e}")
+    if not isinstance(cfg, dict):
+        raise ConfigError(f"{path}: must be a JSON object")
+    for k in sorted(set(cfg) - CONFIG_KEYS):
+        say(f"{os.path.basename(path)}: unknown key {k!r} ignored (known: {', '.join(sorted(CONFIG_KEYS))})")
+    out = {}
+    if "dirs" in cfg:
+        d = cfg["dirs"]
+        if not isinstance(d, list) or not all(isinstance(x, str) for x in d):
+            raise ConfigError("dirs must be a list of folders relative to out/<project>/")
+        for x in d:
+            if bad_dir(x):
+                raise ConfigError(f"dirs: {x!r} {bad_dir(x)}")
+        out["dirs"] = d
+    if "rules" in cfg:
+        if not isinstance(cfg["rules"], list) or not all(isinstance(r, dict) for r in cfg["rules"]):
+            raise ConfigError("rules must be a list of objects (the watch rule format)")
+        out["rules"] = cfg["rules"]
+    for k, lo in (("since", 0.0), ("interval", 0.5)):
+        if k in cfg:
+            v = cfg[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < lo:
+                raise ConfigError(f"{k} must be a number >= {lo:g}")
+            out[k] = float(v)
+    if "glb" in cfg:
+        g = cfg["glb"]
+        if not isinstance(g, dict):
+            raise ConfigError("glb must be an object")
+        glb = {}
+        for k, v in g.items():
+            if k not in GLB_DEFAULTS:
+                say(f"{os.path.basename(path)}: unknown glb key {k!r} ignored (known: {', '.join(GLB_DEFAULTS)})")
+                continue
+            if k in ("preview", "full", "draco", "preview_from_glb"):
+                ok = isinstance(v, bool)
+            elif k == "preview_tris":
+                ok = isinstance(v, int) and not isinstance(v, bool) and v >= 1000
+            elif k == "animations":
+                ok = v in ("auto", "on", "off")
+            elif k == "max_glb_mb":
+                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+            else:                                   # decimate
+                ok = v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and 0.01 <= v <= 1)
+            if not ok:
+                raise ConfigError(f"glb.{k}: bad value {v!r}")
+            glb[k] = v
+        if glb.get("full") is False and glb.get("preview") is False:
+            raise ConfigError("glb: full and preview cannot both be false (use --no-glb)")
+        out["glb"] = glb
+    return out
 
 
 def say(msg):
@@ -347,7 +468,11 @@ class Watcher:
             return rv.step(label, image=path)
         return rv.render(label, video=path, duration=mp4_duration(path), engine="blender")
 
-    # ------------------------------------------------------------------ .blend -> GLB
+    # ------------------------------------------------------------------ .blend -> GLB (review-models)
+    def glb_opt(self, key):
+        """watch.json `glb` options and the CLI flags (main() sets self.glb_opts), else GLB_DEFAULTS."""
+        return (getattr(self, "glb_opts", None) or {}).get(key, GLB_DEFAULTS[key])
+
     def export_if_saved(self, unit, now, first):
         blend = self.blends(unit)
         if not blend:
@@ -367,43 +492,131 @@ class Watcher:
             return 0
         rv = self.review(unit)
         if rec.get("mtime") != st.st_mtime or not rec.get("glb") or not os.path.isfile(rec["glb"]):
-            glb = self.export(unit, blend, rv)
-            if not glb:
-                self.state["blends"][key] = {"mtime": st.st_mtime, "posted": True, "failed": True}
+            res = self.export(unit, blend, rv, skip_if=rec.get("fingerprint"))
+            if res is UNCHANGED:                 # saved again, nothing visible changed: no export, no step (#84)
+                rec = dict(rec, mtime=st.st_mtime, posted=True)
+                rec.pop("failed", None)
+                self.state["blends"][key] = rec
                 return 0
-            rec = {"mtime": st.st_mtime, "glb": glb, "posted": False}
+            if not res:
+                self.state["blends"][key] = dict(rec, mtime=st.st_mtime, posted=True, failed=True)
+                return 0
+            sha = _sha256(res["full"])
+            if sha and sha == rec.get("sha"):    # the same GLB bytes as the last export: remove the new files
+                for p in res["files"]:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                self.state["blends"][key] = dict(rec, mtime=st.st_mtime, posted=True,
+                                                 fingerprint=res.get("fingerprint") or rec.get("fingerprint"))
+                say(f"{os.path.basename(blend)}: same GLB as the last export, not published again")
+                return 0
+            rec = {"mtime": st.st_mtime, "glb": res["step"], "full": res["full"] if res["full_kept"] else None,
+                   "preview": res["preview"], "mesh": res["mesh"], "stats": res["stats"], "posted": False,
+                   "fingerprint": res.get("fingerprint"), "sha": sha}
             self.state["blends"][key] = rec
-        stats = dict(glb_stats(rec["glb"]), glb_bytes=os.path.getsize(rec["glb"]))
-        if os.path.isfile(rec["glb"] + ".json"):
+        extra = {}
+        if rec.get("stats") and os.path.isfile(rec["stats"]):
             try:
-                with open(rec["glb"] + ".json", encoding="utf-8") as f:
-                    stats.update({k: v for k, v in json.load(f).items() if k in ("verts", "faces", "decimate")})
+                with open(rec["stats"], encoding="utf-8") as f:
+                    js = json.load(f)
+                extra = {k: v for k, v in js.items() if k in ("verts", "faces", "decimate", "fingerprint", "lod")}
+                if (js.get("dropped") or {}).get("hair_curves"):
+                    extra["dropped"] = {"hair_curves": js["dropped"]["hair_curves"]}
             except (OSError, ValueError):
                 pass
-        ok = rv.step(f"{os.path.basename(blend)} · GLB", glb=rec["glb"], stats=stats)
+        elif os.path.isfile(rec["glb"] + ".json"):
+            try:
+                with open(rec["glb"] + ".json", encoding="utf-8") as f:
+                    extra = {k: v for k, v in json.load(f).items() if k in ("verts", "faces", "decimate")}
+            except (OSError, ValueError):
+                pass
+        preview = rec.get("preview") if rec.get("preview") and os.path.isfile(rec["preview"]) else None
+        full = rec.get("full") or (None if preview else rec["glb"])
+        ok = self.publish_step_glb(rv, f"{os.path.basename(blend)} · GLB", full, preview, rec.get("mesh"), extra)
         rec["posted"] = bool(ok)
         return 1 if ok else 0
 
-    def export(self, unit, blend, rv):
-        """Headless Blender exports blend into the build's media folder (no copy). -> the GLB path or None."""
+    def publish_step_glb(self, rv, label, full, preview, mesh, extra):
+        """glbstep.publish_glb: preview as the step's GLB, the full file as stats.full_glb, the sidecar as stats.mesh."""
+        gs = load_glbstep()
+        if gs is None:                           # tools/review/glbstep.py missing: the plain step of old
+            path = preview or full
+            return rv.step(os.path.basename(label), glb=path, stats=dict(glb_stats(path), **extra))
+        if full is None:                         # --no-full: only the light copy
+            return gs.publish_glb(rv, label, preview, sidecar=mesh if mesh and os.path.isfile(mesh) else None,
+                                  make_sidecar=False, extra_stats=extra)
+        return gs.publish_glb(rv, label, full, preview=preview, sidecar=mesh if mesh and os.path.isfile(mesh) else None,
+                              make_sidecar=False, extra_stats=extra)
+
+    def publish_glb(self, unit, path, label):
+        """A .glb that a watch rule routes (hunyuan3d-tests/<asset>/*.glb, ...): glbstep with a mesh sidecar and, when
+        it is heavier than glb.preview_tris and Blender is found, a light preview made by web_glb.py export."""
+        rv = self.review(unit)
+        light = None
+        try:
+            if self.glb_opt("preview") and self.glb_opt("preview_from_glb"):
+                gs = load_glbstep()
+                info = gs.web_glb().inspect(path, sample=1000) if gs else None
+                if info and info["rendered_tris"] > self.glb_opt("preview_tris"):
+                    if self.blender is None:
+                        self.blender = find_blender(self.blender_arg) or ""
+                    if self.blender:
+                        folder = rv.media_dir()
+                        out = os.path.join(folder, os.path.splitext(os.path.basename(path))[0] + "_preview.glb")
+                        k = 2
+                        while os.path.exists(out):
+                            out = os.path.join(folder, f"{os.path.splitext(os.path.basename(path))[0]}_preview-{k}.glb")
+                            k += 1
+                        cmd = [sys.executable, WEB_GLB, "export", path, "--out", out, "--preview", "--no-mesh-report",
+                               "--max-tris", str(self.glb_opt("preview_tris")), "--blender", self.blender,
+                               "--compress", "draco" if self.glb_opt("draco") else "none"]
+                        r = self.runner(cmd, capture_output=True, timeout=EXPORT_TIMEOUT, cwd=folder)
+                        light = out if r.returncode == 0 and os.path.isfile(out) else None
+        except Exception as e:
+            say(f"preview of {os.path.basename(path)} skipped ({type(e).__name__}: {e})")
+        gs = load_glbstep()
+        if gs is None:
+            return rv.step(label, glb=path, stats=glb_stats(path))
+        return gs.publish_glb(rv, label, path, preview=light)
+
+    def export(self, unit, blend, rv, skip_if=None):
+        """Headless Blender exports blend into the build's media folder (no copy): the full GLB, its light preview
+        and the mesh sidecar in one run. -> {"step", "full", "full_kept", "preview", "mesh", "stats", "files",
+        "fingerprint"}, UNCHANGED (the content fingerprint is still skip_if) or None."""
         if self.blender is None:
             self.blender = find_blender(self.blender_arg) or ""
         if not self.blender:
             say(f"no Blender found (FILM_BLENDER or --blender): {os.path.basename(blend)} not exported")
             return None
         folder = rv.media_dir()
-        stem = f"{unit.slug}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(self.clock()))}"
+        stem = base = f"{unit.slug}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(self.clock()))}"
+        k = 2
+        while any(os.path.lexists(os.path.join(folder, stem + s)) for s in (".glb", ".glb.json", "_preview.glb",
+                                                                            "_mesh.json", "-lite.glb")):
+            stem, k = f"{base}-{k}", k + 1                 # never overwrite an earlier export of the same second
         key = f"watch-glb-{stem}"[:100]
         rv.job("blender", "running", 0.0, message=f"xuất GLB {os.path.basename(blend)}", job=key)
         t0 = time.monotonic()
         ratio = self.decimate
-        out = self.run_export(blend, os.path.join(folder, stem + ".glb"), ratio)
+        want_preview, want_full = self.glb_opt("preview"), self.glb_opt("full")
+        full = os.path.join(folder, stem + ".glb")
+        preview = os.path.join(folder, stem + "_preview.glb") if want_preview else None
+        mesh = os.path.join(folder, stem + "_mesh.json")
+        motion = os.path.join(os.path.dirname(blend), os.path.splitext(os.path.basename(blend))[0] + "_motion.json")
+        motion = motion if os.path.isfile(motion) and self.inside(motion) else None
+        out = self.run_export(blend, full, ratio, preview=preview, mesh=mesh, skip_if=skip_if, motion=motion)
+        if out is UNCHANGED:
+            rv.job("blender", "done", 1.0, gpu_s=round(time.monotonic() - t0, 1), message="GLB không đổi", job=key)
+            say(f"{os.path.basename(blend)}: saved again, the content did not change: not exported")
+            return UNCHANGED
         if out and ratio is None and self.max_glb_mb and os.path.getsize(out) > self.max_glb_mb * 2 ** 20:
             size_mb = os.path.getsize(out) / 2 ** 20
             ratio = max(0.05, min(0.9, self.max_glb_mb / size_mb * 0.85))
             say(f"{os.path.basename(out)} is {size_mb:.0f} MB > {self.max_glb_mb:g} MB: decimating to {ratio:.2f}")
             small = self.run_export(blend, os.path.join(folder, stem + "-lite.glb"), ratio)
-            if small:
+            if small and small is not UNCHANGED:
                 for p in (out, out + ".json"):
                     try:
                         os.remove(p)
@@ -411,23 +624,63 @@ class Watcher:
                         pass
                 out = small
         gpu = round(time.monotonic() - t0, 1)
-        if out:
-            rv.job("blender", "done", 1.0, gpu_s=gpu, message="GLB xong", job=key)
-            say(f"exported {os.path.basename(blend)} -> {os.path.basename(out)} ({os.path.getsize(out) / 2 ** 20:.1f} MB)")
-        else:
+        if not out:
             rv.job("blender", "failed", gpu_s=gpu, message="xuất GLB lỗi", job=key)   # a fixed category: public page
-        return out
+            return None
+        rv.job("blender", "done", 1.0, gpu_s=gpu, message="GLB xong", job=key)
+        say(f"exported {os.path.basename(blend)} -> {os.path.basename(out)} ({os.path.getsize(out) / 2 ** 20:.1f} MB)")
+        stats = full + ".json" if os.path.isfile(full + ".json") else out + ".json"
+        fp = None
+        try:
+            with open(stats, encoding="utf-8") as f:
+                fp = json.load(f).get("fingerprint")
+        except (OSError, ValueError):
+            pass
+        preview = preview if preview and os.path.isfile(preview) else None
+        kept = bool(want_full or not preview)
+        files = [p for p in (out, preview, mesh, stats) if p and os.path.isfile(p)]
+        if not kept and os.path.isfile(out):            # --no-full: the full GLB was only needed for the sidecar
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+        return {"step": preview or out, "full": out, "full_kept": kept, "preview": preview,
+                "mesh": mesh if os.path.isfile(mesh) else None, "stats": stats, "files": files, "fingerprint": fp}
 
-    def run_export(self, blend, out, ratio):
+    def run_export(self, blend, out, ratio, *, preview=None, mesh=None, skip_if=None, motion=None):
+        """One background Blender run (CPU, no render; cwd = the output folder) of bpy_export_glb.py. -> out, UNCHANGED
+        or None."""
         cmd = [self.blender, "-b", "--factory-startup", blend, "--python-exit-code", "1", "-P", EXPORT_SCRIPT, "--",
                out]
         if ratio is not None and ratio < 1:
             cmd += ["--decimate", f"{ratio:.3f}"]
+        if preview:
+            cmd += ["--preview", preview, "--max-tris", str(int(self.glb_opt("preview_tris"))),
+                    "--draco" if self.glb_opt("draco") else "--no-draco"]
+        if mesh:
+            cmd += ["--mesh-report", mesh]
+        cmd += ["--animations", str(self.glb_opt("animations"))]
+        if skip_if:
+            cmd += ["--skip-if", str(skip_if)]
+        if motion:
+            cmd += ["--motion", motion]
         try:
-            r = self.runner(cmd, capture_output=True, timeout=EXPORT_TIMEOUT)
+            r = self.runner(cmd, capture_output=True, timeout=EXPORT_TIMEOUT, cwd=os.path.dirname(out))
         except (OSError, subprocess.SubprocessError) as e:
             say(f"Blender export failed ({type(e).__name__}: {e})")
             return None
+        if skip_if and not r.returncode and not os.path.isfile(out):
+            try:
+                with open(out + ".json", encoding="utf-8") as f:
+                    note = json.load(f)
+                if isinstance(note, dict) and note.get("unchanged"):
+                    try:
+                        os.remove(out + ".json")            # closed first (Windows)
+                    except OSError:
+                        pass
+                    return UNCHANGED
+            except (OSError, ValueError):
+                pass
         if r.returncode or not os.path.isfile(out):
             tail = (r.stderr or b"")[-600:]
             say(f"Blender export failed (exit {r.returncode}): "
@@ -448,6 +701,31 @@ class Watcher:
             time.sleep(max(0.5, interval - (time.monotonic() - t0)))
 
 
+def apply_config(a, cfg):
+    """CLI flags win over watch.json, watch.json over the defaults. Sets a.dir/since/interval/max_glb_mb/decimate;
+    -> the glb options for Watcher.glb_opts. Raises ConfigError on a bad flag value."""
+    glb = dict(GLB_DEFAULTS, **(cfg.get("glb") or {}))
+    if a.dir is None and cfg.get("dirs"):
+        a.dir = list(cfg["dirs"])
+    a.since = a.since if a.since is not None else cfg.get("since", 12.0)
+    a.interval = a.interval if a.interval is not None else cfg.get("interval", 5.0)
+    a.max_glb_mb = a.max_glb_mb if a.max_glb_mb is not None else glb["max_glb_mb"]
+    a.decimate = a.decimate if a.decimate is not None else glb["decimate"]
+    if a.no_preview:
+        glb["preview"] = False
+    if a.no_full:
+        glb["full"] = False
+    if a.no_draco:
+        glb["draco"] = False
+    if a.preview_tris is not None:
+        if a.preview_tris < 1000:
+            raise ConfigError("--preview-tris must be >= 1000")
+        glb["preview_tris"] = a.preview_tris
+    if not glb["full"] and not glb["preview"]:
+        raise ConfigError("--no-full and --no-preview together publish nothing (use --no-glb)")
+    return glb
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="watch.py", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
@@ -455,13 +733,18 @@ def main(argv=None):
     p.add_argument("--episode", default=None)
     p.add_argument("--dir", action="append", default=None,
                    help="folder relative to out/<project>/ (repeatable; no absolute path, no '..')")
-    p.add_argument("--interval", type=float, default=5.0)
-    p.add_argument("--since", type=float, default=12.0)
+    p.add_argument("--interval", type=float, default=None, help="seconds between scans (default 5)")
+    p.add_argument("--since", type=float, default=None, help="first run: files of the last N hours (default 12)")
     p.add_argument("--blender", default=None)
     p.add_argument("--no-glb", action="store_true")
-    p.add_argument("--max-glb-mb", type=float, default=60.0)
+    p.add_argument("--max-glb-mb", type=float, default=None, help="decimate a full GLB larger than this (default 60)")
     p.add_argument("--decimate", type=float, default=None)
     p.add_argument("--once", action="store_true")
+    p.add_argument("--config", default=None, help="watch.json relative to out/<project>/ (default watch.json if present)")
+    p.add_argument("--no-preview", action="store_true", help="no light <stem>_preview.glb")
+    p.add_argument("--no-full", action="store_true", help="publish only the light preview (no full GLB)")
+    p.add_argument("--preview-tris", type=int, default=None, help="rendered-triangle budget of the preview (300000)")
+    p.add_argument("--no-draco", action="store_true", help="preview without Draco compression")
     a = p.parse_args(argv)
     if not client.BUILD_ID.match(a.project) or (a.episode and not client.BUILD_ID.match(a.episode)):
         print("watch: refused: project/episode must be folder names ([A-Za-z0-9][A-Za-z0-9._-]*)", file=sys.stderr)
@@ -473,11 +756,25 @@ def main(argv=None):
     if a.decimate is not None and not 0.01 <= a.decimate <= 1:
         print("watch: refused: --decimate must be 0.01..1", file=sys.stderr)
         return 2
+    root = os.path.abspath(client.lab_out(a.project))
+    try:
+        cfg = load_config(root, a.config or "watch.json", explicit=bool(a.config)) if os.path.isdir(root) else {}
+        glb_opts = apply_config(a, cfg)
+    except ConfigError as e:
+        print(f"watch: refused: {e}", file=sys.stderr)
+        return 2
     w = Watcher(a.project, episode=a.episode, dirs=a.dir, blender=a.blender, glb=not a.no_glb,
                 max_glb_mb=a.max_glb_mb, decimate=a.decimate, since=a.since)
     if not os.path.isdir(w.root):
         print(f"watch: refused: no folder {w.root}", file=sys.stderr)
         return 2
+    w.glb_opts = glb_opts
+    if cfg.get("rules"):
+        merge = globals().get("load_rules")
+        if callable(merge):
+            w.rules = merge(cfg["rules"])
+        else:
+            say("watch.json rules need the watch rule engine (load_rules): ignored on this version")
     if a.once:                         # two scans: a file is published once it looked the same twice
         r1 = w.scan()
         time.sleep(SETTLE)

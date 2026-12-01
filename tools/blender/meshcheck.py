@@ -13,6 +13,7 @@ draw its silhouette, compare it with the concept. Used by tools/blender/blender.
   longer side into the same square, centred; the mirrored silhouette is tried too (a mesh seen from behind). The IoU
   drops when the proportions drift (aspect_drift) or a limb is missing.
 - concept_mask(image): pixels that are not near-white (alpha = background); compare_sheet(...): a labelled PNG.
+- write_glb(path, V, F, colors=None, *, uv=None, normals=None, texture_png=None): the one GLB writer (issue #97).
 """
 import json, math, os, struct
 
@@ -405,3 +406,102 @@ def compare_sheet(out, tiles, title="", tile=320):
     sheet.save(tmp, "PNG")
     os.replace(tmp, out)
     return sheet.size
+
+
+# --- writing ----------------------------------------------------------------------------------------------------------
+def _png_bytes(texture_png):
+    if isinstance(texture_png, (bytes, bytearray)):
+        data = bytes(texture_png)
+    else:
+        with open(texture_png, "rb") as f:
+            data = f.read()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("texture_png: not a PNG")
+    return data
+
+
+def _colors_u8(colors, n):
+    c = np.asarray(colors)
+    if c.shape not in ((n, 3), (n, 4)):
+        raise ValueError(f"colors: expected ({n}, 3) or ({n}, 4), got {c.shape}")
+    if c.dtype != np.uint8:
+        c = np.clip(np.round(np.asarray(c, np.float64) * 255.0), 0, 255).astype(np.uint8)
+    if c.shape[1] == 3:
+        c = np.concatenate([c, np.full((n, 1), 255, np.uint8)], axis=1)
+    return np.ascontiguousarray(c)
+
+
+def write_glb(path, V, F, colors=None, *, uv=None, normals=None, texture_png=None):
+    """Write one triangle mesh as a binary glTF 2.0 file (the lab's one GLB writer; read it back with read_glb).
+    V (n,3) positions in glTF axes (Y up), F (m,3) vertex indices (uint32), colors (n,3|4) per vertex (0..1 floats or
+    uint8) as COLOR_0 (normalised bytes), uv (n,2) float as TEXCOORD_0 (glTF: v down), normals (n,3) as NORMAL,
+    texture_png (PNG bytes or a path; needs uv) embedded as the baseColor texture of the one material.
+    Written to <path>.part then renamed. -> bytes written."""
+    V = np.ascontiguousarray(np.asarray(V, np.float32).reshape(-1, 3))
+    F = np.ascontiguousarray(np.asarray(F, np.int64).reshape(-1, 3))
+    n = len(V)
+    if not n or not len(F):
+        raise ValueError("write_glb: no vertices or no triangles")
+    if F.min() < 0 or F.max() >= n:
+        raise ValueError("write_glb: a face index points past the vertices")
+    if texture_png is not None and uv is None:
+        raise ValueError("write_glb: texture_png needs uv")
+    binary, views, accs = bytearray(), [], []
+
+    def add_view(data, target=None):
+        while len(binary) % 4:
+            binary.append(0)
+        view = {"buffer": 0, "byteOffset": len(binary), "byteLength": len(data)}
+        if target:
+            view["target"] = target
+        views.append(view)
+        binary.extend(data)
+        return len(views) - 1
+
+    def add_acc(arr, ctype, typ, target, normalized=False, minmax=False):
+        acc = {"bufferView": add_view(arr.tobytes(), target), "componentType": ctype, "count": int(len(arr)),
+               "type": typ}
+        if normalized:
+            acc["normalized"] = True
+        if minmax:
+            acc.update(min=[float(x) for x in arr.min(0)], max=[float(x) for x in arr.max(0)])
+        accs.append(acc)
+        return len(accs) - 1
+
+    attrs = {"POSITION": add_acc(V, 5126, "VEC3", 34962, minmax=True)}
+    if normals is not None:
+        N = np.ascontiguousarray(np.asarray(normals, np.float32).reshape(-1, 3))
+        if len(N) != n:
+            raise ValueError(f"normals: expected {n} rows, got {len(N)}")
+        attrs["NORMAL"] = add_acc(N, 5126, "VEC3", 34962)
+    if uv is not None:
+        T = np.ascontiguousarray(np.asarray(uv, np.float32).reshape(-1, 2))
+        if len(T) != n:
+            raise ValueError(f"uv: expected {n} rows, got {len(T)}")
+        attrs["TEXCOORD_0"] = add_acc(T, 5126, "VEC2", 34962)
+    if colors is not None:
+        attrs["COLOR_0"] = add_acc(_colors_u8(colors, n), 5121, "VEC4", 34962, normalized=True)
+    prim = {"attributes": attrs, "indices": add_acc(F.astype(np.uint32).reshape(-1), 5125, "SCALAR", 34963),
+            "mode": 4}
+    gltf = {"asset": {"version": "2.0", "generator": "film-lab meshcheck.write_glb"}, "scene": 0,
+            "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}], "meshes": [{"primitives": [prim]}]}
+    if texture_png is not None:
+        gltf["images"] = [{"bufferView": add_view(_png_bytes(texture_png)), "mimeType": "image/png"}]
+        gltf["samplers"] = [{"magFilter": 9729, "minFilter": 9987}]
+        gltf["textures"] = [{"source": 0, "sampler": 0}]
+        gltf["materials"] = [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0.0,
+                                                       "roughnessFactor": 1.0}}]
+        prim["material"] = 0
+    while len(binary) % 4:
+        binary.append(0)
+    gltf["accessors"], gltf["bufferViews"] = accs, views
+    gltf["buffers"] = [{"byteLength": len(binary)}]
+    js = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    js += b" " * (-len(js) % 4)
+    body = struct.pack("<II", len(js), 0x4E4F534A) + js + struct.pack("<II", len(binary), 0x004E4942) + bytes(binary)
+    data = struct.pack("<4sII", b"glTF", 2, 12 + len(body)) + body
+    tmp = str(path) + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    return len(data)

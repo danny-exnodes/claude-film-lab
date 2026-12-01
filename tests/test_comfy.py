@@ -397,8 +397,8 @@ class TestPure(ComfyCase):
     def test_lock_and_graph_models(self):
         lock = comfy.load_lock()
         self.assertEqual(lock["custom_nodes"], [])
-        self.assertEqual({m["set"] for m in lock["models"]},
-                         {"minimax-h3", "qwen-image", "qwen-image-edit-2511", "hunyuan3d-2.1", "geometry", "trellis2"})
+        self.assertLessEqual({"minimax-h3", "qwen-image", "qwen-image-edit-2511", "qwen-edit-loras", "hunyuan3d-2.1",
+                              "geometry", "trellis2"}, {m["set"] for m in lock["models"]})
         self.assertFalse(any("wan" in m["file"].lower() for m in lock["models"]))
         sets = {m["set"] for m in lock["models"]}
         for wid in comfy.workflow_ids():
@@ -866,8 +866,8 @@ class TestOtherCommands(ComfyCase):
         self.desktop()
         code, out, _ = self.run_comfy("models")
         self.assertEqual(code, 0, out)
-        self.assertIn("21/21 ok", out)          # minimax-h3 7 + qwen-image 4 + qwen-image-edit-2511 3 + hunyuan3d-2.1 1
-        #                                         + geometry 2 + trellis2 4
+        n = len(comfy.load_lock()["models"])  # minimax-h3 7, qwen-image 4, qwen-image-edit-2511 3, qwen-edit-loras 1, ...
+        self.assertIn(f"{n}/{n} ok", out)
         os.remove(self.tmp / "models" / "diffusion_models" / "minimax_h3_ref2va_pruned_int8_convrot.safetensors")
         code, out, _ = self.run_comfy("models", "--set", "minimax-h3")
         self.assertEqual(code, 1)

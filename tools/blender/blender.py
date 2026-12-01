@@ -17,6 +17,7 @@
   python tools/blender/blender.py lookbook --out <dir> [--spec S] [--frame N] [--size 960x540]
   python tools/blender/blender.py mesh-prep <raw.glb> --out <dir> [--concept concept.png] [--voxel auto|SIZE|0]
                                          [--quad-faces 20000 | --decimate N] [--min-island 0.002] [--no-turntable]
+                                         [--kind auto|creature|prop]
                                          [--stills front,34,side] [--frames N] [--front DEG] [--preview] [--samples N]
         an image-to-3D blank (tools/comfy/comfy.py run hunyuan3d) -> a sculpt base: mesh report of the raw GLB (holes,
         non-manifold edges, loose parts), voxel remesh + loose debris removed + QuadriFlow quads (or decimate) ->
@@ -28,6 +29,10 @@
         the same mesh report and silhouette IoU without Blender or GPU (numpy + Pillow, tools/blender/meshcheck.py)
   More subcommands and flags come from the CLI modules of CLI_MODULES (tools/blender/motioncli.py: motion-check,
   motion-test, rig-demo, check --deep, render|still|keyframes --no-dof and --allow-rotation-jumps).
+  python tools/blender/blender.py mesh-clean | mesh-regions | auto-rig ...
+        a creature's blank kept as the sculpture (phôi là chính, #97): clean without smoothing, regions by distance to
+        the core body, a rig with spring chains on the full-detail mesh (tools/blender/creature.py has the details)
+  mesh-prep --kind creature (auto: a characters/ folder in the GLB's path) skips the voxel remesh and QuadriFlow.
 
 Every render command (and mesh-prep) also takes --engine, --dry-run (print the Blender command, render nothing) and --timeout S.
 render, turntable and keyframes take --review BUILD (or env FILM_REVIEW_BUILD): publish the job's start, progress
@@ -982,8 +987,34 @@ def mesh_prep_command(blender, a, name):
     return cmd
 
 
+MESH_KINDS = ("auto", "creature", "prop")
+CREATURE_CHAIN = ("blender.py mesh-clean -> blender.py mesh-regions -> blender.py auto-rig -> "
+                  "tools/comfy/project_paint.py (.claude/skills/film-compose-shot/references/blender-method.md §8)")
+
+
+def mesh_kind(a):
+    """--kind auto|creature|prop -> (kind, why). auto: creature when a folder of the GLB's path is `characters`."""
+    if a.kind != "auto":
+        return a.kind, "--kind"
+    parts = [x.lower() for x in os.path.abspath(a.glb).replace("\\", "/").split("/")[:-1]]
+    return ("creature", "path has characters/") if "characters" in parts else ("prop", "auto")
+
+
+def resolve_mesh_kind(a):
+    """Fill --voxel/--quad-faces left at None: a creature keeps the blank's detail (no voxel remesh, no QuadriFlow,
+    no decimate unless asked: phôi là chính, issue #97); a prop gets the old sculpt-base defaults (voxel auto, 20000
+    quads). Explicit flags always win. -> (kind, why)."""
+    kind, why = mesh_kind(a)
+    if a.voxel is None:
+        a.voxel = "0" if kind == "creature" else "auto"
+    if a.quad_faces is None:
+        a.quad_faces = 0 if kind == "creature" else 20000
+    return kind, why
+
+
 def cmd_mesh_prep(a):
     mc = _load_meshcheck()
+    kind, why = resolve_mesh_kind(a)
     voxel_arg(a.voxel)
     if not (a.quad_faces == 0 or 100 <= a.quad_faces <= 1000000):
         raise Refused("--quad-faces must be 0 (no quad remesh) or 100..1000000")
@@ -1005,6 +1036,7 @@ def cmd_mesh_prep(a):
     cmd = mesh_prep_command(blender, a, name)
     tt_out = os.path.join(a.out, "turntable")
     if a.dry_run:
+        print(f"kind {kind} ({why}): voxel {voxel_arg(a.voxel)}, quad faces {a.quad_faces}, decimate {a.decimate}")
         print(" ".join(f'"{c}"' if " " in c else c for c in cmd))
         if not a.no_turntable:
             print(f"then: turntable {os.path.join(a.out, name + '_prep.glb')} --look {look} --stills "
@@ -1014,6 +1046,7 @@ def cmd_mesh_prep(a):
     raw = mc.mesh_stats(V, F)
     print(mesh_line("raw", raw))
     hook = review_hook(a, kind="model", subject=name)
+    a.mesh_kind = kind
     with claim_out(a.out):
         rep = with_review(hook, f"mesh-prep {name}",
                           lambda: _mesh_prep_claimed(a, mc, cmd, name, look, stills, (V, F, info, raw), concept,
@@ -1087,7 +1120,8 @@ def _mesh_prep_claimed(a, mc, cmd, name, look, stills, raw_mesh, concept, tt_out
         "raw": {"glb": os.path.abspath(a.glb), "glb_sha256": sha256(a.glb), "glb_info": info, "stats": raw},
         "prep": {"glb": prep["files"]["glb"], "blend": prep["files"].get("blend"), "stats": pstats, "blender": prep},
         "params": {"voxel": voxel_arg(a.voxel), "quad_faces": a.quad_faces, "decimate": a.decimate,
-                   "min_island": a.min_island, "look": look, "view": MESH_VIEW},
+                   "min_island": a.min_island, "look": look, "view": MESH_VIEW,
+                   "kind": getattr(a, "mesh_kind", "prop")},
         "concept": os.path.abspath(a.concept) if a.concept else None, "silhouette": cmp,
         "files": {"silhouette_raw": "silhouette_raw.png", "silhouette_prep": "silhouette_prep.png",
                   "sheet": "compare.png", "turntable": "turntable/" if tt else None},
@@ -1095,8 +1129,10 @@ def _mesh_prep_claimed(a, mc, cmd, name, look, stills, raw_mesh, concept, tt_out
                        "engine": tt_info.get("engine"), "seconds_per_frame": tt_info.get("mean_seconds_per_frame")}
                       if tt_info else None),
         "warnings": warns,
-        "next": "sculpt/retopo by hand where needed, rebuild thin parts (fins, hair, antlers) by script, then rig "
-                "(.claude/skills/film-compose-shot/references/blender-method.md)",
+        "next": (f"creature: keep the raw blank as the sculpture (phôi là chính): {CREATURE_CHAIN}"
+                 if getattr(a, "mesh_kind", "prop") == "creature" else
+                 "sculpt/retopo by hand where needed, rebuild thin parts (fins, hair, antlers) by script, then rig "
+                 "(.claude/skills/film-compose-shot/references/blender-method.md)"),
     }
     write_json(os.path.join(a.out, "mesh_report.json"), report)
     renders = list(tt[1]) if tt else []
@@ -1193,9 +1229,14 @@ def main(argv=None):
     q.add_argument("glb")
     q.add_argument("--out", required=True)
     q.add_argument("--concept", default=None, help="the concept image the mesh came from (silhouette IoU, sheet)")
-    q.add_argument("--voxel", default="auto",
-                   help="voxel remesh size in the mesh's units: auto (longest side / 300, default) or 0 (none)")
-    q.add_argument("--quad-faces", type=int, default=20000, help="QuadriFlow target quads (default 20000; 0 = none)")
+    q.add_argument("--kind", choices=MESH_KINDS, default="auto",
+                   help="creature: no voxel remesh/QuadriFlow unless asked (keep the blank's detail); prop: voxel auto + "
+                        "20000 quads; auto (default): creature when the GLB's path has a characters/ folder")
+    q.add_argument("--voxel", default=None,
+                   help="voxel remesh size in the mesh's units: auto (longest side / 300; prop default) or 0 (none; "
+                        "creature default)")
+    q.add_argument("--quad-faces", type=int, default=None,
+                   help="QuadriFlow target quads (prop default 20000; creature default 0 = none)")
     q.add_argument("--decimate", type=int, default=None, help="decimate to N triangles instead of QuadriFlow")
     q.add_argument("--min-island", type=float, default=0.002,
                    help="drop loose parts under this share of the vertices (default 0.002; 0 keeps all)")

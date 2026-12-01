@@ -1,0 +1,393 @@
+{
+ "note": "Trọng số model 3D ngoài ComfyUI (tools/geo3d, #98) dưới FILM_GEO3D_MODELS (mặc định %LOCALAPPDATA%/film-lab-models); kích thước đọc từ file đã cài 2026-11-30; comfy.py models --set/--fetch/--inventory đọc file này",
+ "sets": {
+  "hunyuan3d-part": {
+   "license": "Tencent Hunyuan 3D Community License: không áp dụng ở EU, Anh (UK), Hàn Quốc; thương mại có điều kiện, ghi nguồn (đọc LICENSE.txt kèm model)",
+   "requires": [],
+   "note": "P3-SAM (tách bộ phận, 0,45 GB) + X-Part (dựng lại phần bị che, ~9 GB); chạy bằng tools/geo3d/geo3d.py parts trong venv hy3dpart; P3-SAM gây BSOD 2 lần trên RTX 5070 Ti (sm_120) với spconv-cu126 (#102): cần spconv có sm_120 (CUDA >= 12.8) hoặc --device cpu; sha256 chưa ghim (null): --fetch lấy LFS oid"
+  },
+  "unirig": {
+   "license": "MIT (VAST-AI-Research/UniRig)",
+   "requires": [],
+   "note": "tự sinh khung xương (+ skin) – geo3d.py rig auto trong venv unirig; skeleton đã ra trên phôi bỏ đế (2026-11-27), skin chưa thử; sha256 chưa ghim (null)"
+  },
+  "hunyuan3d-omni": {
+   "license": "Tencent Hunyuan 3D Community License: không áp dụng ở EU, Anh (UK), Hàn Quốc; thương mại có điều kiện, ghi nguồn (đọc LICENSE.txt kèm model)",
+   "requires": [
+    "dinov2-large"
+   ],
+   "note": "dựng phôi theo khung xương / hộp bao / điểm (~13,5 GB, ~10 GB VRAM) – geo3d.py omni gen; chưa chạy; venv omni chưa dựng; sha256 chưa ghim (null)"
+  },
+  "dinov2-large": {
+   "license": "Apache-2.0 (facebook/dinov2-large)",
+   "requires": [],
+   "note": "bộ mã hoá ảnh Hunyuan3D-Omni đọc (không phải TRELLIS.2/DINOv3)"
+  }
+ },
+ "models": [
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "p3sam",
+   "file": "p3sam.safetensors",
+   "size": 450968044,
+   "sha256": null,
+   "used_by": "geo3d parts segment",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "p3sam/p3sam.safetensors",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "p3sam",
+   "file": "config.json",
+   "size": 134,
+   "sha256": null,
+   "used_by": "geo3d parts segment",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "p3sam/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "model",
+   "file": "model.safetensors",
+   "size": 6630571584,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "model/model.safetensors",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "model",
+   "file": "config.json",
+   "size": 856,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "model/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "conditioner",
+   "file": "conditioner.safetensors",
+   "size": 1755920004,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "conditioner/conditioner.safetensors",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "conditioner",
+   "file": "config.json",
+   "size": 2423,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "conditioner/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "shapevae",
+   "file": "shapevae.safetensors",
+   "size": 655539474,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "shapevae/shapevae.safetensors",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "shapevae",
+   "file": "config.json",
+   "size": 612,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "shapevae/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": "scheduler",
+   "file": "config.json",
+   "size": 146,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "scheduler/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-part",
+   "dir": "tencent__Hunyuan3D-Part",
+   "folder": ".",
+   "file": "config.json",
+   "size": 41,
+   "sha256": null,
+   "used_by": "geo3d parts complete",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Part",
+    "path": "config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "unirig",
+   "dir": "VAST-AI__UniRig",
+   "folder": "skeleton/articulation-xl_quantization_256",
+   "file": "model.ckpt",
+   "size": 1439617174,
+   "sha256": null,
+   "used_by": "geo3d rig auto",
+   "hf": {
+    "repo": "VAST-AI/UniRig",
+    "path": "skeleton/articulation-xl_quantization_256/model.ckpt",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "unirig",
+   "dir": "VAST-AI__UniRig",
+   "folder": "skin/articulation-xl",
+   "file": "model.ckpt",
+   "size": 4375464854,
+   "sha256": null,
+   "used_by": "geo3d rig auto --skin",
+   "hf": {
+    "repo": "VAST-AI/UniRig",
+    "path": "skin/articulation-xl/model.ckpt",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "unirig",
+   "dir": "VAST-AI__UniRig",
+   "folder": "skeleton/rignet",
+   "file": "model.ckpt",
+   "size": 621660032,
+   "sha256": null,
+   "used_by": "geo3d rig auto (rignet task)",
+   "hf": {
+    "repo": "VAST-AI/UniRig",
+    "path": "skeleton/rignet/model.ckpt",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "unirig",
+   "dir": "VAST-AI__UniRig",
+   "folder": "data/rigxl",
+   "file": "mapping.json",
+   "size": 3009643,
+   "sha256": null,
+   "used_by": "geo3d rig auto",
+   "hf": {
+    "repo": "VAST-AI/UniRig",
+    "path": "data/rigxl/mapping.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "model",
+   "file": "pytorch_model.bin",
+   "size": 12203119470,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "model/pytorch_model.bin",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "model",
+   "file": "config.json",
+   "size": 478,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "model/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "vae",
+   "file": "pytorch_model.bin",
+   "size": 1311145138,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "vae/pytorch_model.bin",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "vae",
+   "file": "config.json",
+   "size": 1217,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "vae/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "cond_encoder",
+   "file": "pytorch_model.bin",
+   "size": 464828,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "cond_encoder/pytorch_model.bin",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "cond_encoder",
+   "file": "config.json",
+   "size": 641,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "cond_encoder/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "scheduler",
+   "file": "config.json",
+   "size": 549,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "scheduler/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": "image_processor",
+   "file": "config.json",
+   "size": 78,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "image_processor/config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "hunyuan3d-omni",
+   "dir": "tencent__Hunyuan3D-Omni",
+   "folder": ".",
+   "file": "config.json",
+   "size": 321,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "tencent/Hunyuan3D-Omni",
+    "path": "config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "dinov2-large",
+   "dir": "facebook__dinov2-large",
+   "folder": ".",
+   "file": "model.safetensors",
+   "size": 1217522888,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "facebook/dinov2-large",
+    "path": "model.safetensors",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "dinov2-large",
+   "dir": "facebook__dinov2-large",
+   "folder": ".",
+   "file": "config.json",
+   "size": 549,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "facebook/dinov2-large",
+    "path": "config.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "dinov2-large",
+   "dir": "facebook__dinov2-large",
+   "folder": ".",
+   "file": "preprocessor_config.json",
+   "size": 436,
+   "sha256": null,
+   "used_by": "geo3d omni gen",
+   "hf": {
+    "repo": "facebook/dinov2-large",
+    "path": "preprocessor_config.json",
+    "revision": "main"
+   }
+  }
+ ]
+}

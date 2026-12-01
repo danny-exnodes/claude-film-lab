@@ -21,6 +21,8 @@
   "prompt_format": "plain",
   "images": {"image": {"flag": "--image", "prepare": "upload", "required": true}},
   "refs": {"nodes": ["30", "31"], "prefix": "image", "first": 2, "min": 0, "max": 2, "ids_from": 11},
+  "extra_loras": {"ids_from": 7, "max": 3, "after": "6", "after_no_speed": "5", "consumer": ["41", "model"],
+                  "note": "--lora FILE[:S]: LoraLoaderModelOnly nodes 7, 8, 9 after the Lightning LoRA (6) or CFGNorm (5)"},
   "params": {
     "prompt": [["30", "prompt"]],
     "negative": [["31", "prompt"]],

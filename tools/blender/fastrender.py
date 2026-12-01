@@ -71,6 +71,29 @@ def upscale_filter(size):
     return UPSCALE_FILTER.format(w=w, h=h)
 
 
+def upscale_png(path, size, ff=None):
+    """A still of a render_height preset to the asked size in place (#155 N6), like render's mp4: ffmpeg Lanczos +
+    unsharp 5:5:0.6 when ffmpeg is there, else Pillow Lanczos + UnsharpMask(1.5, 60 %) (close, not byte-equal).
+    -> the method used."""
+    w, h = (int(x) for x in size)
+    tmp = os.path.join(os.path.dirname(os.path.abspath(path)), "." + os.path.basename(path) + ".up.png")
+    try:
+        if ff:
+            run_ff([ff, "-y", "-loglevel", "error", "-i", path, "-vf", upscale_filter((w, h)), tmp])
+            how = "ffmpeg " + upscale_filter((w, h))
+        else:
+            from PIL import Image, ImageFilter
+            with Image.open(path) as im:
+                im.convert("RGB").resize((w, h), Image.LANCZOS).filter(
+                    ImageFilter.UnsharpMask(radius=1.5, percent=60, threshold=0)).save(tmp, "PNG")
+            how = "pillow lanczos + unsharp 1.5/60"
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return how
+
+
 def encode_cmd(ff, frames_dir, first, count, fps, out, vf=None, crf=CRF):
     """libx264 yuv420p mp4 of `count` PNGs %04d.png from `first` (CPU encoder, like blender.py encode_ffmpeg)."""
     cmd = [ff, "-y", "-loglevel", "error", "-framerate", str(fps), "-start_number", str(first), "-i",
@@ -230,13 +253,25 @@ def steady(times):
     return round(sum(t) / len(t), 3) if t else None
 
 
-def pick(results, ssim_min=0.85, flicker_max=1.35, budget_min=50.0):
-    """results: {preset: {"minutes", "ssim", "flicker_ratio"}} (flicker_ratio = textured residual / the reference's).
-    A preset passes when ssim >= ssim_min, flicker_ratio <= flicker_max and minutes <= budget_min; the FASTEST
-    passing one is picked. -> (picked or None, {preset: {"pass": bool, "why": [...]}}, closest when none passes)."""
+SUBJECT_SSIM_MIN, SUBJECT_FLICKER_MAX = 0.80, 1.50     # #164 subject gate defaults (bench-v2, 2026-12-01)
+
+
+def pick(results, ssim_min=0.85, flicker_max=1.35, budget_min=50.0, subject_ssim_min=SUBJECT_SSIM_MIN,
+         subject_flicker_max=SUBJECT_FLICKER_MAX):
+    """results: {preset: {"minutes", "ssim", "flicker_ratio"[, "subject_ssim", "subject_flicker_ratio"]}}
+    (flicker_ratio = textured residual / the reference's). A preset passes when ssim >= ssim_min, flicker_ratio <=
+    flicker_max, minutes <= budget_min and, when the bench measured the subject mask (#164), subject_ssim >=
+    subject_ssim_min and subject_flicker_ratio <= subject_flicker_max (None = that check off); the FASTEST passing
+    one is picked. -> (picked or None, {preset: {"pass": bool, "why": [...]}}, closest when none passes)."""
     verdict = {}
     for name, r in results.items():
         why = []
+        ss = r.get("subject_ssim")
+        if subject_ssim_min is not None and ss is not None and ss < subject_ssim_min:
+            why.append(f"subject SSIM {ss} < {subject_ssim_min}")
+        sf = r.get("subject_flicker_ratio")
+        if subject_flicker_max is not None and sf is not None and sf > subject_flicker_max:
+            why.append(f"subject flicker {sf:.2f}x > {subject_flicker_max}x")
         if r.get("ssim") is None or r["ssim"] < ssim_min:
             why.append(f"SSIM {r.get('ssim')} < {ssim_min}")
         if r.get("flicker_ratio") is not None and r["flicker_ratio"] > flicker_max:

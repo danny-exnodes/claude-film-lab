@@ -343,6 +343,15 @@ def build_volume(scene, settings, box):
     return ob
 
 
+def socket(sockets, identifier, index):
+    """A Mix node socket by identifier (A_Color / B_Color / Result_Color; 5.3: inputs 6/7, output 2, checked
+    2026-12-01), the index only when this Blender has no such identifier."""
+    for s in sockets:
+        if getattr(s, "identifier", None) == identifier:
+            return s
+    return sockets[index]
+
+
 def compositor_mist(scene, color="#c8d2dc", start=50.0, depth=8000.0, strength=0.6, hide_volumes=True):
     """Mist pass mixed over the image after Render Layers (creates the compositor group when the scene has none);
     the volume mist is hidden. -> {"start", "depth", "strength", "hidden": [...]}."""
@@ -370,9 +379,9 @@ def compositor_mist(scene, color="#c8d2dc", start=50.0, depth=8000.0, strength=0
     mix.data_type = "RGBA"
     mix.clamp_factor = True
     ng.links.new(fac.outputs[0], mix.inputs["Factor"])
-    ng.links.new(src, mix.inputs[6])
-    mix.inputs[7].default_value = (*hex_rgb(color), 1.0)
-    ng.links.new(mix.outputs[2], go.inputs[0])
+    ng.links.new(src, socket(mix.inputs, "A_Color", 6))
+    socket(mix.inputs, "B_Color", 7).default_value = (*hex_rgb(color), 1.0)
+    ng.links.new(socket(mix.outputs, "Result_Color", 2), go.inputs[0])
     hidden = hide(find_mist(scene))["hidden"] if hide_volumes else []
     return {"start": start, "depth": depth, "strength": strength, "hidden": hidden}
 

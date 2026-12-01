@@ -16,6 +16,8 @@ from PIL import Image, ImageDraw
 
 W, H, BLOCK, RADIUS = 640, 360, 16, 10
 TEXTURED, SMOOTH = 4.0, 1.5
+# subject (#164): mask growth (px at 640x360), block size and the share of a block that makes it a subject block
+SUBJECT_GROW, SUBJECT_BLOCK, SUBJECT_COVER = 2, 8, 0.25
 
 
 def load_gray(path, size=(W, H)):
@@ -34,8 +36,8 @@ def _box(x, r):
     return out / (k * k)
 
 
-def ssim(a, b, r=3):
-    """Mean SSIM of two grey float arrays (0..255) of the same shape, 7x7 uniform window."""
+def ssim_map(a, b, r=3):
+    """Per-pixel SSIM of two grey float arrays (0..255) of the same shape, 7x7 uniform window."""
     a = np.asarray(a, np.float64)
     b = np.asarray(b, np.float64)
     if a.shape != b.shape:
@@ -45,8 +47,26 @@ def ssim(a, b, r=3):
     va = _box(a * a, r) - ma * ma
     vb = _box(b * b, r) - mb * mb
     cov = _box(a * b, r) - ma * mb
-    s = ((2 * ma * mb + c1) * (2 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
-    return float(s.mean())
+    return ((2 * ma * mb + c1) * (2 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+
+
+def ssim(a, b, r=3, mask=None):
+    """Mean SSIM of two grey float arrays (0..255) of the same shape; with mask (0..255 or bool, same shape) the mean
+    over the masked pixels only (None when the mask is empty)."""
+    s = ssim_map(a, b, r)
+    if mask is None:
+        return float(s.mean())
+    m = np.asarray(mask) > (0 if np.asarray(mask).dtype == bool else 127)
+    return float(s[m].mean()) if m.any() else None
+
+
+def load_mask(path, size=(W, H), grow=SUBJECT_GROW):
+    """Subject mask (white = subject) as bool (h, w) at the metric size, grown by `grow` px so motion blur and DOF
+    edges of the beauty count as subject."""
+    m = load_gray(path, size) > 127
+    if grow > 0:
+        m = _box(m.astype(np.float64), grow) > 0
+    return m
 
 
 def _blocks(x, b):
@@ -67,26 +87,37 @@ def pair_residual(a, b, block=BLOCK, radius=RADIUS):
     return best, _blocks(a, block).std((1, 3))
 
 
-def flicker(frames, block=BLOCK, radius=RADIUS):
+def flicker(frames, block=BLOCK, radius=RADIUS, masks=None):
     """frames: grey arrays in order (>= 2). -> {"tex", "smooth", "ratio", "p95", "textured_share", "pairs"}
-    (medians over the pairs; tex/smooth None when no block of that kind)."""
+    (medians over the pairs; tex/smooth None when no block of that kind). masks (bool arrays, one per frame, #164):
+    adds "subject" = median residual of the SUBJECT_BLOCK px blocks the subject covers (>= SUBJECT_COVER of the block,
+    textured or not: a creature is small in a wide shot) and "subject_share" (share of those blocks)."""
     if len(frames) < 2:
         raise ValueError("flicker needs at least 2 consecutive frames")
-    rows = []
+    rows, subj = [], []
     for k in range(len(frames) - 1):
         res, std = pair_residual(frames[k], frames[k + 1], block, radius)
         tex, smo = std > TEXTURED, std < SMOOTH
         rows.append((float(np.median(res[tex])) if tex.any() else np.nan,
                      float(np.median(res[smo])) if smo.any() else np.nan,
                      float(np.percentile(res[tex], 95)) if tex.any() else np.nan, float(tex.mean())))
+        if masks is not None:
+            sres, _ = pair_residual(frames[k], frames[k + 1], SUBJECT_BLOCK, radius)
+            cover = _blocks(np.asarray(masks[k], np.float32), SUBJECT_BLOCK).mean((1, 3)) >= SUBJECT_COVER
+            subj.append((float(np.median(sres[cover])) if cover.any() else np.nan, float(cover.mean())))
     r = np.array(rows)
 
-    def med(col):
-        v = r[:, col]
+    def med(col, arr=r):
+        v = arr[:, col]
         return None if np.all(np.isnan(v)) else round(float(np.nanmedian(v)), 4)
     tex, smo = med(0), med(1)
-    return {"tex": tex, "smooth": smo, "ratio": round(tex / max(smo or 0.0, 0.3), 4) if tex is not None else None,
-            "p95": med(2), "textured_share": round(float(np.nanmean(r[:, 3])), 4), "pairs": len(rows)}
+    out = {"tex": tex, "smooth": smo, "ratio": round(tex / max(smo or 0.0, 0.3), 4) if tex is not None else None,
+           "p95": med(2), "textured_share": round(float(np.nanmean(r[:, 3])), 4), "pairs": len(rows)}
+    if masks is not None:
+        sa = np.array(subj)
+        out["subject"] = med(0, sa)
+        out["subject_share"] = round(float(np.nanmean(sa[:, 1])), 4)
+    return out
 
 
 def frame_files(folder, start=0, count=None):
@@ -94,11 +125,19 @@ def frame_files(folder, start=0, count=None):
     return files[start:start + count] if count else files[start:]
 
 
-def frames_from_mp4(ff, path, start, count, size=(W, H), fps=24.0):
-    """count grey frames from an mp4 (ffmpeg rawvideo), starting at frame `start`."""
+def mp4_cmd(ff, path, start, count, size=(W, H)):
+    """ffmpeg command of frames_from_mp4: frame-exact at any frame rate (select by frame number, not a 24 fps seek)."""
     w, h = size
-    cmd = [ff, "-loglevel", "error", "-ss", f"{start / float(fps):.4f}", "-i", path, "-frames:v", str(count),
-           "-vf", f"scale={w}:{h}:flags=area,format=gray", "-f", "rawvideo", "-"]
+    return [ff, "-loglevel", "error", "-i", path, "-vf",
+            f"select=gte(n\\,{int(start)}),scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough",
+            "-frames:v", str(count), "-f", "rawvideo", "-"]
+
+
+def frames_from_mp4(ff, path, start, count, size=(W, H), fps=None):
+    """count grey frames from an mp4 (ffmpeg rawvideo), starting at frame `start` (frame number, any fps; `fps` is
+    ignored, kept for old callers)."""
+    w, h = size
+    cmd = mp4_cmd(ff, path, start, count, size)
     raw = subprocess.run(cmd, capture_output=True).stdout
     n = len(raw) // (w * h)
     return [np.frombuffer(raw[i * w * h:(i + 1) * w * h], np.uint8).reshape(h, w).astype(np.float32)

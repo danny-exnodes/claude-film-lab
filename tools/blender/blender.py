@@ -1135,12 +1135,16 @@ def cmd_still(a):
         if info is None:
             return 0
         move_new(os.path.join(work, "beauty", f"{a.frame:04d}.png"), a.out)
+        for m in _cli_modules():            # #155: a render_height preset's still upscaled to the asked size
+            if hasattr(m, "finish_still"):
+                info = m.finish_still(a, info, a.out, _Host())
         side = os.path.splitext(a.out)[0] + ".render.json"
         if not os.path.exists(side):
             write_json(side, info)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print(f"still frame {a.frame} {info['size'][0]}x{info['size'][1]} {info['engine']} · "
+    size = info.get("output_size") or info["size"]
+    print(f"still frame {a.frame} {size[0]}x{size[1]} {info['engine']} · "
           f"{info['mean_seconds_per_frame']} s -> {a.out}")
     return 0
 

@@ -1,29 +1,41 @@
 {
   "version": 1,
-  "note": "Frozen render presets of blender.py render/still/playblast/bench --preset (issue #108). Never edited per shot: a scene picks one with `blender.py bench` once. Keys of cycles/eevee/workbench/render are the Blender attributes under scene.cycles, scene.eevee, scene.display and scene.render (whitelisted in render_presets.py). measured = the owner's run of 2026-11-30 (RTX 5070 Ti 16 GB, Blender 5.3, a 1080p 24 fps aerial camera move of 1008 frames over 286076 instances); null = not measured.",
+  "note": "Frozen render presets of blender.py render/still/playblast/bench --preset (issue #108). Never edited per shot: a scene picks one with `blender.py bench` once. Keys of cycles/eevee/workbench/render are the Blender attributes under scene.cycles, scene.eevee, scene.display and scene.render (whitelisted in render_presets.py). Every preset names its GPU device (optix|cuda, never the CPU) and its outputs (beauty PNG; EXR is a later opt-in). measured = `blender.py bench` on the lab's bench-v2 scene (docs/knowledge/bench-v2.md, loads M/L, 24 spread + 4 consecutive frames vs final); measured_v1_flycam = the owner's run of 2026-11-30 (RTX 5070 Ti 16 GB, Blender 5.3, a 1080p 24 fps aerial camera move of 1008 frames over 286076 instances, a scene since deleted); null = not measured.",
   "presets": {
     "final": {
       "note": "as authored: the spec's / .blend's engine, size, samples and mist (reference R0 of bench)",
-      "engine": null, "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
+      "engine": null, "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": null, "motion_blur": null, "persistent_data": true, "mist": "keep",
       "requires_bench": false,
-      "measured": {"seconds_per_frame": 15.2, "minutes_per_shot": 255, "frames": 1008, "size": [1920, 1080],
+      "measured": {"date": "2026-12-01", "machine": "RTX 5070 Ti 16 GB · Blender 5.3.0 · OptiX", "scene": "bench-v2 lab s7 (blender.py bench)", "M": {"seconds_per_frame": 6.983, "first_frame_s": 7.76, "minutes_per_shot": 14.0, "frames": 120, "size": [1920, 1080], "instances": 100000, "ssim": 1.0, "flicker_vs_final": 1.0, "subject_ssim": 1.0, "subject_flicker_vs_final": 1.0, "vram_peak_mib": 4859}, "L": {"seconds_per_frame": 8.12, "first_frame_s": 9.081, "minutes_per_shot": 16.2, "frames": 120, "size": [1920, 1080], "instances": 300000, "ssim": 1.0, "flicker_vs_final": 1.0, "subject_ssim": 1.0, "subject_flicker_vs_final": 1.0, "vram_peak_mib": 4887}},
+      "measured_v1_flycam": {"seconds_per_frame": 15.2, "minutes_per_shot": 255, "frames": 1008, "size": [1920, 1080],
                    "instances": 286076, "date": "2026-11-30"}
     },
     "cycles-fast": {
       "note": "default final preset (F4): Cycles 1280x720 8 spp, adaptive 0.06, OIDN, short bounces, cheap mist, motion blur, Lanczos + unsharp upscale to the spec size",
-      "engine": "cycles", "render_height": 720, "upscale": "lanczos-unsharp", "samples": 8, "adaptive_threshold": 0.06,
+      "engine": "cycles", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": 720, "upscale": "lanczos-unsharp", "samples": 8, "adaptive_threshold": 0.06,
       "denoise": "oidn", "png_compression": 1, "motion_blur": 0.5, "persistent_data": true, "mist": "cheap",
       "cycles": {"max_bounces": 4, "diffuse_bounces": 2, "glossy_bounces": 2, "transmission_bounces": 4,
                  "transparent_max_bounces": 6, "use_light_tree": false, "auto_scrambling_distance": true,
                  "volume_step_rate": 4.0, "volume_max_steps": 128},
       "requires_bench": false,
-      "measured": {"seconds_per_frame": 2.56, "minutes_per_shot": 43, "frames": 1008, "size": [1280, 720],
+      "measured": {"date": "2026-12-01", "machine": "RTX 5070 Ti 16 GB · Blender 5.3.0 · OptiX", "scene": "bench-v2 lab s7 (blender.py bench)", "M": {"seconds_per_frame": 2.139, "first_frame_s": 2.946, "minutes_per_shot": 4.3, "frames": 120, "size": [1280, 720], "instances": 100000, "ssim": 0.9497, "flicker_vs_final": 1.388, "subject_ssim": 0.9028, "subject_flicker_vs_final": 1.363, "vram_peak_mib": 4596, "passed": false}, "L": {"seconds_per_frame": 3.122, "first_frame_s": 4.185, "minutes_per_shot": 6.2, "frames": 120, "size": [1280, 720], "instances": 300000, "ssim": 0.9396, "flicker_vs_final": 1.364, "subject_ssim": 0.8918, "subject_flicker_vs_final": 1.639, "vram_peak_mib": 4686, "passed": false}},
+      "measured_v1_flycam": {"seconds_per_frame": 2.56, "minutes_per_shot": 43, "frames": 1008, "size": [1280, 720],
                    "instances": 286076, "ssim": 0.887, "flicker_vs_final": 1.28, "date": "2026-11-30"}
+    },
+    "cycles-fast2": {
+      "note": "cycles-fast with the light tree on (the flicker cause on bench-v2, #130), 16 spp and OIDN on the GPU (#159): 1280x720, adaptive 0.06, short bounces, cheap mist, motion blur, Lanczos + unsharp upscale",
+      "engine": "cycles", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": 720, "upscale": "lanczos-unsharp", "samples": 16, "adaptive_threshold": 0.06,
+      "denoise": "oidn", "png_compression": 1, "motion_blur": 0.5, "persistent_data": true, "mist": "cheap",
+      "cycles": {"max_bounces": 4, "diffuse_bounces": 2, "glossy_bounces": 2, "transmission_bounces": 4,
+                 "transparent_max_bounces": 6, "use_light_tree": true, "auto_scrambling_distance": true,
+                 "volume_step_rate": 4.0, "volume_max_steps": 128, "denoising_use_gpu": true},
+      "requires_bench": false,
+      "measured": {"date": "2026-12-01", "machine": "RTX 5070 Ti 16 GB · Blender 5.3.0 · OptiX", "scene": "bench-v2 lab s7 (blender.py bench)", "M": {"seconds_per_frame": 1.077, "first_frame_s": 1.911, "minutes_per_shot": 2.2, "frames": 120, "size": [1280, 720], "instances": 100000, "ssim": 0.9749, "flicker_vs_final": 1.165, "subject_ssim": 0.9611, "subject_flicker_vs_final": 1.036, "vram_peak_mib": 5008, "passed": true}, "L": {"seconds_per_frame": 2.17, "first_frame_s": 3.016, "minutes_per_shot": 4.3, "frames": 120, "size": [1280, 720], "instances": 300000, "ssim": 0.9724, "flicker_vs_final": 1.144, "subject_ssim": 0.955, "subject_flicker_vs_final": 1.074, "vram_peak_mib": 5031, "passed": true}}
     },
     "eevee-fast": {
       "note": "EEVEE 1080p TAA 8, screen ray tracing at half resolution, Fast GI, volumetrics to 3 km, one motion blur step (frame_set loop)",
-      "engine": "eevee", "render_height": null, "upscale": null, "samples": 8, "adaptive_threshold": null,
+      "engine": "eevee", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": 8, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": 1, "motion_blur": 0.5, "persistent_data": true, "mist": "keep",
       "eevee": {"use_raytracing": true, "ray_tracing_method": "SCREEN", "ray_tracing_options.resolution_scale": "2",
                 "ray_tracing_options.use_denoise": true, "use_fast_gi": true, "use_shadows": true,
@@ -31,30 +43,31 @@
                 "use_volume_custom_range": true, "volumetric_start": 0.1, "volumetric_end": 3000.0,
                 "volumetric_samples": 32, "volumetric_tile_size": "8", "motion_blur_steps": 1},
       "requires_bench": false,
-      "measured": {"seconds_per_frame": 1.81, "minutes_per_shot": 30, "frames": 1008, "size": [1920, 1080],
+      "measured": {"date": "2026-12-01", "machine": "RTX 5070 Ti 16 GB · Blender 5.3.0 · OptiX", "scene": "bench-v2 lab s7 (blender.py bench)", "M": {"seconds_per_frame": 0.4, "first_frame_s": 1.345, "minutes_per_shot": 0.8, "frames": 120, "size": [1920, 1080], "instances": 100000, "ssim": 0.8926, "flicker_vs_final": 1.056, "subject_ssim": 0.5688, "subject_flicker_vs_final": 0.988, "vram_peak_mib": 4284, "passed": false}, "L": {"seconds_per_frame": 0.897, "first_frame_s": 2.311, "minutes_per_shot": 1.8, "frames": 120, "size": [1920, 1080], "instances": 300000, "ssim": 0.8426, "flicker_vs_final": 1.195, "subject_ssim": 0.5971, "subject_flicker_vs_final": 1.242, "vram_peak_mib": 5413, "passed": false}},
+      "measured_v1_flycam": {"seconds_per_frame": 1.81, "minutes_per_shot": 30, "frames": 1008, "size": [1920, 1080],
                    "instances": 286076, "date": "2026-11-30"}
     },
     "playblast-wb": {
       "note": "motion review (playblast --size, default 960x540): Workbench studio light, cavity, material colours, no blur, mist hidden",
-      "engine": "workbench", "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
+      "engine": "workbench", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": 15, "motion_blur": 0, "persistent_data": true, "mist": "hide",
       "workbench": {"render_aa": "8", "shading.light": "STUDIO", "shading.color_type": "MATERIAL",
                     "shading.show_shadows": true, "shading.shadow_intensity": 0.35, "shading.show_cavity": true,
                     "shading.cavity_type": "BOTH"},
-      "requires_bench": false, "measured": null
+      "requires_bench": false, "measured": {"date": "2026-12-01", "machine": "RTX 5070 Ti 16 GB · Blender 5.3.0 · OptiX", "scene": "bench-v2 lab s7 (blender.py bench)", "M": {"seconds_per_frame": 0.496, "first_frame_s": 1.187, "minutes_per_shot": 1.0, "frames": 120, "size": [1920, 1080], "instances": 100000, "ssim": 0.2266, "flicker_vs_final": 0.827, "subject_ssim": 0.1435, "subject_flicker_vs_final": 0.542, "vram_peak_mib": 2948, "passed": false}}
     },
     "playblast-eevee": {
       "note": "motion review with light: EEVEE TAA 4, no ray tracing, volumetrics to 2 km in 8 px tiles, no blur",
-      "engine": "eevee", "render_height": null, "upscale": null, "samples": 4, "adaptive_threshold": null,
+      "engine": "eevee", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": 4, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": 15, "motion_blur": 0, "persistent_data": true, "mist": "keep",
       "eevee": {"use_raytracing": false, "use_shadows": true, "shadow_ray_count": 1, "shadow_step_count": 4,
                 "use_volumetric_shadows": false, "use_volume_custom_range": true, "volumetric_start": 0.1,
                 "volumetric_end": 2000.0, "volumetric_samples": 16, "volumetric_tile_size": "8"},
-      "requires_bench": false, "measured": null
+      "requires_bench": false, "measured": {"date": "2026-12-01", "machine": "RTX 5070 Ti 16 GB · Blender 5.3.0 · OptiX", "scene": "bench-v2 lab s7 (blender.py bench)", "M": {"seconds_per_frame": 0.355, "first_frame_s": 1.275, "minutes_per_shot": 0.7, "frames": 120, "size": [1920, 1080], "instances": 100000, "ssim": 0.8264, "flicker_vs_final": 1.363, "subject_ssim": 0.5374, "subject_flicker_vs_final": 1.042, "vram_peak_mib": 3990, "passed": false}}
     },
     "cycles-fast-cmist": {
       "note": "cycles-fast with the volume mist replaced by compositor mist (Mist pass): only after bench compared its SSIM",
-      "base": "cycles-fast", "mist": "compositor", "requires_bench": true, "measured": null
+      "base": "cycles-fast", "mist": "compositor", "requires_bench": true, "measured": {"date": "2026-12-01", "machine": "RTX 5070 Ti 16 GB · Blender 5.3.0 · OptiX", "scene": "bench-v2 lab s7 (blender.py bench)", "M": {"seconds_per_frame": 1.914, "first_frame_s": 3.047, "minutes_per_shot": 3.8, "frames": 120, "size": [1280, 720], "instances": 100000, "ssim": 0.9398, "flicker_vs_final": 1.4, "subject_ssim": 0.9017, "subject_flicker_vs_final": 1.711, "vram_peak_mib": 4480, "passed": false}}
     }
   }
 }

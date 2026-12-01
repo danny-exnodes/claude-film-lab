@@ -45,6 +45,9 @@
                      [--work-px 1008|504] (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
   python tools/comfy/comfy.py run trellis2 --image <subject on white>.png --out <asset>_raw_v<NN>.glb [--steps 20] [--cfg 7.5]
                      [--seed N] [--voxel-res 1024|1536] [--faces 200000] [--texture-size 1024|2048|4096] [--allow-bg]
+  python tools/comfy/comfy.py run pixal3d --image <front on white>.png [--views LEFT,BACK,RIGHT] --out <asset>_raw_v<NN>.glb
+                     [--fov DEG] [--steps 20] [--cfg 7.5] [--seed N] [--voxel-res 1024|1536] [--faces 200000]
+                     [--texture-size 1024|2048|4096] [--allow-bg] (--ledger L.csv | --no-ledger) [--dry-run]
   python tools/comfy/comfy.py interrupt (--prompt-id ID | --ledger L.csv)     stop our own job(s), never a global stop
   python tools/comfy/comfy.py free        POST /free: ComfyUI unloads its models (after a failed --keep-models batch);
                                           starts nothing, queues nothing; takes the GPU lock without waiting
@@ -78,9 +81,12 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
            clip, aligned frame to frame here). Ledger kind image, cost 0.
   trellis2 TRELLIS.2 (int8) image-to-3D with a PBR texture (base colour, metallic, roughness) from a subject on plain
            white: thin parts, roofs, leaves, architecture (tools/comfy/trellis2.py; MIT). Ledger kind image.
+  pixal3d  Pixal3D (int8, TencentARC, MIT): TRELLIS.2 with pixel-aligned (back-projected) image features, closer to
+           the input; FOV of the input from MoGe-3 (or --fov). --views LEFT,BACK,RIGHT ('_' skips) switches to
+           pixal3d-mv (front + 1-3 views 90 degrees apart, framed at one common scale here). tools/comfy/pixal3d.py.
 Module workflows: a meta with "module": "<stem>" runs tools/comfy/<stem>.py (run/describe); a flag of another workflow
 (MODULE_FLAGS: --octree, --allow-bg, --detail, --fov, --edge, --refine, --video, --work-px, --voxel-res, --faces,
---texture-size) is refused (exit 2) before anything else.
+--texture-size, --views) is refused (exit 2) before anything else.
 H3 rules: length = 17k+5 frames at 24 fps (`--seconds` is snapped up); the start frame is center-cropped to the canvas
 aspect and resized with Lanczos to exactly the canvas in a temp file before upload (the node would stretch it; the source file is
 never touched); CFG-distilled: no negative prompt (--negative is refused); 20 steps; --turbo (Lightning LoRA, few
@@ -180,6 +186,9 @@ ALLOWED_NODES = frozenset({
     "ModelSamplingSD3", "EmptyTrellis2LatentStructure", "VaeDecodeStructureTrellis2", "Trellis2ShapeStage",
     "Trellis2UpsampleStage", "VaeDecodeShapeTrellis", "Trellis2TextureStage", "VaeDecodeTextureTrellis",
     "DecimateMesh", "MeshSmoothNormals", "UnwrapMesh", "BakeTextureFromVoxel", "ApplyTextureToMesh",
+    # Pixal3D (pixal3d, pixal3d-mv: pixel-aligned TRELLIS.2 from one image or 2-4 views; tools/comfy/pixal3d.py;
+    # also MoGe's LoadMoGeModel/MoGeInference/MoGeGeometryToFOV/PreviewAny for the FOV of one image)
+    "Pixal3DConditioning", "Pixal3DMultiViewConditioning",
 })
 # /object_info's python_module of a class: core nodes come from these modules. A paid API/partner node
 # (comfy_api_nodes) or a custom node that registered a class under a core name is refused before anything is sent.
@@ -414,6 +423,7 @@ def load_lock(path=None):
         for k in ("name", "repo", "commit"):
             if not isinstance(c.get(k), str) or not c[k]:
                 refuse(f"lock {path}: custom_nodes[{n}].{k} must be a non-empty string")
+    tool_problems(lock, path)
     sets = lock.get("sets") or {}
     if not isinstance(sets, dict) or not all(isinstance(v, dict) for v in sets.values()):
         refuse(f"lock {path}: 'sets' must map a set name to {{license, requires, note}}")
@@ -425,6 +435,82 @@ def load_lock(path=None):
             if req not in known:
                 refuse(f"lock {path}: sets.{name}.requires: unknown set {req!r}")
     return lock
+
+
+def lab_tools_dir():
+    """Where the lab's CLI tools (not models: AutoRemesher, Instant Meshes, QuadWild, fTetWild) live: FILM_LAB_TOOLS,
+    else `lab-tools` beside the shared models folder (%LOCALAPPDATA%\\Comfy-Desktop\\ComfyUI-Shared\\lab-tools)."""
+    env = os.environ.get("FILM_LAB_TOOLS")
+    if env:
+        return env
+    mdir = models_dir(layout(comfy_home()))
+    return os.path.join(os.path.dirname(os.path.abspath(mdir)), "lab-tools") if mdir else None
+
+
+def tool_dir_name(t):
+    """<name>-<version> (the tool's folder under lab_tools_dir()), None while no version is chosen."""
+    return f"{t['name']}-{t['version']}" if t.get("version") else None
+
+
+def tool_problems(lock, path):
+    """Refuse a malformed `tools` list of the lock (schema only: the lab never downloads a tool from here).
+    Each entry: name (set-like), version (null = planned) / home, url (https or null), size (int|null),
+    sha256 (hex|null), exe (path inside the tool folder, or null), license (string|null; required with a url), note."""
+    tools = lock.get("tools")
+    if tools is None:
+        return
+    if not isinstance(tools, list):
+        refuse(f"lock {path}: 'tools' must be a list")
+    seen = set()
+    for n, t in enumerate(tools):
+        if not isinstance(t, dict):
+            refuse(f"lock {path}: tools[{n}] must be an object")
+        bad = name_problem(t.get("name"), "set")
+        if bad:
+            refuse(f"lock {path}: tools[{n}].name {t.get('name')!r}: {bad}")
+        if t["name"] in seen:
+            refuse(f"lock {path}: tools[{n}].name {t['name']!r} twice")
+        seen.add(t["name"])
+        if t.get("version") is not None:
+            bad = name_problem(t["version"], "revision") if isinstance(t["version"], str) else "not a string"
+            if bad:
+                refuse(f"lock {path}: tools[{n}].version {t['version']!r}: {bad}")
+        for k in ("url", "home"):
+            v = t.get(k)
+            if v is not None and not (isinstance(v, str) and re.fullmatch(r"https://[^\s]+", v)):
+                refuse(f"lock {path}: tools[{n}].{k} must be an https URL or null")
+        if t.get("size") is not None and (not isinstance(t["size"], int) or t["size"] < 0):
+            refuse(f"lock {path}: tools[{n}].size must be bytes (int) or null")
+        if t.get("sha256") is not None and not re.fullmatch(r"[0-9a-f]{64}", str(t["sha256"])):
+            refuse(f"lock {path}: tools[{n}].sha256 must be 64 lowercase hex digits or null")
+        if t.get("exe") is not None:
+            bad = name_problem(t["exe"], "repo path") if isinstance(t["exe"], str) else "not a string"
+            if bad or ".." in str(t["exe"]).split("/"):
+                refuse(f"lock {path}: tools[{n}].exe {t['exe']!r}: a path inside the tool folder ({bad or '..'})")
+        if t.get("license") is not None and not (isinstance(t["license"], str) and t["license"].strip()):
+            refuse(f"lock {path}: tools[{n}].license must be a non-empty string or null")
+        if t.get("url") and not (t.get("version") and t.get("license") and t.get("size") is not None
+                                 and t.get("sha256")):
+            refuse(f"lock {path}: tools[{n}] has a url: version, license, size and sha256 must be pinned too")
+
+
+def tool_rows(lock):
+    """[(entry, folder or None, state)] of the lock's tools under lab_tools_dir() (read-only)."""
+    base = lab_tools_dir()
+    out = []
+    for t in lock.get("tools") or []:
+        d = tool_dir_name(t)
+        if not d:
+            out.append((t, None, "planned (no version chosen, not downloaded)"))
+            continue
+        p = os.path.join(base, d) if base else None
+        if not p or not os.path.isdir(p):
+            out.append((t, p, "missing"))
+        elif t.get("exe") and not os.path.isfile(os.path.join(p, *t["exe"].split("/"))):
+            out.append((t, p, f"folder present, {t['exe']} missing"))
+        else:
+            out.append((t, p, "present"))
+    return out
 
 
 def workflow_ids():
@@ -1774,16 +1860,17 @@ def mesh3d():
 # refuses the flag at the top of run() (foreign_flags), so a module never sees a flag that is not its own.
 MODULE_FLAGS = {
     "octree": ("hunyuan3d",),
-    "allow_bg": ("hunyuan3d", "trellis2"),
+    "allow_bg": ("hunyuan3d", "trellis2", "pixal3d", "pixal3d-mv"),
     "detail": ("moge", "moge-pano"),
-    "fov": ("moge",),
+    "fov": ("moge", "pixal3d", "pixal3d-mv"),
     "refine": ("moge", "moge-pano"),
     "edge": ("moge", "moge-pano"),
     "video": ("da3",),
     "work_px": ("da3",),
-    "voxel_res": ("trellis2",),
-    "faces": ("trellis2",),
-    "texture_size": ("trellis2",),
+    "voxel_res": ("trellis2", "pixal3d", "pixal3d-mv"),
+    "faces": ("trellis2", "pixal3d", "pixal3d-mv"),
+    "texture_size": ("trellis2", "pixal3d", "pixal3d-mv"),
+    "views": ("pixal3d", "pixal3d-mv"),
 }
 
 
@@ -2587,6 +2674,7 @@ FAMILIES = (                               # first match wins (Qwen-Edit before 
     ("Z-Image", r"z[_-]?image"),
     ("MoGe", r"moge"),
     ("Depth-Anything-3", r"depth[_-]?anything[_-]?3|(^|[^a-z])da3([^a-z]|$)"),
+    ("Pixal3D", r"pixal3d|dino[_-]?v3[_-]?l[_-]?naf"),   # before TRELLIS.2: its DINOv3+NAF encoder
     ("TRELLIS.2", r"trellis[_-]?2|dino[_-]?v3"),
 )
 FAMILY_ORDER = [f for f, _ in FAMILIES] + ["other"]
@@ -2749,6 +2837,12 @@ def inventory_cmd(a):
                 fams.append(f"{fam} {sum(r['size'] for r in sel) / GB:.1f} GB ({len(sel)})")
         print("families: " + (" · ".join(fams) or "none")
               + f" · total {sum(r['size'] for r in rows) / GB:.1f} GB in {len(rows)} files")
+        trows = tool_rows(lock)
+        if trows:
+            print(f"lab tools ({lab_tools_dir() or 'no folder'}; lock 'tools', never downloaded by comfy.py):")
+            for t, p, state in trows:
+                print(f"  {t['name']:16} {(tool_dir_name(t) or '-'):28} {state}"
+                      + (f"  ({t['home']})" if t.get("home") else ""))
     lab_dir = os.path.dirname(os.path.dirname(HERE))
     drives = drive_free(roots + [lab_dir])
     print("drives: " + " · ".join(f"{d} {'?' if free is None else f'{free / GB:.1f}'} GB free of "
@@ -3351,9 +3445,14 @@ r.add_argument("--lora", action="append", default=None, metavar="FILE[:S]",
                     "repeat, at most 3")
 r.add_argument("--octree", type=int, default=None, help="hunyuan3d: mesh grid 256 (default) | 512 (finer, ~3 min)")
 r.add_argument("--allow-bg", action="store_true",
-               help="hunyuan3d, trellis2: send an image whose border is not plain white")
+               help="hunyuan3d, trellis2, pixal3d: send an image whose border is not plain white")
 r.add_argument("--detail", type=int, default=None, help="moge, moge-pano: resolution level 0..9 (default 9, most detail)")
-r.add_argument("--fov", type=float, default=None, help="moge: horizontal field of view in degrees (default 0 = estimated)")
+r.add_argument("--fov", type=float, default=None,
+               help="moge: horizontal field of view in degrees (default 0 = estimated); pixal3d: of the input "
+                    "(default: estimated by MoGe-3); pixal3d --views: of the views (default 20)")
+r.add_argument("--views", default=None, metavar="LEFT,BACK,RIGHT",
+               help="pixal3d: 1-3 more views of the subject on white, 90 degrees apart in the order left,back,right "
+                    "('_' or an empty slot skips one: ,back.png); --image is the front -> the multi-view model (pixal3d-mv)")
 r.add_argument("--edge", type=float, default=None,
                help="moge, moge-pano: drop mesh faces across depth jumps above this share (default 0.04; 0 = off)")
 r.add_argument("--refine", type=int, default=None, help="moge, moge-pano: MoGe-3 refine steps 0..8 (default 3)")
@@ -3361,10 +3460,11 @@ r.add_argument("--video", default=None, metavar="CLIP.mp4",
                help="da3: depth of every frame of this clip (--out = a new folder <name>_depth_v<NN>)")
 r.add_argument("--work-px", type=int, default=None,
                help="da3: working resolution, a multiple of 14 (default 1008 for a still, 504 for a clip)")
-r.add_argument("--voxel-res", type=int, default=None, help="trellis2: shape resolution 1024 | 1536 (default 1536)")
-r.add_argument("--faces", type=int, default=None, help="trellis2: triangle budget of the GLB (default 200000)")
+r.add_argument("--voxel-res", type=int, default=None,
+               help="trellis2, pixal3d: shape resolution 1024 | 1536 (default 1536)")
+r.add_argument("--faces", type=int, default=None, help="trellis2, pixal3d: triangle budget of the GLB (default 200000)")
 r.add_argument("--texture-size", type=int, default=None,
-               help="trellis2: PBR texture size 1024 | 2048 | 4096 (default 2048)")
+               help="trellis2, pixal3d: PBR texture size 1024 | 2048 | 4096 (default 2048)")
 r.add_argument("--out", required=True,
                help="<clips>/<name>_v<NN>.mp4 | <concepts>/<id>_v<NN>.png | <dir>/<id>_v<NN>.png | "
                     "<asset>_raw_v<NN>.glb | <dir>/<name>_v<NN>.glb (moge) | <dir>/<name>_depth_v<NN> (da3 --video) "

@@ -97,5 +97,40 @@ class StyleFramesTool(TmpDirCase, unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+
+@unittest.skipIf(Image is None, "Pillow is not installed")
+class CompareBoard(TmpDirCase, unittest.TestCase):
+    """compare --board (#94): a labelled board, style frame first, DRIFT tiles framed in red."""
+    frame, run_tool = StyleFramesTool.frame, StyleFramesTool.run_tool
+
+    def test_board(self):
+        ref = self.frame("sf04.png", (200, 200, 190), stripe=(30, 30, 40))
+        ok = self.frame("loc-ok.png", (198, 202, 188), stripe=(32, 30, 40))
+        bad = self.frame("loc-pink.png", (240, 120, 160))
+        board = self.tmp / "review" / "styleframes" / "q01t03_da-troc_vs-sf_v01.png"
+        code, text, err = self.run_tool("compare", ref, ok, bad, "--board", board, "--label", "da-troc")
+        self.assertEqual(code, 1, text + err)                   # still exit 1 on drift
+        self.assertIn(f"board: {board}", text)
+        with Image.open(board) as im:
+            im = im.convert("RGB")
+            th = round(480 * 180 / 320)
+            self.assertEqual(im.size, (8 + 3 * 488, 30 + 8 + th + 44 + 8))
+            x0, y0 = 8 + 2 * 488, 30 + 8                     # third tile = the drifting frame: red border
+            self.assertEqual(im.getpixel((x0 + 1, y0 + th // 2)), sf.DRIFT_RED)
+            self.assertNotEqual(im.getpixel((8 + 488 + 1, y0 + th // 2)), sf.DRIFT_RED)   # ok tile: none
+        code, text, err = self.run_tool("compare", ref, ok, "--board", board)
+        self.assertEqual(code, 2)
+        self.assertIn("exists: never overwritten", err)
+
+    def test_board_json_key(self):
+        ref = self.frame("sf.png", (200, 200, 190))
+        board = self.tmp / "b.png"
+        code, text, err = self.run_tool("compare", ref, ref, "--board", board, "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(text)["board"], str(board))
+        code, text, err = self.run_tool("compare", ref, ref, "--json")
+        self.assertIsNone(json.loads(text)["board"])
+
+
 if __name__ == "__main__":
     unittest.main()

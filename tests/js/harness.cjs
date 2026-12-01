@@ -158,4 +158,13 @@ function loadTemplate(C, { duration = 8, seed = 7 } = {}) {
     `${src}\nreturn { PLATES, ATMOS, CUES, SCENES, SFX, s01, loadPlates };`)(C, duration, seed, palette, quiet);
 }
 
-module.exports = { loadKit, loadTemplate, kitOrder, REPO, KIT_DIR, TEMPLATE };
+// Any plates FILM section file (a template or a sample) evaluated the same way: its tables and loader.
+function loadSection(C, file, { duration = 8, seed = 7 } = {}) {
+  const src = fs.readFileSync(file, 'utf8');
+  const palette = { bg: '#efe7d6', ink: '#1a1714', accent: '#b02e22', dim: '#8c8475' };
+  const quiet = { warn() {}, log() {}, error() {} };
+  return new Function('COMPOSE', 'DURATION', 'SEED', 'PALETTE', 'console',
+    `${src}\nreturn { PLATES, SCENES, DURATION, loadPlates };`)(C, duration, seed, palette, quiet);
+}
+
+module.exports = { loadKit, loadTemplate, loadSection, kitOrder, REPO, KIT_DIR, TEMPLATE };

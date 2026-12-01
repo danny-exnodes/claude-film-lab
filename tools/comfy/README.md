@@ -310,6 +310,11 @@ khoá) → `comfy.py run qwen-edit` mỗi khung khoá → **dừng chờ ngườ
 Bước: `run` (tất cả, dừng ở bước kiểm), `keyframes`, `edit`, `approve`, `animate`, `assemble`, `status`. Khi nào dùng,
 giới hạn và bảng kiểm: `.claude/skills/film-compose-shot/references/local-video.md` §9; `python tools/comfy/hybrid.py --help`.
 
+Từ v1.7 (issue #95): `--scene <cảnh>.blend#Camera` render khung khoá từ cảnh `.blend` đã duyệt (trời, mặt trời, sương
+của cảnh; `--look` bị từ chối); `--ref-mode vl|full` chuyển xuống `qwen-edit` (mặc định `vl` cho thư mục mới; thư mục cũ
+giữ `full` cho tới khi ghi cờ); `--edit-prompt-k k1=F.txt` và `--edit-ref-k k1=a.png|none` là prompt và ref riêng của một
+khung khoá. Bảng chọn denoise và ref: `local-video.md` §8.
+
 ## Biến môi trường
 
 `FILM_COMFY_URL` (mặc định `http://127.0.0.1:8188`) · `FILM_COMFY_HOME` · `FILM_COMFY_MODELS` · `FILM_COMFY_PYTHON`

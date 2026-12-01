@@ -1823,6 +1823,8 @@ def check_cost_args(a):
 
 
 def main(argv=None):
+    for s in (sys.stdout, sys.stderr):     # cp1252 consoles (#103); same as tools/textio.py utf8_stdio()
+        getattr(s, "reconfigure", lambda **_: None)(encoding="utf-8", errors="backslashreplace")
     a = p.parse_args(argv)
     if a.cmd == "ledger-merge":
         return ledger_merge(a)

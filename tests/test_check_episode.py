@@ -144,6 +144,14 @@ class TestEpisodeShots(EpisodeCase):
         out = self.assert_error(r"shot_size 'mid'")
         self.assertIn("camera 'zoom'", out)
 
+    def test_dolly_and_crane_are_cameras_of_a_plates_episode(self):
+        """#92: COMPOSE.camera keys make a dolly (keys.zoom + pan) and a crane (keys.pan y) in layers / seedance."""
+        self.edit("shots.csv", "s02,8,15,medium,push-in", "s02,8,15,medium,dolly")
+        self.edit("shots.csv", "s03,15,24.5,close,drift", "s03,15,24.5,close,crane")
+        code, out, _ = self.check()
+        self.assertNotIn("camera 'dolly'", out)
+        self.assertNotIn("camera 'crane'", out)
+
     def test_adjacent_identical(self):
         self.edit("shots.csv", "s02,8,15,medium,push-in", "s02,8,15,wide,static")
         self.assert_error(r"s02 repeats both shot_size 'wide' and camera 'static' of s01")

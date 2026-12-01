@@ -19,6 +19,7 @@
 - `projects/<project>/characters/<slug>/NOTES.md`: một file mỗi model (mục dưới).
 - `shots3d/s<NN>.json` chỉ của shot được giao trong bảng trên.
 - Thư mục tạm riêng theo `FILM_AGENT` (vd. `out/_tmp/<FILM_AGENT>/`), không dùng chung script phụ với agent khác.
+- Script làm việc của đội: `<tập>/film3d-blender/<nhóm>/` (đạo diễn gói cả thư mục khi đẩy Drive: `drive_sync.py pack`).
 - **Không sửa** `ASSETS.md`, `shots.csv`, `EPISODE.md`, `TEAM-3d.md`, file của agent khác: đạo diễn gộp `NOTES.md` vào
   `ASSETS.md` khi cả đội xong.
 

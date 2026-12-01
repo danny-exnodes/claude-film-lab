@@ -2,7 +2,8 @@
 
   blender -b --factory-startup --python-exit-code 1 -P tools/blender/scene.py -- --spec S --out D
           [--frames A:B | --frames 1,120] [--preview] [--engine eevee|cycles] [--passes depth,normal,line,mask|none]
-          [--look L] [--samples N] [--size WxH] [--mp4 PATH]
+          [--look L] [--samples N] [--size WxH] [--mp4 PATH] [--no-dof] [--allow-rotation-jumps] [--pose-only]
+          [--preset NAME] [--lod-mode auto|path|camera|off] [--mist keep|cheap|final|compositor|hide]
 
 Writes into --out: beauty/0001.png ... (8-bit RGB), depth/ (16-bit grey, the fixed depth_range of the spec mapped
 near = white, far and sky = black; never normalized per frame), normal/ (16-bit RGB, camera space, 0.5 = 0; the sky is
@@ -13,6 +14,23 @@ A spec with `turntable` (blender.py turntable) turns that asset in place in fron
 bounding box, builds a preset:cyc backdrop around both, adds studio lamps (`studio`) and writes still_<view>.png
 before the beauty frames; render.json gets a `turntable` entry. Imported actions (.blend/glTF anim.action) play as an
 NLA strip scaled to the action's own fps (render.json `actions`), so --preview keeps their timing.
+camera.dof (#79) sets the camera's depth of field and its focus distance every frame (spec.focus_at; a bone or object
+is read from the posed scene, motion_bpy.focus_resolver); --no-dof renders sharp; render.json gets `dof`.
+Before the first frame every keyed rotation channel the assets play is scanned (#111, motion_bpy.rotation_scan): a
+360-degree flash (an angle keyed from atan2 that wraps -pi -> +pi) fails the render (exit 1, nothing rendered) unless
+--allow-rotation-jumps (then it is a warning); render.json `checks.rotation` lists the findings. A path heading is
+unwrapped (spec.heading_series).
+--pose-only (blender.py check --deep): build and pose every frame (or --frames), set up no engine and render nothing,
+write <out>/pose.json v1 {version, frames: [{frame, focus}], checks: {rotation}, errors, objects, camera, world, scene}.
+--preset (tools/blender/render_presets.json, issue #108) sets the engine, samples, bounces, motion blur and the render
+size (render_height); --lod-mode freezes camera-distance LOD of geometry-nodes hosts (from .blend assets) along the
+whole camera move (#109); world.mist_volume builds a mist box over the camera frustum, --mist / the preset's mist
+picks its recipe (#110). render.json gets preset, render_size, preset_skipped, lod, mist.
+--scene-mode (blender.py --scene FILE.blend[#Camera] with a spec; Blender opened that .blend): nothing is deleted, no
+look, world or compositor is applied; the .blend's world, sun, volumes, colour management, compositor and (with
+--keep-engine) engine and samples are kept; size, fps and the frame range come from the spec; the shot's assets are
+added; the camera is --scene-camera (its own animation: shot frame f = scene frame frame_start + f - 1) or film_camera
+from the shot3d camera. No passes (the scene's compositor stays); render.json gets "scene": {file, sha256, camera}.
 Progress lines on stdout start with "film-blender:". Exit code 1 (via --python-exit-code) on any error.
 """
 import argparse
@@ -41,6 +59,11 @@ def _load(name):
 spec = _load("spec")
 looks = _load("looks")
 presets = _load("presets")
+motion = _load("motion")
+motion_bpy = _load("motion_bpy")
+render_presets = _load("render_presets")
+lodpath = _load("lodpath")
+mist = _load("mist")
 
 
 def say(msg):
@@ -60,6 +83,19 @@ def parse(argv):
     p.add_argument("--samples", type=int, default=None)
     p.add_argument("--size", default=None)
     p.add_argument("--mp4", default=None)
+    p.add_argument("--no-dof", action="store_true", help="render sharp: camera.dof is not applied")
+    p.add_argument("--allow-rotation-jumps", action="store_true",
+                   help="a 360-degree rotation step is a warning in render.json instead of an error")
+    p.add_argument("--pose-only", action="store_true", help="build and pose the shot, write pose.json, render nothing")
+    p.add_argument("--preset", default=None)
+    p.add_argument("--lod-mode", default="auto", choices=("auto", "path", "camera", "off"))
+    p.add_argument("--mist", default=None, choices=mist.MODES)
+    p.add_argument("--scene-mode", action="store_true",
+                   help="the .blend Blender opened is the scene (blender.py --scene): keep its world, sun, volumes, "
+                        "colour management and compositor, add the shot's assets")
+    p.add_argument("--scene-camera", default=None, help="--scene-mode: camera object of the .blend (default: the "
+                                                         "shot3d camera as film_camera)")
+    p.add_argument("--keep-engine", action="store_true", help="--scene-mode: keep the .blend's engine and samples")
     return p.parse_args(argv)
 
 
@@ -633,7 +669,289 @@ def encode_mp4(frames_dir, frames, fps, size, path):
             os.replace(os.path.join(d, cand[0]), path)
 
 
+# ------------------------------------------------------------------ checks (#111) and --pose-only (#79)
+def rotation_checks(built, headings):
+    """Findings of every keyed rotation channel the assets play (motion_bpy.rotation_scan) plus the yaw series of
+    the assets that face their path (spec.heading_series, already unwrapped: a safety net)."""
+    objs = []
+    for _asset, root, _rig in built:
+        objs += [root] + _descendants(root)
+    found = motion_bpy.rotation_scan(objs)
+    for aid, series in headings.items():
+        if series and len(series) > 1:
+            keys = [(f, math.radians(y)) for f, y in enumerate(series, 1)]
+            found += [dict(x, channel=f"{aid} path heading") for x in motion.rotation_jumps(keys)]
+    return found
+
+
+def check_focus_targets(dof, resolve):
+    """Errors for every camera.dof focus (top level and keys) naming a bone/object its asset does not have (the
+    scene is posed at the first frame)."""
+    focus = [dof.get("focus")] + [k.get("focus") for k in dof.get("keys") or []]
+    errors = []
+    for fo in dict.fromkeys(x for x in focus if isinstance(x, str)):
+        try:
+            resolve(fo, 0.0)
+        except motion_bpy.FocusError as e:
+            errors.append(str(e))
+    return errors
+
+
+def pose_only(a, frames, fps, pose, rot, cam, sc, out, errors=()):
+    """Pose every frame, render nothing, write <out>/pose.json v1 (blender.py check --deep reads it). A focus bone or
+    object that does not exist is an entry of `errors` (exit 0: the caller decides)."""
+    os.makedirs(out, exist_ok=True)
+    say(f"scene built: pose only, {len(frames)} frames, {len(bpy.data.objects)} objects")
+    log, errors = [], list(errors)
+    for e in errors:
+        say(f"ERROR {e}")
+    for f in frames if not errors else []:
+        sc.frame_set(f)
+        try:
+            focus = pose(f)
+        except motion_bpy.FocusError as e:
+            errors.append(str(e))
+            say(f"ERROR {e}")
+            break
+        log.append({"frame": f, "focus": None if not focus else {
+            "distance_m": round(focus["distance"], 4), "fstop": round(focus["fstop"], 3), "target": focus["target"],
+            "behind": focus["behind"]}})
+    for r in rot:
+        say(motion.finding_text(r))
+    path = bpy.data.filepath
+    info = {"tool": "tools/blender/scene.py --pose-only", "version": 1, "spec": os.path.abspath(a.spec),
+            "blender": bpy.app.version_string, "fps": fps, "frames": log, "checks": {"rotation": rot},
+            "errors": errors, "objects": sorted(o.name for o in bpy.data.objects), "camera": cam.name,
+            "world": sc.world.name if sc.world else None,
+            "scene": {"file": os.path.abspath(path), "camera": getattr(a, "scene_camera", None)} if path else None}
+    with open(os.path.join(out, "pose.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2)
+    say(f"done: pose only, {len(log)} frames, {len(rot)} rotation finding(s), {len(errors)} error(s) -> {out}")
+
+# ------------------------------------------------------------------ fast pipeline hooks (#108 #109 #110)
+def _shot_cams(shot, fps, n):
+    """Camera positions and forward vectors of the shot at every frame (spec.camera_at)."""
+    cams = []
+    for f in range(1, n + 1):
+        c = spec.camera_at(shot, spec.frame_time(f, fps), fps)
+        d = [c["target"][i] - c["pos"][i] for i in range(3)]
+        ln = math.sqrt(sum(x * x for x in d)) or 1.0
+        cams.append({"pos": [float(x) for x in c["pos"]], "forward": [x / ln for x in d], "lens": c["lens"]})
+    return cams
+
+
+def fast_setup(sc, shot, a, preset, fps, n, size):
+    """--preset, --lod-mode and the mist on the built shot. -> render.json fields preset_skipped, lod, mist."""
+    out = {"preset_skipped": render_presets.apply(sc, preset, say) if preset else []}
+    cams = _shot_cams(shot, fps, n)
+    out["lod"] = lodpath.apply_scene(sc, [c["pos"] for c in cams], a.lod_mode, say=say)
+    mode = a.mist or (preset or {}).get("mist", "keep")
+    mv = shot["world"].get("mist_volume")
+    if mv is not None and mode not in ("hide", "compositor"):
+        st = mist.spec_mist(mv)
+        if mode in ("cheap", "final"):
+            st["recipe"] = mode
+        W, H = size
+        lens = min(c["lens"] for c in cams)
+        fov_v = math.degrees(2 * math.atan(sensor_height(shot["size"]) / 2 / lens))
+        fov_h = math.degrees(2 * math.atan(math.tan(math.radians(fov_v) / 2) * W / H))
+        zs = [c["pos"][2] for c in cams]
+        box = mist.frustum_box(cams, float(st["far"]), fov_h, fov_v, min(0.0, min(zs)) - 10.0,
+                               max(zs + [0.0]) + 3 * float(st["height"]))
+        ob = mist.build_volume(sc, st, box)
+        out["mist"] = {"mode": "spec", "recipe": st["recipe"], "object": ob.name,
+                       "box_m": [round(box[1][i] - box[0][i], 1) for i in range(3)]}
+        say(f"mist volume {st['recipe']}: box {out['mist']['box_m']} m over the camera frustum")
+    else:
+        if mv is not None and mode == "compositor":
+            st = mist.spec_mist(mv)
+            out["mist"] = mist.compositor_mist(sc, color=st["color"], depth=float(st["far"]) * 0.4)
+            out["mist"]["mode"] = "compositor"
+        else:
+            out["mist"] = mist.apply(sc, mode, say=say)
+    return out
+
+
 # ------------------------------------------------------------------ main
+def write_pose(out, objects, camera, world, scene_info, frames=(1,)):
+    """pose.json v1 (DECISIONS 2.2) of --pose-only: frames, checks, objects, camera, world, scene."""
+    os.makedirs(out, exist_ok=True)
+    data = {"version": 1, "frames": [{"frame": int(f), "focus": None} for f in frames], "checks": {"rotation": []},
+            "objects": sorted(o.name for o in objects), "camera": camera.name if camera else None,
+            "world": world.name if world else None, "scene": scene_info}
+    with open(os.path.join(out, "pose.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    say(f"pose.json: {len(data['objects'])} objects, camera {data['camera']}, world {data['world']} (nothing rendered)")
+
+
+def _cycles_device(sc):
+    """Cycles on the GPU (OptiX, CUDA) when there is one, else CPU: --factory-startup resets the preferences, so a
+    kept Cycles scene would otherwise render on the CPU. -> device label."""
+    want = os.environ.get("FILM_BLENDER_DEVICE", "auto").upper()
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    if want in ("AUTO", "GPU", "OPTIX", "CUDA"):
+        for kind in (("OPTIX", "CUDA") if want in ("AUTO", "GPU") else (want,)):
+            try:
+                prefs.compute_device_type = kind
+            except TypeError:
+                continue
+            prefs.get_devices()
+            gpus = [d for d in prefs.devices if d.type == kind]
+            if gpus:
+                for d in prefs.devices:
+                    d.use = d.type == kind
+                sc.cycles.device = "GPU"
+                return f"{kind}: {gpus[0].name}"
+    prefs.compute_device_type = "NONE"
+    sc.cycles.device = "CPU"
+    return "CPU"
+
+
+def scene_mode(a, shot):
+    """--scene-mode: build the shot's assets into the .blend Blender opened (blender.py --scene), keep its look."""
+    sc = bpy.context.scene
+    blend = bpy.data.filepath
+    if not blend:
+        raise SystemExit("--scene-mode: no .blend is open (blender.py --scene FILE.blend)")
+    out = os.path.abspath(a.out)
+    base_dir = os.path.dirname(os.path.abspath(a.spec))
+    W, H, fps, n = spec.timeline(shot, a.preview)
+    if a.size:
+        W, H = (int(x) for x in a.size.lower().split("x"))
+    frames = spec.parse_frames(a.frames, n) if a.frames else list(range(1, n + 1))
+    seed = int(shot["seed"])
+    start = int(sc.frame_start)
+    scam = None
+    if a.scene_camera:
+        scam = bpy.data.objects.get(a.scene_camera)
+        if scam is None or scam.type != "CAMERA":
+            cams = ", ".join(o.name for o in bpy.data.objects if o.type == "CAMERA") or "none"
+            raise SystemExit(f"--scene-camera {a.scene_camera}: no camera object of that name in {blend} "
+                             f"(cameras: {cams})")
+    sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = W, H, 100
+    sc.render.fps, sc.render.fps_base = fps, 1.0
+    sc.frame_start, sc.frame_end = start, start + n - 1
+    for name in dir(sc.render):
+        if name.startswith("use_stamp"):
+            try:
+                setattr(sc.render, name, False)
+            except (AttributeError, TypeError):
+                pass
+    sc.render.film_transparent = False
+    sc.render.image_settings.media_type = "IMAGE"
+    sc.render.image_settings.file_format = "PNG"
+    sc.render.image_settings.color_mode = "RGB"
+    sc.render.image_settings.color_depth = "8"
+    blend_engine = sc.render.engine
+    keep = a.keep_engine and not (blend_engine.startswith("BLENDER_EEVEE") and a.engine == "cycles")
+    if a.pose_only:                       # no engine or GPU setup: nothing is rendered
+        device, samples = "none (pose only)", None
+    elif keep:
+        if blend_engine == "CYCLES":
+            if a.samples:
+                sc.cycles.samples = a.samples
+            device = _cycles_device(sc)
+            samples = sc.cycles.samples
+        else:
+            if a.samples and blend_engine.startswith("BLENDER_EEVEE"):
+                sc.eevee.taa_render_samples = a.samples
+            device = "GPU (EEVEE)" if blend_engine.startswith("BLENDER_EEVEE") else blend_engine
+            samples = getattr(sc.eevee, "taa_render_samples", None)
+    else:
+        engine = a.engine or shot["engine"]
+        samples = a.samples or shot.get("samples") or (64 if engine == "cycles" else 32)
+        device = setup_engine(sc, engine, samples, seed)
+    if shot["passes"] and a.passes not in ("", "none"):
+        say("--scene-mode: no depth/normal/line/mask passes (the scene's compositor is kept)")
+    coll = sc.collection
+    before = set(bpy.data.objects)
+    built = []
+    for k, asset in enumerate(shot["assets"], 1):
+        root, rig, meshes = build_asset(asset, k, base_dir, seed, coll, fps, shot["fps"])
+        built.append((asset, root, rig))
+    added = [o for o in bpy.data.objects if o not in before]
+    if start != 1:                       # imported actions start at frame 1: move them to the scene's first frame
+        for o in added:
+            ad = o.animation_data
+            for tr in (ad.nla_tracks if ad else []):
+                if tr.name == "film_action":
+                    for st in tr.strips:
+                        st.frame_start_ui = st.frame_start_ui + start - 1
+    if scam is not None:
+        cam = scam
+    else:
+        cam = bpy.data.objects.new("film_camera", bpy.data.cameras.new("film_camera"))
+        coll.objects.link(cam)
+        cam.data.sensor_fit = "VERTICAL"
+        cam.data.sensor_height = sensor_height(shot["size"])
+        cam.data.sensor_width = 36.0
+        cam.data.clip_start = min(0.05, shot["depth_range"][0] * 0.5)
+        cam.data.clip_end = max(1000.0, shot["depth_range"][1] * 4)
+    sc.camera = cam
+
+    def pose(f):
+        t = spec.frame_time(f, fps)
+        sc.frame_set(start + f - 1)
+        for asset, root, rig in built:
+            root.location = spec.asset_position(asset, t)
+            rot = [math.radians(x) for x in asset["rot"]]
+            yaw = spec.path_heading(asset, t, 1.0 / fps)
+            if yaw is not None:
+                rot[2] += math.radians(yaw)
+            root.rotation_euler = rot
+            root.scale = spec.scale3(asset["scale"])
+            anim = asset.get("anim") or {}
+            if rig and (anim.get("action") or rig["kind"] == "giot"):
+                presets.animate(rig, anim.get("action", "idle"), t, anim.get("speed", 1.0))
+        if scam is None:
+            place_camera(cam, spec.camera_at(shot, t, fps))
+
+    with open(blend, "rb") as f:
+        bsha = hashlib.sha256(f.read()).hexdigest()
+    scene_info = {"file": blend, "sha256": bsha, "camera": a.scene_camera}
+    say(f"scene built: {W}x{H} {fps} fps, {len(frames)} of {n} frames, scene {os.path.basename(blend)} (frame "
+        f"{start}..{start + n - 1}), engine {sc.render.engine} ({device}), camera {cam.name}, {len(added)} objects added")
+    if a.pose_only:
+        pose(frames[0])
+        write_pose(out, bpy.data.objects, cam, sc.world, {"file": blend, "camera": a.scene_camera}, frames[:1])
+        return
+    os.makedirs(os.path.join(out, "beauty"), exist_ok=True)
+    times = []
+    t_all = time.perf_counter()
+    for i, f in enumerate(frames, 1):
+        pose(f)
+        sc.render.filepath = os.path.join(out, "beauty", f"{f:04d}.png")
+        t0 = time.perf_counter()
+        bpy.ops.render.render(write_still=True)
+        dt = time.perf_counter() - t0
+        times.append(round(dt, 3))
+        say(f"frame {f} ({i}/{len(frames)}) {dt:.2f} s")
+    total = time.perf_counter() - t_all
+    mp4 = None
+    if a.mp4:
+        encode_mp4(os.path.join(out, "beauty"), frames, fps, (W, H), os.path.abspath(a.mp4))
+        mp4 = {"file": os.path.relpath(os.path.abspath(a.mp4), out).replace(os.sep, "/"), "encoder": "blender"}
+        say(f"mp4 {a.mp4}")
+    with open(a.spec, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    info = {
+        "tool": "tools/blender/scene.py", "spec": os.path.abspath(a.spec), "spec_sha256": sha,
+        "blender": bpy.app.version_string, "engine": sc.render.engine, "device": device, "look": "scene",
+        "size": [W, H], "fps": fps, "frame_count": n, "frames": [frames[0], frames[-1]] if frames == list(
+            range(frames[0], frames[-1] + 1)) else frames, "preview": bool(a.preview), "samples": samples, "seed": seed,
+        "passes": [], "depth_range": shot["depth_range"], "masks": [],
+        "camera": a.scene_camera or shot["camera"]["move"], "seconds_per_frame": times,
+        "mean_seconds_per_frame": round(sum(times) / len(times), 3), "total_seconds": round(total, 2), "mp4": mp4,
+        "scene": scene_info, "scene_frames": [start, start + n - 1],
+        "world": sc.world.name if sc.world else None,
+    }
+    if ACTIONS:
+        info["actions"] = ACTIONS
+    with open(os.path.join(out, "render.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2)
+    say(f"done: {len(frames)} frames, {info['mean_seconds_per_frame']} s/frame -> {out}")
+
+
 def main():
     a = parse(sys.argv)
     data, errors = spec.load(a.spec)
@@ -642,6 +960,8 @@ def main():
             print(f"film-blender: spec error {e}", file=sys.stderr)
         raise SystemExit(2)
     shot = spec.normalize(data)
+    if a.scene_mode:
+        return scene_mode(a, shot)
     if a.look:
         if a.look not in spec.look_ids():
             raise SystemExit(f"unknown look {a.look}")
@@ -658,8 +978,14 @@ def main():
     if a.size:
         W, H = (int(x) for x in a.size.lower().split("x"))
     frames = spec.parse_frames(a.frames, n) if a.frames else list(range(1, n + 1))
+    preset = render_presets.get(a.preset) if a.preset else None
+    if preset and preset["engine"] in spec.ENGINES:
+        shot["engine"] = preset["engine"]
+    spec_size = (W, H)
+    if preset:
+        W, H = render_presets.render_size(preset, (W, H))
     engine = shot["engine"]
-    samples = a.samples or shot.get("samples") or cfg["samples"][engine][1 if a.preview else 0]
+    samples = (preset or {}).get("samples") or a.samples or shot.get("samples") or         cfg["samples"][engine][1 if a.preview else 0]
     seed = int(shot["seed"])
 
     for o in list(bpy.data.objects):
@@ -682,8 +1008,8 @@ def main():
     sc.render.image_settings.file_format = "PNG"
     sc.render.image_settings.color_mode = "RGB"
     sc.render.image_settings.color_depth = "8"
-    device = setup_engine(sc, engine, samples, seed)
-    if engine == "cycles" and cfg.get("adaptive"):          # noise threshold: fewer samples where the frame is clean
+    device = "none (pose only)" if a.pose_only else setup_engine(sc, engine, samples, seed)
+    if engine == "cycles" and cfg.get("adaptive") and not a.pose_only:          # noise threshold: fewer samples where the frame is clean
         sc.cycles.use_adaptive_sampling = True
         sc.cycles.adaptive_threshold = float(cfg["adaptive"])
     if cfg.get("motion_blur"):
@@ -706,6 +1032,58 @@ def main():
     cam.data.clip_start = min(0.05, shot["depth_range"][0] * 0.5)
     cam.data.clip_end = max(1000.0, shot["depth_range"][1] * 4)
     tstate = turntable_setup(shot, built, coll, seed, (W, H)) if shot.get("turntable") else None
+    dof = shot["camera"].get("dof") if not tstate else None
+    dof_on = motion_bpy.setup_dof(cam, dof, not a.no_dof) if dof else False
+    resolve = motion_bpy.focus_resolver(built)
+    headings = {asset["id"]: spec.heading_series(asset, fps, n) for asset, _, _ in built}
+    rot = rotation_checks(built, headings)
+
+    def pose(f, turn=None):
+        """turn: degrees of the turntable asset (default: its angle at frame f). -> the frame's focus or None."""
+        t = spec.frame_time(f, fps)
+        for asset, root, rig in built:
+            root.location = spec.asset_position(asset, t)
+            r = [math.radians(x) for x in asset["rot"]]
+            yaw = headings[asset["id"]]
+            if yaw is not None:
+                r[2] += math.radians(yaw[f - 1])
+            if tstate and asset is tstate["asset"]:
+                r[2] += math.radians(spec.turntable_angle(tstate["tt"], f, n) if turn is None else turn)
+            root.rotation_euler = r
+            root.scale = spec.scale3(asset["scale"])
+            anim = asset.get("anim") or {}
+            if rig and (anim.get("action") or rig["kind"] == "giot"):
+                presets.animate(rig, anim.get("action", "idle"), t, anim.get("speed", 1.0))
+        place_camera(cam, tstate["camera"] if tstate else spec.camera_at(shot, t, fps))
+        if not dof:
+            return None
+        focus = spec.focus_at(shot, t, fps, resolve)
+        if dof_on:
+            motion_bpy.apply_focus(cam, focus)
+        return focus
+
+    focus_errors = []
+    if dof:                                 # every focus target resolved once on the first frame
+        sc.frame_set(frames[0])
+        try:
+            pose(frames[0])
+        except motion_bpy.FocusError:
+            pass                            # reported (with the others) just below
+        focus_errors = check_focus_targets(dof, resolve)
+    if a.pose_only:
+        return pose_only(a, frames, fps, pose, rot, cam, sc, out, focus_errors)
+    if focus_errors:                        # a focus bone/object that does not exist: fail before any render
+        raise RuntimeError(focus_errors[0])
+    errors = [r for r in rot if r["level"] == "error"]
+    if errors and not a.allow_rotation_jumps:
+        raise RuntimeError(f"rotation jump: {motion.finding_text(errors[0])}"
+                           + (f" (+{len(errors) - 1} more)" if len(errors) > 1 else "")
+                           + " -- unwrap the angle (docs/RUNBOOK.md, blender.py motion-check) or render with "
+                             "--allow-rotation-jumps")
+    if a.allow_rotation_jumps:              # downgraded: the render goes on, render.json keeps what it was
+        rot = [dict(r, level="warn", was="error") if r["level"] == "error" else r for r in rot]
+    for r in rot:
+        say(motion.finding_text(r))
 
     ctx = looks.Context(sc, cfg, shot, engine, masks, H / 1080.0)
     if "hdri" in shot["world"]:
@@ -718,24 +1096,7 @@ def main():
     if tstate and tstate["tt"]["studio"]:
         _studio(sc, keep_world=bool(ctx.hdri_path))
     outs = setup_compositor(sc, out, shot["passes"], masks, shot["depth_range"], float(cfg.get("grain", 0)), H)
-
-    def pose(f, turn=None):
-        """turn: degrees of the turntable asset (default: its angle at frame f)."""
-        t = spec.frame_time(f, fps)
-        for asset, root, rig in built:
-            root.location = spec.asset_position(asset, t)
-            rot = [math.radians(x) for x in asset["rot"]]
-            yaw = spec.path_heading(asset, t, 1.0 / fps)
-            if yaw is not None:
-                rot[2] += math.radians(yaw)
-            if tstate and asset is tstate["asset"]:
-                rot[2] += math.radians(spec.turntable_angle(tstate["tt"], f, n) if turn is None else turn)
-            root.rotation_euler = rot
-            root.scale = spec.scale3(asset["scale"])
-            anim = asset.get("anim") or {}
-            if rig and (anim.get("action") or rig["kind"] == "giot"):
-                presets.animate(rig, anim.get("action", "idle"), t, anim.get("speed", 1.0))
-        place_camera(cam, tstate["camera"] if tstate else spec.camera_at(shot, t, fps))
+    fast = fast_setup(sc, shot, a, preset, fps, n, (W, H))
 
     os.makedirs(os.path.join(out, "beauty"), exist_ok=True)
     say(f"scene built: {W}x{H} {fps} fps, {len(frames)} of {n} frames, look {shot['look']}, engine {engine} "
@@ -759,11 +1120,14 @@ def main():
             if how:
                 stills[view]["head"] = how
             say(f"still {view} {stills[view]['seconds']:.2f} s" + (f" ({how})" if how else ""))
-    times = []
+    times, focus_log = [], []
     t_all = time.perf_counter()
     for i, f in enumerate(frames, 1):
         sc.frame_set(f)
-        pose(f)
+        focus = pose(f)
+        if focus:
+            focus_log.append({"frame": f, "distance_m": round(focus["distance"], 4), "fstop": round(focus["fstop"], 3),
+                              "target": focus["target"]})
         for fo in outs:
             fo.file_name = f"{f:04d}"
         sc.render.filepath = os.path.join(out, "beauty", f"{f:04d}.png")
@@ -797,6 +1161,10 @@ def main():
     }
     if ACTIONS:
         info["actions"] = ACTIONS
+    info["dof"] = ({"enabled": dof_on, "fstop": dof["fstop"], "blades": dof["blades"], "space": dof["space"],
+                    "no_dof": bool(a.no_dof), "focus": focus_log} if dof else None)
+    info["checks"] = {"rotation": rot, "rotation_jumps_allowed": bool(a.allow_rotation_jumps)}
+    info.update(preset=preset["name"] if preset else None, render_size=[W, H], spec_size=list(spec_size), **fast)
     if tstate:
         c = tstate["camera"]
         info["turntable"] = {"asset": tstate["asset"]["id"], "fill": tstate["tt"]["fill"], "front": tstate["tt"]["front"],

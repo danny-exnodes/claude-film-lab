@@ -24,6 +24,12 @@ class TestToonNode(unittest.TestCase):
                            timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout[-6000:] + r.stderr[-2000:])
 
+    def test_camera_keys_suite(self):
+        """move.keys, focus resolution, the 2D-look warning, dof.js registration (tests/js/toon-keys.test.cjs)."""
+        r = subprocess.run([NODE, "--test", str(REPO / "tests" / "js" / "toon-keys.test.cjs")], capture_output=True, text=True,
+                           timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout[-6000:] + r.stderr[-2000:])
+
     def test_creature_suite(self):
         r = subprocess.run([NODE, "--test", str(REPO / "tests" / "js" / "creature.test.cjs")], capture_output=True, text=True,
                            timeout=600)

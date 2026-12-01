@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
 """One GPU job at a time on the lab PC (RTX, 16 GB VRAM): a lab-wide lock for every agent, session and git worktree.
 
-  python tools/gpu_run.py [--label L] [--wait SEC] -- <command ...>
-        run the command while holding the GPU lock: waits while another job holds it (prints who), then runs the
-        command and exits with its exit code. --wait SEC: give up after SEC seconds of waiting (exit 75, the
-        command never ran). Default: wait as long as it takes.
-  python tools/gpu_run.py status      who holds the GPU ("<label> · pid <n> · since <time>") or "free"
+  python tools/gpu_run.py [--label L] [--wait SEC] [--priority high|normal] [--light [--vram GB]] [--cwd DIR]
+                          [--cuda-env PY] [--pid-file F] -- <command ...>
+        run the command while holding the GPU lock: waits in the queue while another job holds it (prints who and
+        the place in the queue), then runs the command and exits with its exit code. --wait SEC: give up after SEC
+        seconds of waiting, queue time included (exit 75, the command never ran). Default: wait as long as it takes.
+        --priority high: a short job someone is waiting for (a demo capture, a review still) goes before the normal
+        tickets, but never before one that has waited PRIORITY_CAP (20 min). --cwd DIR: run the command in DIR.
+        --cuda-env PY: refuse (exit 2) unless tools/cuda_check.py accepts that Python's CUDA env (arch, runtimes,
+        a recorded smoke test; docs/RUNBOOK.md "Máy BSOD khi chạy model mới"). --pid-file F: gpu_run's pid is in F
+        while it waits or runs (removed at the end), so a script waiting on a marker can give up when the job is gone.
+  python tools/gpu_run.py status [--json]
+        who holds the GPU ("<label> · pid <n> · since <time>") or "free", then the queue: "queue (N):" and one line
+        per waiting job in order ("1. <label> · pid <n> · waiting 12 min [high]"), and "slot 2: ..." while a light
+        job shares the GPU. --json: {"holder", "free", "queue", "slot2"}.
 
 In Python (in-process, e.g. tools/blender/blender.py, tools/comfy/comfy.py):
 
@@ -21,10 +30,11 @@ without locking (the same holds for nested gpu_lock() blocks in one process).
 
 The lock is ONE file for all git worktrees of the lab: <main checkout>/out/_gpu/gpu.lock (the main checkout is found
 with `git rev-parse --git-common-dir`; outside git: this repo). The holder writes gpu.owner next to it, JSON
-{"label": str, "pid": int, "since": "<ISO-8601 UTC>"}, and deletes it when done. The label is cut to
-[A-Za-z0-9 _.:/-], 60 characters: the review monitor shows it on a public page, so it never carries a command line or
-a path (callers pass short job names such as "blender render s21"). The operating system frees the lock when the
-holder dies (Windows msvcrt.locking, POSIX flock); a stale gpu.owner is ignored and cleaned by `status`.
+{"label": str, "pid": int, "since": "<ISO-8601 UTC>"} (+ "eta": seconds when the job gave an estimate), and deletes
+it when done. The label is cut to [A-Za-z0-9 _.:/-], 60 characters: the review monitor shows it on a public page, so
+it never carries a command line or a path (callers pass short job names such as "blender render s21"). The operating
+system frees the lock when the holder dies (Windows msvcrt.locking, POSIX flock); a stale gpu.owner is ignored and
+cleaned by `status`.
 
 LIGHT JOBS - a second slot (2026-11-30, asked by the lab owner: let two agents share the GPU when it has room,
 with rules and careful gates): `gpu_run.py --light [--vram GB] -- <cmd>` (or gpu_lock(light=True,
@@ -39,10 +49,29 @@ A heavy job (the default: Cycles film renders, simulations, H3, anything not dec
 waits for slot 2 too, so it always runs alone. Lock order is always slot 1 then slot 2 (no deadlock); a light job never
 holds both. While a light job runs in slot 2, gpu_run checks VRAM every LIGHT_WATCH s and warns on stderr when free
 VRAM falls under LIGHT_VRAM_FLOOR GB. `status` shows both slots.
-Env: FILM_GPU_LOCK (another lock file; gpu.owner goes next to it), FILM_GPU_QUEUE=0 (no lock at all: gpu_run runs
-the command at once, gpu_lock() does nothing), FILM_GPU_WAIT (default seconds to wait in blender.py/comfy.py),
-FILM_GPU_HELD (set by the holder for its children; never set it by hand).
-Exit codes: the command's own; 75 the wait ran out (nothing was run); 2 bad arguments; 128+N stopped by signal N.
+Light jobs queue like every job (their ticket says light); a light job not first in the queue may take slot 2 only
+when every ticket ahead of it is light too, so it never jumps a waiting heavy job.
+
+Queue (FIFO, #90): a job that finds the lock taken (or other jobs waiting) writes a ticket into queue/ next to the
+lock, named <time_ns>-<pid>-<hex>.ticket (O_EXCL), JSON {"label", "pid", "since", "priority", "host"}, and keeps an OS
+lock on one byte far past the JSON while it waits (so readers can still read it). Only the first ticket in order tries
+the GPU lock: no job can be starved by others that poll at the right moment. A ticket whose byte lock can be taken
+by someone else belongs to a dead process and is removed by whoever scans the queue (any waiter, `status`). Order:
+high-priority tickets and tickets older than PRIORITY_CAP first, then by arrival.
+
+Windows paths (#99, #107): `bash`/`sh` as the command run Git Bash (WSL's System32\\bash.exe cannot see D:/; FILM_GIT_BASH
+overrides), and an explicit WSL bash/wsl.exe is refused. A Blender command started from a folder on the system drive
+with relative path arguments is refused (it would write C:\\out\\...); otherwise it runs in --cwd or, from C:, in
+tools/pathsafe.py's blender_cwd(), and a background Blender gets `-P tools/blender/pathguard.py` (render output and
+temp files never at the root of C:; FILM_BLENDER_GUARD=0 turns that off). Other commands only get a warning.
+
+Env: FILM_GPU_LOCK (another lock file; gpu.owner and queue/ go next to it), FILM_GPU_QUEUE=0 (no lock at all: gpu_run
+runs the command at once, gpu_lock() does nothing), FILM_GPU_WAIT (default seconds to wait in blender.py/comfy.py),
+FILM_GPU_PRIORITY (high|normal for in-process callers), FILM_GPU_PRIORITY_CAP (seconds, default 1200),
+FILM_GPU_LIGHT=<GB> (in-process callers are light jobs), FILM_GPU_HELD (set by the holder for its children; never
+set it by hand), FILM_GIT_BASH, FILM_BLENDER_GUARD.
+Exit codes: the command's own; 75 the wait ran out (nothing was run); 2 bad arguments or a refused command (nothing
+was run, no ticket, no lock); 128+N stopped by signal N.
 Stopping gpu_run (SIGTERM/SIGHUP on POSIX, Ctrl+Break on Windows) stops the command first (terminate, then kill after
 TERM_GRACE seconds) and only then frees the GPU; Ctrl+C reaches the command too, so gpu_run waits for it. A hard kill
 of gpu_run itself (kill -9, Windows TerminateProcess: Task Manager, Stop-Process, taskkill /F) cannot be caught: the
@@ -50,10 +79,15 @@ lock is freed while the command may still run (docs/RUNBOOK.md, "GPU queue").
 """
 import contextlib
 import datetime
+import importlib.util
 import json
+import ntpath
 import os
 import re
+import secrets
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -61,6 +95,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 BUSY_EXIT = 75                  # EX_TEMPFAIL: the GPU stayed busy for --wait seconds, the command never ran
+REFUSED_EXIT = 2                # bad arguments or a refused command: nothing ran, no ticket, no lock
 POLL = 1.0                      # seconds between tries while the GPU is busy
 OWNER_GRACE = 0.5               # seconds to wait for a new holder's owner file before naming it "unknown"
 LABEL_MAX = 60
@@ -73,6 +108,11 @@ LIGHT_VRAM_MARGIN = 3.0         # GB that must stay free on top of the declared 
 LIGHT_TEMP_MAX = 83             # C (gate 3)
 LIGHT_VRAM_FLOOR = 1.0          # GB: warn while two jobs run and free VRAM drops under this
 LIGHT_WATCH = 15.0              # seconds between VRAM checks of a slot-2 job
+TICKET_GRACE = 2.0              # a ticket this young counts as alive (the gap between creating and locking it)
+TICKET_BYTE = 1 << 30           # the byte of a ticket a waiter keeps locked (far past its JSON: readers stay free)
+PRIORITY_CAP = 1200.0           # a normal ticket older than this (s) ranks with the high-priority ones
+TICKET_NAME = re.compile(r"^(\d{1,20})-(\d+)-([0-9a-f]+)\.ticket$")
+PATHGUARD = os.path.join(HERE, "blender", "pathguard.py")
 
 if os.name == "nt":
     import msvcrt
@@ -88,6 +128,10 @@ class GpuBusy(TimeoutError):
     def __init__(self, waited, holder):
         self.waited, self.holder = waited, holder
         super().__init__(f"the GPU is still busy after {waited:.0f} s (held by: {describe(holder)})")
+
+
+class Refused(ValueError):
+    """A command gpu_run will not start (exit 2, before any ticket or lock)."""
 
 
 # --- places ------------------------------------------------------------------------------------------------------
@@ -164,6 +208,21 @@ def light_gate(vram, lock=None):
     return True, f"free VRAM {free:.1f} GB, {temp:.0f} C"
 
 
+def light_beside_slot2(vram, f2):
+    """A light job that just took slot 1: True when slot 2 is free, or when free VRAM and temperature allow running
+    next to the job in slot 2 (gates 2-3; the slot-2 job is light by construction). f2: an open gpu2.lock handle."""
+    if _try_lock(f2):
+        _unlock(f2)
+        return True
+    q = gpu_query()
+    return bool(q) and q[0] >= vram + LIGHT_VRAM_MARGIN and q[2] < LIGHT_TEMP_MAX
+
+
+def queue_dir(lock=None):
+    """The ticket folder: queue/ next to the lock file (out/_gpu/queue of the main checkout by default)."""
+    return os.path.join(os.path.dirname(lock or lock_path()), "queue")
+
+
 def enabled():
     return (os.environ.get("FILM_GPU_QUEUE") or "1").strip().lower() not in ("0", "off", "no", "false")
 
@@ -177,10 +236,33 @@ def default_wait():
     return v if v >= 0 else None
 
 
+def priority_cap():
+    try:
+        v = float(os.environ.get("FILM_GPU_PRIORITY_CAP") or "")
+    except ValueError:
+        return PRIORITY_CAP
+    return v if v >= 0 else PRIORITY_CAP
+
+
 def clean_label(label):
     """A label safe for the public review page: [A-Za-z0-9 _.:/-], at most 60 characters, never empty."""
     s = " ".join(LABEL_BAD.sub(" ", str(label or "")).split())[:LABEL_MAX].strip()
     return s or "gpu-job"
+
+
+def _now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _load_sibling(name):
+    """tools/<name>.py loaded by path (gpu_run.py may itself be loaded by path, without tools/ on sys.path), or None."""
+    path = os.path.join(HERE, name + ".py")
+    if not os.path.isfile(path):
+        return None
+    sp = importlib.util.spec_from_file_location("film_gpu_run_" + name, path)
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
 
 
 # --- owner file --------------------------------------------------------------------------------------------------
@@ -201,12 +283,14 @@ def describe(owner):
     return f"{owner.get('label', '?')} · pid {owner.get('pid', '?')} · since {owner.get('since', '?')}{kind}"
 
 
-def _write_owner(lock, label, light=False, vram=None, path=None):
+def _write_owner(lock, label, light=False, vram=None, eta=None, path=None):
     path = path or owner_path(lock)
-    data = {"label": label, "pid": os.getpid(),
-            "since": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+    data = {"label": label, "pid": os.getpid(), "since": _now_iso()}
     if light:
         data["light"], data["vram"] = True, vram
+    if eta is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            data["eta"] = round(float(eta), 1)
     tmp = f"{path}.{os.getpid()}.tmp"
     for _ in range(5):                  # Windows: a reader may have the file open for a moment
         try:
@@ -223,14 +307,20 @@ def _write_owner(lock, label, light=False, vram=None, path=None):
 
 
 def _remove_owner(lock, path=None):
-    for _ in range(5):
+    _remove(path or owner_path(lock))
+
+
+def _remove(path, tries=5):
+    """Remove a file; True when it is gone. Windows: a reader may hold it open for a moment (sharing violation)."""
+    for _ in range(tries):
         try:
-            os.remove(path or owner_path(lock))
-            return
+            os.remove(path)
+            return True
         except FileNotFoundError:
-            return
+            return True
         except OSError:
             time.sleep(0.05)
+    return False
 
 
 # --- the lock itself -----------------------------------------------------------------------------------------------
@@ -308,14 +398,141 @@ def _light_default():
     return v if v > 0 else None
 
 
+# --- the queue (FIFO tickets, #90) -----------------------------------------------------------------------------------
+def _byte_lock(fd):
+    """Lock TICKET_BYTE of an open ticket (non-blocking). True when this fd now holds it."""
+    try:
+        if os.name == "nt":
+            os.lseek(fd, TICKET_BYTE, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _byte_unlock(fd):
+    with contextlib.suppress(OSError):
+        if os.name == "nt":
+            os.lseek(fd, TICKET_BYTE, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def normalize_priority(value):
+    """'high' or 'normal' (None reads FILM_GPU_PRIORITY)."""
+    v = str(value if value is not None else os.environ.get("FILM_GPU_PRIORITY") or "normal").strip().lower()
+    return "high" if v == "high" else "normal"
+
+
+class Ticket:
+    """This process's place in the queue: an O_EXCL file kept open with its byte lock held until it is closed."""
+
+    def __init__(self, lock, label, priority="normal", light=False):
+        qdir = queue_dir(lock)
+        os.makedirs(qdir, exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
+        while True:
+            t_ns = time.time_ns()
+            self.path = os.path.join(qdir, f"{t_ns:020d}-{os.getpid()}-{secrets.token_hex(3)}.ticket")
+            try:
+                self.fd = os.open(self.path, flags)
+                break
+            except FileExistsError:
+                continue
+        self.t_ns = t_ns
+        self.data = {"label": clean_label(label), "pid": os.getpid(), "since": _now_iso(),
+                     "priority": normalize_priority(priority), "host": socket.gethostname()[:60],
+                     "light": bool(light)}
+        os.write(self.fd, (json.dumps(self.data) + "\n").encode("utf-8"))
+        if not _byte_lock(self.fd):
+            raise OSError(f"cannot lock the new ticket {self.path}")
+
+    def close(self):
+        """Give the place up: unlock, close, remove (a scanner removes it when the remove loses a race)."""
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        _byte_unlock(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        _remove(self.path)
+
+
+def _ticket_alive(path, t_ns, now_ns):
+    """A ticket's process still waits: its byte lock cannot be taken (or it is younger than TICKET_GRACE)."""
+    if (now_ns - t_ns) / 1e9 < TICKET_GRACE:
+        return True
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True                     # cannot open it now (Windows sharing): treat as alive, look again later
+    try:
+        if _byte_lock(fd):
+            _byte_unlock(fd)
+            return False
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _read_ticket(path):
+    try:
+        with open(path, "rb") as f:
+            data = json.loads(f.read(4096).decode("utf-8", "replace").strip() or "{}")
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _scan_queue(lock=None, own=None):
+    """The live tickets in queue order (dead ones removed): [{"path", "t_ns", "label", "pid", "since", "priority",
+    "waited_s", "class"}]. own: this process's ticket path (alive by definition)."""
+    qdir = queue_dir(lock)
+    try:
+        names = os.listdir(qdir)
+    except OSError:
+        return []
+    now_ns, cap, out = time.time_ns(), priority_cap(), []
+    for name in names:
+        m = TICKET_NAME.match(name)
+        if not m:
+            continue
+        path = os.path.join(qdir, name)
+        t_ns, pid = int(m.group(1)), int(m.group(2))
+        if path != own and not _ticket_alive(path, t_ns, now_ns):
+            _remove(path)
+            continue
+        data = _read_ticket(path)
+        waited = max(0.0, (now_ns - t_ns) / 1e9)
+        prio = "high" if data.get("priority") == "high" else "normal"
+        out.append({"path": path, "t_ns": t_ns, "pid": pid, "label": clean_label(data.get("label")),
+                    "since": data.get("since"), "priority": prio, "waited_s": round(waited, 1),
+                    "class": 0 if prio == "high" or waited > cap else 1, "light": bool(data.get("light"))})
+    out.sort(key=lambda t: (t["class"], t["t_ns"], t["pid"]))
+    return out
+
+
+def queue_list(lock=None):
+    """The waiting jobs in order: [{"label", "pid", "since", "waited_s", "priority"}] (dead tickets are cleaned)."""
+    return [{k: t[k] for k in ("label", "pid", "since", "waited_s", "priority", "light")}
+            for t in _scan_queue(lock or lock_path())]
+
+
 @contextlib.contextmanager
-def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, light=None, vram=None):
-    """Hold the lab's GPU for the block. wait: seconds before GpuBusy is raised (None = no limit).
+def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=None, eta=None, light=None, vram=None):
+    """Hold the lab's GPU for the block. wait: seconds before GpuBusy is raised, queue time included (None = no
+    limit). on_wait(owner dict or None): called when the wait starts and when the holder changes (for a progress line).
+    priority: 'high' | 'normal' (None: FILM_GPU_PRIORITY). eta: the job's estimate in seconds (shown by `status`).
     light=True (or FILM_GPU_LIGHT=<GB>): a small job that may share the GPU with another light job (slot 2, gated:
     see the module doc); vram: GB it needs (default LIGHT_VRAM_DEFAULT). Heavy jobs (default) hold both slots.
-    on_wait(owner dict or None): called when the wait starts and when the holder changes (for a progress line).
-    Yields the owner dict written for this job (with "slot": 1|2), or None when no lock was taken (FILM_GPU_QUEUE=0,
-    or the lock is already held by this process or by the parent job that started us)."""
+    Yields the owner dict written for this job (slot 2: with "slot": 2), or None when no lock was taken
+    (FILM_GPU_QUEUE=0, or the lock is already held by this process or by the parent job that started us)."""
     global _depth
     lock = lock_path()
     if not enabled() or _depth > 0 or held_by_parent(lock):
@@ -333,56 +550,89 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, light=Non
         light, vram = False, None             # gate 4: too big to share, runs alone
     label = clean_label(label)
     f1, f2 = _open(lock), _open(lock2_path(lock))
-    t0, last, held = time.monotonic(), (), []
-    slot = 0
+    t0, last, said = time.monotonic(), (), ()
+    ticket, held, slot = None, [], 0
     try:
-        while True:
-            if _try_lock(f1):
+        if not _scan_queue(lock) and _try_lock(f1):             # free and nobody waiting: take it at once
+            if light and not light_beside_slot2(vram, f2):        # slot 2 busy and no room next to it: queue up
+                _unlock(f1)
+            else:
                 held.append(f1)
                 slot = 1
-                break
-            if light:
-                ok, _why = light_gate(vram, lock)
-                if ok and _try_lock(f2):
-                    if light_gate(vram, lock)[0]:          # re-check: the slot-1 holder may have changed
-                        held.append(f2)
-                        slot = 2
+        if not slot:
+            ticket = Ticket(lock, label, priority, light=bool(light))
+            while True:
+                q = _scan_queue(lock, own=ticket.path)
+                place = next((i for i, t in enumerate(q, 1) if t["path"] == ticket.path), 0)
+                if not place:                       # our ticket vanished (queue/ cleared by hand): take a new one
+                    ticket.close()
+                    ticket = Ticket(lock, label, priority, light=bool(light))
+                    continue
+                if place == 1 and _try_lock(f1):
+                    if light and not light_beside_slot2(vram, f2):    # gates 2-3 next to a busy slot 2
+                        _unlock(f1)
+                    else:
+                        held.append(f1)
+                        slot = 1
                         break
-                    _unlock(f2)
-            owner = read_owner(lock)
-            waited = time.monotonic() - t0
-            if owner is None and waited < OWNER_GRACE and (wait is None or waited < wait):
-                time.sleep(0.05)
-                continue
-            key = (owner or {}).get("pid"), (owner or {}).get("label")
-            if key != last:
-                last = key
-                if not quiet:
-                    print(f"gpu: waiting for the GPU (held by: {describe(owner)})", file=sys.stderr, flush=True)
-                if on_wait:
-                    with contextlib.suppress(Exception):
-                        on_wait(owner)
-            waited = time.monotonic() - t0
-            if wait is not None and waited >= wait:
-                raise GpuBusy(waited, owner)
-            time.sleep(POLL if wait is None else max(0.0, min(POLL, wait - waited)))
-        if slot == 1:
-            owner = _write_owner(lock, label, light, vram)
-            if not light:                         # heavy: also wait for a light job in slot 2 to finish
-                said = False
-                while not _try_lock(f2):
-                    other = read_owner(lock, owner2_path(lock))
-                    if not said and not quiet:
-                        said = True
-                        print(f"gpu: waiting for slot 2 to empty (held by: {describe(other)})",
+                if light and all(t.get("light") for t in q[:place - 1]):     # never jump a waiting heavy job
+                    ok, _why = light_gate(vram, lock)
+                    if ok and _try_lock(f2):
+                        if light_gate(vram, lock)[0]:          # re-check: the slot-1 holder may have changed
+                            held.append(f2)
+                            slot = 2
+                            break
+                        _unlock(f2)
+                owner = read_owner(lock)
+                waited = time.monotonic() - t0
+                if owner is None and waited < OWNER_GRACE and (wait is None or waited < wait):
+                    time.sleep(0.05)        # the holder took the lock a moment ago: its owner file is on the way
+                    continue
+                key = (owner or {}).get("pid"), (owner or {}).get("label")
+                if (key, place, len(q)) != said:
+                    said = (key, place, len(q))
+                    if not quiet:
+                        print(f"gpu: waiting for the GPU (held by: {describe(owner)}; place {place} of {len(q)})",
                               file=sys.stderr, flush=True)
-                    waited = time.monotonic() - t0
-                    if wait is not None and waited >= wait:
-                        raise GpuBusy(waited, other)
-                    time.sleep(POLL)
+                if key != last:
+                    last = key
+                    if on_wait:
+                        with contextlib.suppress(Exception):
+                            on_wait(owner)
+                waited = time.monotonic() - t0
+                if wait is not None and waited >= wait:
+                    raise GpuBusy(waited, owner)
+                time.sleep(POLL if wait is None else max(0.0, min(POLL, wait - waited)))
+        if slot == 1:
+            owner = _write_owner(lock, label, light, vram, eta)
+            if ticket is not None:
+                ticket.close()
+                ticket = None
+            if not light:                         # heavy: also wait for a light job in slot 2 to finish
+                told = False
+                try:
+                    while not _try_lock(f2):
+                        other = read_owner(lock, owner2_path(lock))
+                        if not told:
+                            told = True
+                            if not quiet:
+                                print(f"gpu: waiting for slot 2 to empty (held by: {describe(other)})",
+                                      file=sys.stderr, flush=True)
+                            if on_wait:
+                                with contextlib.suppress(Exception):
+                                    on_wait(other)
+                        waited = time.monotonic() - t0
+                        if wait is not None and waited >= wait:
+                            raise GpuBusy(waited, other)
+                        time.sleep(POLL if wait is None else max(0.0, min(POLL, wait - waited)))
+                except BaseException:             # gave up (GpuBusy, a stop signal): no owner file left behind
+                    _remove_owner(lock)
+                    raise
                 held.append(f2)
         else:
-            owner = _write_owner(lock, label, light, vram, path=owner2_path(lock))
+            owner = _write_owner(lock, label, light, vram, eta, path=owner2_path(lock))
+            ticket.close()
+            ticket = None
         if (last or slot == 2) and not quiet:
             kind = f", light {vram:g} GB" if light else ""
             print(f"gpu: got the GPU (slot {slot}{kind}) after {time.monotonic() - t0:.0f} s ({label})",
@@ -402,46 +652,191 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, light=Non
                 os.environ[HELD_ENV] = prev
             _remove_owner(lock, owner2_path(lock) if slot == 2 else None)
     finally:
+        if ticket is not None:
+            ticket.close()
         for f in reversed(held):
             _unlock(f)
         f1.close()
         f2.close()
 
 
+# --- the command (#99, #107) ---------------------------------------------------------------------------------------
+WSL_BASH = ("\\system32\\bash.exe", "\\sysnative\\bash.exe", "\\windowsapps\\bash.exe")
+
+
+def _wsl_path(path):
+    p = str(path).replace("/", "\\").lower()
+    return p.endswith(WSL_BASH) or ntpath.basename(p) in ("wsl.exe", "wsl")
+
+
+def git_bash(*, which=shutil.which, isfile=os.path.isfile, env=None):
+    """Git Bash's bash.exe on Windows, or None: FILM_GIT_BASH; next to `git` on PATH; the usual install folders."""
+    env = os.environ if env is None else env
+    cands = [env.get("FILM_GIT_BASH") or ""]
+    g = which("git")
+    if g:
+        d = ntpath.dirname(g)
+        cands += [ntpath.join(d, "..", "bin", "bash.exe"), ntpath.join(d, "..", "usr", "bin", "bash.exe"),
+                  ntpath.join(d, "..", "..", "bin", "bash.exe")]
+    cands += [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"]
+    if env.get("LOCALAPPDATA"):
+        cands.append(ntpath.join(env["LOCALAPPDATA"], "Programs", "Git", "bin", "bash.exe"))
+    for c in cands:
+        if c and not _wsl_path(c) and isfile(c):
+            return ntpath.normpath(c)
+    return None
+
+
+def resolve_command(cmd, *, nt=None, which=shutil.which, isfile=os.path.isfile, env=None, say=None):
+    """The command to start, before the lock is taken. On Windows a bare `bash`/`sh` becomes Git Bash (a bare name
+    would start WSL's System32\\bash.exe, which cannot see D:/); an explicit WSL bash or wsl.exe is refused (Refused),
+    as is a bare bash when only WSL's is found. Elsewhere the command is unchanged."""
+    nt = os.name == "nt" if nt is None else nt
+    cmd = list(cmd)
+    if not nt or not cmd:
+        return cmd
+    say = say or (lambda msg: print(msg, file=sys.stderr, flush=True))
+    exe = str(cmd[0])
+    fix = '"C:/Program Files/Git/bin/bash.exe" x.sh (docs/RUNBOOK.md: gpu_run và bash trên Windows)'
+    if _wsl_path(exe) and ("\\" in exe or "/" in exe or ntpath.basename(exe).lower().startswith("wsl")):
+        raise Refused(f"{exe} is WSL: it cannot see D:/ paths; run Git Bash by its path instead: {fix}")
+    name = ntpath.basename(exe).lower()
+    if name not in ("bash", "bash.exe", "sh", "sh.exe") or "\\" in exe or "/" in exe:
+        return cmd
+    found = git_bash(which=which, isfile=isfile, env=env)
+    if not found:
+        w = which(exe)
+        if w and not _wsl_path(w):
+            found = w
+        else:
+            raise Refused(f"`{exe}` would start WSL bash ({w or 'System32'}), which cannot see D:/ paths, and no Git "
+                          f"Bash was found (FILM_GIT_BASH): {fix}")
+    say(f"gpu_run: {exe} -> {found} (Git Bash; WSL bash cannot see D:/)")
+    return [found] + cmd[1:]
+
+
+def blender_guard(cmd, env=None):
+    """cmd with `-P tools/blender/pathguard.py` after `-b`/`--background` (and after a .blend right behind it), for a
+    background Blender; unchanged when it is not background, already guarded or FILM_BLENDER_GUARD=0."""
+    env = os.environ if env is None else env
+    if (env.get("FILM_BLENDER_GUARD") or "1").strip().lower() in ("0", "off", "no", "false"):
+        return list(cmd)
+    cmd = list(cmd)
+    head = cmd[:cmd.index("--")] if "--" in cmd else cmd
+    if any(os.path.basename(str(c)) == "pathguard.py" for c in head):
+        return cmd
+    for i, tok in enumerate(head[1:], 1):
+        if tok in ("-b", "--background"):
+            at = i + 1
+            if at < len(head) and str(head[at]).lower().endswith(".blend"):
+                at += 1
+            return cmd[:at] + ["-P", PATHGUARD] + cmd[at:]
+    return cmd
+
+
+def plan_command(cmd, cwd=None, *, nt=None, which=shutil.which, isfile=os.path.isfile, env=None, getcwd=os.getcwd,
+                 sysdrive=None, ps=None, say=None):
+    """-> (command, cwd to run it in or None). Refused before any ticket or lock: WSL bash (resolve_command); a
+    Blender command started from a folder on the system drive with relative path arguments (#99). A Blender command
+    from C: runs in pathsafe.blender_cwd(); a background Blender gets the pathguard. Other commands: a warning."""
+    nt = os.name == "nt" if nt is None else nt
+    env = os.environ if env is None else env
+    say = say or (lambda msg: print(msg, file=sys.stderr, flush=True))
+    cmd = resolve_command(cmd, nt=nt, which=which, isfile=isfile, env=env, say=say)
+    if not cmd:
+        return cmd, cwd
+    ps = ps if ps is not None else _load_sibling("pathsafe")
+    exe_name = ntpath.basename(os.path.basename(str(cmd[0]))).lower()
+    if ps is None:
+        if exe_name.startswith("blender"):
+            say("gpu_run: WARNING: tools/pathsafe.py missing: no path checks for this Blender command")
+        return cmd, cwd
+    run_cwd = cwd or getcwd()
+    sd = sysdrive if sysdrive is not None else ps.system_drive(env, nt=nt)
+    on_sys = bool(nt and sd and ntpath.splitdrive(run_cwd)[0].upper() == sd)
+    rel = ps.relative_path_args(cmd[1:], nt=nt)
+    if ps.is_blender(cmd[0]):
+        if on_sys and rel:
+            raise Refused(f"Blender from {run_cwd} (system drive {sd}) with relative paths {', '.join(rel)}: they "
+                          "would land on C: (C:\\out\\...). Give absolute paths on D: or --cwd <a folder on D:> "
+                          "(docs/RUNBOOK.md: Blender ghi nhầm vào ổ C:)")
+        if cwd is None and on_sys:
+            cwd = ps.blender_cwd()
+        if nt:                          # POSIX renders to /tmp are legitimate: the guard is for the Windows lab PC
+            cmd = blender_guard(cmd, env)
+    elif on_sys and rel:
+        say(f"gpu_run: WARNING: relative paths {', '.join(rel)} while the current folder {run_cwd} is on the system "
+            f"drive {sd}: outputs may land on C:; prefer absolute paths on D: or --cwd")
+    return cmd, cwd
+
+
+def cuda_gate(python):
+    """--cuda-env: tools/cuda_check.py require(python) (Refused when it refuses or is missing)."""
+    cc = _load_sibling("cuda_check")
+    if cc is None:
+        raise Refused("--cuda-env: tools/cuda_check.py is missing in this checkout")
+    try:
+        cc.require(python)
+    except cc.Refused as e:
+        raise Refused(f"--cuda-env {python}: {e}") from None
+
+
 # --- CLI -----------------------------------------------------------------------------------------------------------
-USAGE = "usage: gpu_run.py [--label L] [--wait SEC] [--light [--vram GB]] -- <command ...>  |  gpu_run.py status"
+USAGE = ("usage: gpu_run.py [--label L] [--wait SEC] [--priority high|normal] [--light [--vram GB]] [--cwd DIR] "
+         "[--cuda-env PY] [--pid-file F] -- <command ...>  |  gpu_run.py status [--json]")
+VALUE_OPTS = ("--label", "--wait", "--priority", "--cwd", "--cuda-env", "--pid-file", "--vram")
 
 
 def _parse(argv):
-    label = os.environ.get("FILM_AGENT") or "gpu-job"
-    wait = None
+    """-> {"label", "wait", "priority", "cwd", "cuda_env", "pid_file", "cmd"}; SystemExit(message) on bad input."""
+    o = {"label": os.environ.get("FILM_AGENT") or "gpu-job", "wait": None, "priority": None, "cwd": None,
+         "cuda_env": None, "pid_file": None, "light": False, "vram": None, "cmd": []}
     i = 0
     while i < len(argv):
         a = argv[i]
         if a == "--":
-            return label, wait, argv[i + 1:]
-        if a in ("--label", "--wait") and i + 1 < len(argv):
-            if a == "--label":
-                label = argv[i + 1]
-            else:
+            o["cmd"] = argv[i + 1:]
+            return o
+        if "=" in a and a.split("=", 1)[0] in VALUE_OPTS:
+            argv = argv[:i] + a.split("=", 1) + argv[i + 1:]
+            a = argv[i]
+        if a in VALUE_OPTS:
+            if i + 1 >= len(argv):
+                raise SystemExit(f"gpu_run: {a} needs a value\n{USAGE}")
+            v = argv[i + 1]
+            if a == "--wait":
                 try:
-                    wait = float(argv[i + 1])
+                    o["wait"] = float(v)
                 except ValueError:
-                    raise SystemExit(f"gpu_run: --wait must be seconds, not {argv[i + 1]!r}\n{USAGE}") from None
-                if wait < 0:
+                    raise SystemExit(f"gpu_run: --wait must be seconds, not {v!r}\n{USAGE}") from None
+                if o["wait"] < 0:
                     raise SystemExit(f"gpu_run: --wait must be >= 0\n{USAGE}")
+            elif a == "--priority":
+                if v not in ("high", "normal"):
+                    raise SystemExit(f"gpu_run: --priority must be high or normal, not {v!r}\n{USAGE}")
+                o["priority"] = v
+            elif a == "--vram":
+                try:
+                    o["vram"] = float(v)
+                except ValueError:
+                    raise SystemExit(f"gpu_run: --vram must be GB, not {v!r}\n{USAGE}") from None
+            elif a == "--cwd":
+                if not os.path.isdir(v):
+                    raise SystemExit(f"gpu_run: --cwd {v}: no such folder\n{USAGE}")
+                o["cwd"] = os.path.abspath(v)
+            else:
+                o[a[2:].replace("-", "_")] = v
             i += 2
             continue
-        if a.startswith("--label="):
-            label = a.split("=", 1)[1]
-        elif a.startswith("--wait="):
-            return _parse(argv[:i] + ["--wait", a.split("=", 1)[1]] + argv[i + 1:])
-        elif a.startswith("-"):
+        if a == "--light":
+            o["light"] = True
+            i += 1
+            continue
+        if a.startswith("-"):
             raise SystemExit(f"gpu_run: unknown option {a}\n{USAGE}")
-        else:
-            return label, wait, argv[i:]          # the command starts here (no `--`)
-        i += 1
-    return label, wait, []
+        o["cmd"] = argv[i:]             # the command starts here (no `--`)
+        return o
+    return o
 
 
 class _Stop(BaseException):
@@ -473,33 +868,6 @@ def stop_child(proc, grace=None):
         proc.wait()
 
 
-def _split_light(argv):
-    """Take --light / --vram GB out of argv (before the command); returns (argv, light, vram)."""
-    out, light, vram, i = [], False, None, 0
-    while i < len(argv):
-        a = argv[i]
-        if a == "--":
-            out += argv[i:]
-            break
-        if a == "--light":
-            light = True
-        elif a == "--vram" and i + 1 < len(argv):
-            try:
-                vram = float(argv[i + 1])
-            except ValueError:
-                raise SystemExit(f"gpu_run: --vram must be GB, not {argv[i + 1]!r}\n{USAGE}") from None
-            i += 1
-        elif a.startswith("--vram="):
-            return _split_light(argv[:i] + ["--vram", a.split("=", 1)[1]] + argv[i + 1:])
-        elif not a.startswith("-") and (not out or out[-1] not in ("--label", "--wait")):
-            out += argv[i:]                    # the command starts here
-            break
-        else:
-            out.append(a)
-        i += 1
-    return out, light, vram
-
-
 def _watch_vram(proc, label):
     """Slot-2 job: warn on stderr while free VRAM is under LIGHT_VRAM_FLOOR (two jobs share the GPU)."""
     warned = False
@@ -516,7 +884,7 @@ def _watch_vram(proc, label):
                   file=sys.stderr, flush=True)
 
 
-def _run_locked(cmd, label, wait, light=False, vram=None):
+def _run_locked(cmd, label, wait, cwd=None, priority=None, light=False, vram=None):
     """Run cmd under the GPU lock; a stop signal stops the command before the lock is released."""
     fired = []
 
@@ -531,10 +899,10 @@ def _run_locked(cmd, label, wait, light=False, vram=None):
             prev[sig] = signal.signal(sig, on_stop)
     proc = None
     try:
-        with gpu_lock(label, wait, light=light or None, vram=vram) as held:
+        with gpu_lock(label, wait, priority=priority, light=light or None, vram=vram) as held:
             try:
                 try:
-                    proc = subprocess.Popen(cmd)
+                    proc = subprocess.Popen(cmd, cwd=cwd)
                 except OSError as e:
                     print(f"gpu_run: cannot run {cmd[0]}: {e}", file=sys.stderr)
                     return 127
@@ -559,38 +927,93 @@ def _run_locked(cmd, label, wait, light=False, vram=None):
                 signal.signal(sig, h)
 
 
+def _minutes(s):
+    s = float(s)
+    return f"{s:.0f} s" if s < 90 else f"{s / 60:.0f} min"
+
+
+def print_status(as_json=False):
+    if not enabled():
+        print(json.dumps({"holder": None, "free": True, "queue": [], "off": True}) if as_json
+              else "free (FILM_GPU_QUEUE=0: the GPU queue is off)")
+        return 0
+    owner, free = status()
+    owner2, free2 = status2()
+    q = queue_list()
+    if as_json:                         # free only when both slots are (a light job may run alone in slot 2)
+        print(json.dumps({"holder": None if free else owner, "free": free and free2, "queue": q,
+                          "slot2": None if free2 else owner2}, ensure_ascii=False))
+        return 0
+    print(describe(owner) if not free else "free" if free2 else "free slot 1 (a light job runs in slot 2)")
+    if not free2 and owner2:            # a heavy job holds slot 2 silently (no gpu2.owner)
+        print(f"slot 2: {describe(owner2)}")
+    if not free and owner and owner.get("eta"):
+        print(f"  estimate: ~{_minutes(owner['eta'])} of GPU (the job's own estimate)")
+    if q:
+        print(f"queue ({len(q)}):")
+        for n, t in enumerate(q, 1):
+            print(f"  {n}. {t['label']} · pid {t['pid']} · waiting {_minutes(t['waited_s'])}"
+                  + (" [high]" if t["priority"] == "high" else ""))
+    return 0
+
+
+def _write_pid(path):
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"{os.getpid()}\n")
+    except OSError as e:
+        raise SystemExit(f"gpu_run: cannot write --pid-file {path}: {e}")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    for stream in (sys.stdout, sys.stderr):        # a Windows console (cp1252) must not garble or crash on "·"
+        try:
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
     if argv in (["-h"], ["--help"]):
         print(__doc__)
         return 0
-    if argv == ["status"]:
-        if not enabled():
-            print("free (FILM_GPU_QUEUE=0: the GPU queue is off)")
-            return 0
-        owner, free = status()
-        print("free" if free else describe(owner))
-        owner2, free2 = status2()
-        if not free2 and owner2:            # a heavy job holds slot 2 silently (no gpu2.owner)
-            print(f"slot 2: {describe(owner2)}")
-        return 0
+    if argv and argv[0] == "status":
+        if argv[1:] not in ([], ["--json"]):
+            print(USAGE, file=sys.stderr)
+            return REFUSED_EXIT
+        return print_status(argv[1:] == ["--json"])
     try:
-        argv, light, vram = _split_light(argv)
-        label, wait, cmd = _parse(argv)
+        o = _parse(argv)
     except SystemExit as e:
         print(e, file=sys.stderr)
-        return 2
-    if not cmd:
+        return REFUSED_EXIT
+    if not o["cmd"]:
         print(USAGE, file=sys.stderr)
-        return 2
-    if not enabled():
-        print("gpu: FILM_GPU_QUEUE=0: running without the GPU lock", file=sys.stderr, flush=True)
-        return subprocess.call(cmd)
+        return REFUSED_EXIT
     try:
-        return _run_locked(cmd, label, wait, light, vram)
-    except GpuBusy as e:
-        print(f"gpu_run: {e}; the command was not run", file=sys.stderr)
-        return BUSY_EXIT
+        cmd, cwd = plan_command(o["cmd"], o["cwd"])
+        if o["cuda_env"]:
+            cuda_gate(o["cuda_env"])
+    except Refused as e:
+        print(f"gpu_run: refused: {e}; nothing was run", file=sys.stderr)
+        return REFUSED_EXIT
+    if o["pid_file"]:
+        try:
+            _write_pid(o["pid_file"])
+        except SystemExit as e:
+            print(e, file=sys.stderr)
+            return REFUSED_EXIT
+    try:
+        if not enabled():
+            print("gpu: FILM_GPU_QUEUE=0: running without the GPU lock", file=sys.stderr, flush=True)
+            return subprocess.call(cmd, cwd=cwd)
+        try:
+            return _run_locked(cmd, o["label"], o["wait"], cwd, o["priority"], o["light"], o["vram"])
+        except GpuBusy as e:
+            print(f"gpu_run: {e}; the command was not run", file=sys.stderr)
+            return BUSY_EXIT
+    finally:
+        if o["pid_file"]:
+            _remove(o["pid_file"])
 
 
 if __name__ == "__main__":

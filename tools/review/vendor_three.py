@@ -8,6 +8,9 @@ Core files (build/three.module.js, build/three.core.js) must match tools/toon/th
 three.js). The example modules the web app imports (GLTFLoader, OrbitControls, BufferGeometryUtils and SkeletonUtils,
 which GLTFLoader imports) are checked against tools/review/three-examples.lock: a file the lock pins must match; a
 file it does not pin yet is recorded (the lock is committed, so a later copy has to be the same bytes).
+Optional decoders of the model viewer (Draco, meshopt, KTX2/BasisU: OPTIONAL) are copied and pinned in
+tools/review/three-decoders.lock when the source package has them; a missing one is only a note (the viewer then opens
+the uncompressed full GLB), never a refusal, and `review.py up` keeps working without them.
 Nothing is downloaded. Exit: 0 ok · 2 refused (version or hash mismatch, missing file; nothing copied).
 """
 import argparse
@@ -26,6 +29,15 @@ CORE = ("build/three.module.js", "build/three.core.js")
 EXAMPLES = ("examples/jsm/loaders/GLTFLoader.js", "examples/jsm/controls/OrbitControls.js",
             "examples/jsm/utils/BufferGeometryUtils.js", "examples/jsm/utils/SkeletonUtils.js")
 FILES = CORE + EXAMPLES
+OPTIONAL = ("examples/jsm/loaders/DRACOLoader.js", "examples/jsm/libs/draco/draco_decoder.wasm",
+            "examples/jsm/libs/draco/draco_wasm_wrapper.js", "examples/jsm/libs/draco/draco_decoder.js",
+            "examples/jsm/libs/meshopt_decoder.module.js", "examples/jsm/loaders/KTX2Loader.js",
+            "examples/jsm/utils/WorkerPool.js", "examples/jsm/libs/ktx-parse.module.js",
+            "examples/jsm/libs/zstddec.module.js", "examples/jsm/libs/basis/basis_transcoder.js",
+            "examples/jsm/libs/basis/basis_transcoder.wasm")
+DECODERS_LOCK = os.path.join(HERE, "three-decoders.lock")
+DECODERS_HEADER = ("# Optional decoders of the review model viewer (tools/review/vendor_three.py OPTIONAL): Draco (Apache-2.0),\n"
+                   "# meshopt (MIT), KTX2/BasisU (Apache-2.0); same three.js release as tools/toon/three.lock.\n")
 HEADER = ("# three.js example modules vendored into the review web app (tools/review/vendor_three.py).\n"
           "# Same release as tools/toon/three.lock; MIT (THIRD_PARTY.md). Change on purpose only.\n")
 
@@ -59,12 +71,12 @@ def read_lock(path):
     return version, pins
 
 
-def write_lock(path, version, pins):
+def write_lock(path, version, pins, files=EXAMPLES, header=HEADER):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(HEADER)
+        f.write(header)
         f.write(f"version {version}\n")
-        for rel in EXAMPLES:
+        for rel in files:
             if rel in pins:
                 f.write(f"sha256 {rel} {pins[rel]}\n")
     os.replace(tmp, path)
@@ -104,8 +116,43 @@ def plan(src, core_lock=CORE_LOCK, examples_lock=EXAMPLES_LOCK):
     return cver, hashes, new
 
 
-def copy(src, dest=DEST, core_lock=CORE_LOCK, examples_lock=EXAMPLES_LOCK):
+def plan_optional(src, version, decoders_lock=DECODERS_LOCK):
+    """The OPTIONAL files src has. -> ({rel: sha}, new pins, notes). Raises Refused on a pinned file that differs."""
+    dver, pins = read_lock(decoders_lock)
+    if dver and dver != version:
+        raise Refused(f"{decoders_lock} pins three.js {dver}, the core lock {version}: update both on purpose")
+    hashes, new, notes = {}, {}, []
+    for rel in OPTIONAL:
+        path = os.path.join(src, *rel.split("/"))
+        if not os.path.isfile(path):
+            notes.append(f"optional {rel} not in the source package")
+            continue
+        h = sha256(path)
+        if pins.get(rel) and pins[rel] != h:
+            raise Refused(f"{rel}: sha256 {h} differs from the lock ({pins[rel]})")
+        hashes[rel] = h
+        if not pins.get(rel):
+            new[rel] = h
+    return hashes, new, notes
+
+
+def verify_optional(dest=DEST, decoders_lock=DECODERS_LOCK):
+    """Notes about the optional decoders (empty = all present and pinned): never a refusal."""
+    _, pins = read_lock(decoders_lock)
+    notes = []
+    for rel in OPTIONAL:
+        path = os.path.join(dest, *rel.split("/"))
+        if not os.path.isfile(path):
+            notes.append(f"optional {rel} missing")
+        elif pins.get(rel) and sha256(path) != pins[rel]:
+            notes.append(f"optional {rel} does not match its pinned sha256")
+    return notes
+
+
+def copy(src, dest=DEST, core_lock=CORE_LOCK, examples_lock=EXAMPLES_LOCK, decoders_lock=DECODERS_LOCK):
+    """-> (version, hashes, new pins); copy.optional = (optional hashes, new optional pins, notes)."""
     version, hashes, new = plan(src, core_lock, examples_lock)
+    ohashes, onew, notes = plan_optional(src, version, decoders_lock)
     for rel in FILES:
         target = os.path.join(dest, *rel.split("/"))
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -119,6 +166,20 @@ def copy(src, dest=DEST, core_lock=CORE_LOCK, examples_lock=EXAMPLES_LOCK):
         _, pins = read_lock(examples_lock)
         pins.update(new)
         write_lock(examples_lock, version, pins)
+    for rel, h in ohashes.items():
+        target = os.path.join(dest, *rel.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = target + ".tmp"
+        shutil.copyfile(os.path.join(src, *rel.split("/")), tmp)
+        if sha256(tmp) != h:
+            os.remove(tmp)
+            raise Refused(f"{rel}: the copy does not match its source")
+        os.replace(tmp, target)
+    if onew:
+        _, pins = read_lock(decoders_lock)
+        pins.update(onew)
+        write_lock(decoders_lock, version, pins, OPTIONAL, DECODERS_HEADER)
+    copy.optional = (ohashes, onew, notes)
     return version, hashes, new
 
 
@@ -148,23 +209,31 @@ def main(argv=None):
     p.add_argument("--dest", default=DEST, help=argparse.SUPPRESS)
     p.add_argument("--core-lock", default=CORE_LOCK, help=argparse.SUPPRESS)
     p.add_argument("--lock", default=EXAMPLES_LOCK, help=argparse.SUPPRESS)
+    p.add_argument("--decoders-lock", default=DECODERS_LOCK, help=argparse.SUPPRESS)
     a = p.parse_args(argv)
     if a.check:
         problems = verify(a.dest, a.core_lock, a.lock)
         for x in problems:
             print(f"vendor: {x}", file=sys.stderr)
+        for x in verify_optional(a.dest, a.decoders_lock):
+            print(f"vendor: note: {x} (the model viewer opens the uncompressed full GLB)", file=sys.stderr)
         if problems:
             print("vendor: run python tools/review/vendor_three.py --from <three package dir>", file=sys.stderr)
             return 2
         print(f"vendor: {len(FILES)} files ok in {a.dest}")
         return 0
     try:
-        version, hashes, new = copy(os.path.abspath(a.src), a.dest, a.core_lock, a.lock)
+        version, hashes, new = copy(os.path.abspath(a.src), a.dest, a.core_lock, a.lock, a.decoders_lock)
     except Refused as e:
         print(f"vendor: refused: {e} (nothing copied)", file=sys.stderr)
         return 2
     for rel in FILES:
         print(f"{'recorded' if rel in new else 'ok      '} {hashes[rel]}  {rel}")
+    ohashes, onew, notes = getattr(copy, "optional", ({}, {}, []))
+    for rel, h in ohashes.items():
+        print(f"{'recorded' if rel in onew else 'ok      '} {h}  {rel} (optional)")
+    for n in notes:
+        print(f"note     {n}")
     print(f"vendor: three.js {version} -> {a.dest}" + (f"; {len(new)} new pin(s) in {a.lock}" if new else ""))
     return 0
 

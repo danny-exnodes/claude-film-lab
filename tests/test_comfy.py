@@ -44,6 +44,7 @@ class FakeComfy:
         self.ws, self.ws_clients, self.ws_done = True, [], threading.Event()   # /ws: sampler progress of image jobs
         self.frees, self.history_status, self.queue_gone_after, self.queue_calls = [], None, None, 0
         self.on_view, self.owner = None, None      # on_view(): runs before /view answers; owner: a gpu.owner path
+        self.files = {}                            # /view: filename -> bytes (else the PNG / MP4 constants)
         self.modules = {}                          # class -> python_module reported by /object_info
         self.held = []                             # (method, path, the GPU lock's owner file existed?)
         fake = self
@@ -149,7 +150,7 @@ class FakeComfy:
                         fake.on_view()
                     q = parse_qs(u.query)
                     fake.view = q
-                    data = PNG if q["filename"][0].endswith(".png") else MP4
+                    data = fake.files.get(q["filename"][0]) or (PNG if q["filename"][0].endswith(".png") else MP4)
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
@@ -323,7 +324,8 @@ class TestPure(ComfyCase):
         classes = set()
         for wid in comfy.workflow_ids():
             classes |= comfy.graph_classes(comfy.load_workflow(wid)[0])
-        self.assertEqual(sorted(comfy.workflow_ids()), [I2V, R2V, "hunyuan3d", EDIT, QWEN])
+        self.assertEqual(sorted(comfy.workflow_ids()), ["da3", I2V, R2V, "hunyuan3d", "moge", "moge-pano", EDIT, QWEN,
+                                                        "trellis2"])
         self.assertEqual(comfy.ALLOWED_NODES, classes | {"LoadImage", "MiniMaxH3AddGuide"})
         for cls in PAID:
             self.assertNotIn(cls, comfy.ALLOWED_NODES)
@@ -395,8 +397,8 @@ class TestPure(ComfyCase):
     def test_lock_and_graph_models(self):
         lock = comfy.load_lock()
         self.assertEqual(lock["custom_nodes"], [])
-        self.assertEqual({m["set"] for m in lock["models"]},
-                         {"minimax-h3", "qwen-image", "qwen-image-edit-2511", "hunyuan3d-2.1"})
+        self.assertLessEqual({"minimax-h3", "qwen-image", "qwen-image-edit-2511", "qwen-edit-loras", "hunyuan3d-2.1",
+                              "geometry", "trellis2"}, {m["set"] for m in lock["models"]})
         self.assertFalse(any("wan" in m["file"].lower() for m in lock["models"]))
         sets = {m["set"] for m in lock["models"]}
         for wid in comfy.workflow_ids():
@@ -864,7 +866,8 @@ class TestOtherCommands(ComfyCase):
         self.desktop()
         code, out, _ = self.run_comfy("models")
         self.assertEqual(code, 0, out)
-        self.assertIn("15/15 ok", out)          # minimax-h3 7 + qwen-image 4 + qwen-image-edit-2511 3 + hunyuan3d-2.1 1
+        n = len(comfy.load_lock()["models"])  # minimax-h3 7, qwen-image 4, qwen-image-edit-2511 3, qwen-edit-loras 1, ...
+        self.assertIn(f"{n}/{n} ok", out)
         os.remove(self.tmp / "models" / "diffusion_models" / "minimax_h3_ref2va_pruned_int8_convrot.safetensors")
         code, out, _ = self.run_comfy("models", "--set", "minimax-h3")
         self.assertEqual(code, 1)
@@ -941,7 +944,8 @@ class TestOtherCommands(ComfyCase):
         self.assertEqual(f.calls, [("POST", "/free")])
         self.assertEqual(f.frees, [{"unload_models": True, "free_memory": True}])
         self.assertIn("unload its models", out)
-        self.assertFalse(os.path.exists(os.environ["FILM_GPU_LOCK"]), "no GPU lock taken")
+        # #91: /free takes the GPU lock without waiting (it is refused while another job holds it) and gives it back
+        self.assertFalse((self.tmp / "gpu" / "gpu.owner").exists(), "the GPU lock is given back")
 
     def test_interrupt_goes_on_when_the_server_drops(self):
         f = self.server()
@@ -994,7 +998,8 @@ class TestOtherCommands(ComfyCase):
         for part in ("--listen 127.0.0.1 --port 9", "--disable-auto-launch", "--offline",
                      f"--extra-model-paths-config {yml}", f"--input-directory {work / 'input'}",
                      f"--output-directory {work / 'output'}", f"--temp-directory {work / 'temp'}",
-                     f"--user-directory {work / 'user'}", f"log: {work / 'server.log'}"):
+                     f"--user-directory {work / 'user'}", "log: " + str(work / "server-"),
+                     time.strftime("%Y-%m-%d") + ".log"):
             self.assertIn(part, out)
         self.assertNotIn(f"--input-directory {self.tmp / 'input'}", out)
         self.assertFalse(work.exists(), "a dry run creates nothing")
@@ -1025,7 +1030,11 @@ class TestOtherCommands(ComfyCase):
         finally:
             os.kill(pid, 15)
         work = self.tmp / "comfy-work"
-        self.assertTrue((work / "server.log").exists())
+        logs = list(work.glob("server-*.log"))              # #91: one dated log per day, server.json beside it
+        self.assertEqual(len(logs), 1, logs)
+        srv = json.loads((work / "server.json").read_text(encoding="utf-8"))
+        self.assertEqual((srv["pid"], srv["log"], srv["by"]), (pid, str(logs[0]), "film-animator"))
+        self.assertEqual(srv["url"], f"http://127.0.0.1:{port}")
         self.assertTrue(all((work / k).is_dir() for k in ("input", "output", "temp", "user")))
 
 

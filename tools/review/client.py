@@ -11,7 +11,15 @@ Runs on the host (Windows or Linux, Python 3.10+) and inside Blender's Python 3.
     rv.progress(0.4, "frame 48/120")
     rv.job("blender", "running", progress=0.4, message="frame 48/120", step=48, steps=120)
     rv.render("beauty", video="out/beauty.mp4", frames=120, fps=24, duration=5.0)
+    rv.video("out/son-hai-kinh/q01t03/clips/q01t03_s21_h3_v02.mp4")      # the project's Video section (#82)
     rv.done()                                       # or rv.fail("why")
+
+Project tree and asset pages (#80 #81): Review(..., folder="q01t03/sinh-vat/huy", asset="huy",
+pipeline="creature-blender", pipeline_step="mesh") and step(..., asset=, pipeline_step=); rv.archive();
+rv.mark(project, asset, step, "approved", file=...). video(): shot/version/engine/kind/asset are read from the path
+(video_meta), duration/size/fps from the mp4 (mp4_info), a poster (middle frame, 640 px JPEG) and, above 720p, a 720p
+proxy are made with ffmpeg (FILM_FFMPEG, else PATH; CPU libx264, low priority; FILM_FFMPEG=off or
+FILM_REVIEW_PROXY=off to skip); an old server that does not know `video` gets the same file as a `render`.
 
 Files given to step()/render() are copied into <media>/<build>/ (never overwritten: a different file with the same
 name gets a -2, -3 ... suffix; Review(link=True) hard-links files that never change), then the event is POSTed to
@@ -32,10 +40,12 @@ timeout the client stays quiet for 15 s (progress/job/step events are skipped; b
 always tried) so a render never slows down because the review server is gone.
 
 Env: FILM_REVIEW_URL (base URL of the ingest port; "off" disables publishing), FILM_REVIEW_MEDIA (media folder),
-FILM_REVIEW_PREVIEW=off (publish images as they are).
+FILM_REVIEW_PREVIEW=off (publish images as they are), FILM_FFMPEG (ffmpeg for posters/proxies; "off": none),
+FILM_REVIEW_PROXY=off (no 720p proxy).
 """
 import functools
 import hashlib
+import struct
 import importlib.util
 import json
 import os
@@ -55,9 +65,19 @@ DEFAULT_URL = "http://127.0.0.1:8791"
 BUILD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TIMEOUT = 2.0
 QUIET_AFTER_TIMEOUT = 15.0
-ALWAYS = ("build", "render", "done", "fail")
+ALWAYS = ("build", "render", "done", "fail", "video", "mark")
 TEXT_FIELDS = {"title": 200, "label": 200, "message": 500, "project": 100, "engine": 60, "prompt": 2000,
-               "model": 120, "workflow": 60}                                                # server.py MAX_STR
+               "model": 120, "workflow": 60, "note": 500}                                   # server.py MAX_STR
+FOLDER_RE = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,47}(/[a-z0-9][a-z0-9._-]{0,47}){0,2}$")    # server.py FOLDER_RE
+VIDEO_KINDS = ("render", "clip", "turntable", "preview", "motion", "draft", "final", "other")
+MARK_STATUSES = ("approved", "redo", "running", "done", "clear")
+VIDEO_MARKS = ("approved", "rejected", "clear")
+# sidecar keys (<mp4>.json of comfy.py) that may go to the public page as a video's source
+SOURCE_KEYS = ("workflow", "model", "seed", "req", "prompt_id", "gpu_seconds", "shot3d", "keyframe", "ledger", "vo",
+               "cost", "steps", "width", "height", "frames", "fps")
+PIPELINES_FILE = os.path.join(HERE, "pipelines.json")
+BELOW_NORMAL = 0x00004000          # Windows BELOW_NORMAL_PRIORITY_CLASS (ffmpeg never competes with a render)
+FFMPEG_TIMEOUT = 600
 NAME_BAD = re.compile(r"[^A-Za-z0-9._-]+")
 # The same as server.py (a test keeps them equal): tags, image metadata of a step, detail of a job.
 TAG_GROUP = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
@@ -72,7 +92,7 @@ STEP_META = {"prompt": str, "seed": int, "model": str, "sampler_steps": int, "se
 JOB_DETAIL = {"label": str, "step": int, "steps": int, "item": int, "items": int, "eta": float}
 RANGES = {"seed": (0, 2 ** 64 - 1), "sampler_steps": (1, 10000), "seconds": (0, 1e7), "width": (1, 65535),
           "height": (1, 65535), "item": (1, 100000), "items": (1, 100000), "step": (0, 10 ** 7),
-          "steps": (1, 10 ** 7), "eta": (0, 1e8)}
+          "steps": (1, 10 ** 7), "eta": (0, 1e8), "version": (0, 9999)}
 TAGS_FILE = os.path.join(HERE, "tags.json")
 PREVIEW_EXT = (".png", ".webp", ".tif", ".tiff", ".bmp")
 PREVIEW_MIN = 256 * 1024          # smaller images go as they are
@@ -458,8 +478,14 @@ class Review:
 
     def __init__(self, build_id, title=None, kind="model", project=None, expected_steps=None, *, url=None,
                  media=None, status=None, restart=False, announce=True, tags=None, append=False, preview=None,
-                 link=False):
+                 link=False, folder=None, asset=None, pipeline=None, pipeline_step=None):
         self.build = str(build_id)
+        # project tree (#80) and asset pages (#81): sent with every announce when given (slugs; a bad one is dropped)
+        self.folder = folder if folder and FOLDER_RE.match(str(folder)) else None
+        if folder and not self.folder:
+            warn_once(f"folder {str(folder)[:60]!r} is not <episode>/<section>[/<item>]: not sent")
+        self.asset, self.pipeline, self.pipeline_step = slug(asset or "") if asset else None, \
+            slug(pipeline or "") if pipeline else None, slug(pipeline_step or "") if pipeline_step else None
         self.title = title             # None: not sent (an existing build keeps its title; a new one is named by its id)
         self.kind = kind
         self.project = project
@@ -503,9 +529,17 @@ class Review:
             ev["restart"] = True
         if self.tags is not None:
             ev["tags"] = self.tags
+        for key in ("folder", "asset", "pipeline", "pipeline_step"):
+            if getattr(self, key, None):
+                ev[key] = getattr(self, key)
         ok = self._post(ev)
         self._announced = self._announced or ok
         return ok
+
+    def archive(self, flag=True):
+        """Move the build to (flag) or out of the project's Lưu trữ node; files are never deleted. Only `archived` is
+        sent (the board's order does not change)."""
+        return self._post({"type": "build", "archived": bool(flag)})
 
     def media_dir(self):
         """<media>/<build>/ (created): write files straight here to skip the copy."""
@@ -513,10 +547,12 @@ class Review:
         os.makedirs(d, exist_ok=True)
         return d
 
-    def step(self, label, glb=None, image=None, stats=None, n=None, *, meta=None, preview=None):
+    def step(self, label, glb=None, image=None, stats=None, n=None, *, meta=None, preview=None, asset=None,
+             pipeline_step=None, original=None):
         """One step: a GLB and/or an image (+ stats, + image metadata `meta`: prompt, seed, model, sampler_steps,
         seconds, width, height, workflow, item, items, chosen). preview: publish a large image as a JPEG preview
-        (default: on unless FILM_REVIEW_PREVIEW=off)."""
+        (default: on unless FILM_REVIEW_PREVIEW=off). asset / pipeline_step: the asset page's step (#81; default the
+        build's). original: a full-resolution file published untouched beside the preview (publish-image)."""
         try:
             self.n = int(n) if n else self.n + 1
             ev = {"type": "step", "label": str(label)}
@@ -530,8 +566,15 @@ class Review:
                 rel = self.publish_image(image, preview)
                 if rel:
                     ev["image"] = rel
+            if original:
+                rel = self.publish_file(original)
+                if rel:
+                    ev["original"] = rel
             if stats:
                 ev["stats"] = _jsonable(stats)
+            for key, val in (("asset", asset), ("pipeline_step", pipeline_step)):
+                if val and slug(val):
+                    ev[key] = slug(val)
             ev.update(clean_fields(meta, STEP_META, "step meta"))
             return self._post(ev)
         except Exception as e:                       # never into the caller
@@ -585,6 +628,127 @@ class Review:
             return self._post(ev)
         except Exception as e:
             return self._failed(e)
+
+    def video(self, path, label=None, *, shot=None, engine=None, version=None, video_kind=None, asset=None,
+              pipeline_step=None, source=None, poster=None, proxy=None, status=None, image=None, project=None,
+              episode=None, duration=None, fps=None, frames=None, make_poster=True, make_proxy=True):
+        """A video of the project's Video section (#82): shot, version, engine, kind, asset, project and episode as
+        the path says (video_meta) unless given; duration, size and fps from the mp4 (mp4_info); source = the
+        whitelisted keys of the comfy sidecar <mp4>.json plus `source`. poster/image: the poster image, else ffmpeg's
+        middle frame (make_poster); proxy: a 720p copy given, else made by ffmpeg when the video is taller than 720
+        (make_proxy, FILM_REVIEW_PROXY). A server without `video` (older container) gets a render instead."""
+        tmp = None
+        try:
+            src = str(path)
+            if not os.path.isfile(src):
+                return self._failed(ValueError(f"no such file: {os.path.basename(src)}"))
+            meta = video_meta(src)
+            info = mp4_info(src) or {}
+            label = str(label or os.path.splitext(os.path.basename(src))[0])
+            ev = {"type": "video", "label": label}
+            rel = self.publish_file(src)
+            if not rel:
+                return self._failed(ValueError("video: the file could not be published"))
+            ev["video"] = rel
+            given = {"shot": shot, "engine": _engine_slug(engine) if engine else None, "version": version,
+                     "video_kind": video_kind, "asset": asset, "pipeline_step": pipeline_step, "project": project,
+                     "episode": episode}
+            for k in ("shot", "engine", "version", "video_kind", "asset", "project", "episode"):
+                v = given.get(k) if given.get(k) is not None else meta.get(k)
+                if v is not None:
+                    given[k] = v
+            for k, v in given.items():
+                if v is None:
+                    continue
+                if k == "version":
+                    try:
+                        v = int(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= v <= 9999:
+                        ev[k] = v
+                elif k == "shot":
+                    if re.fullmatch(r"s\d{2,3}", str(v)):
+                        ev[k] = str(v)
+                elif k == "video_kind":
+                    if v in VIDEO_KINDS:
+                        ev[k] = v
+                elif slug(v):
+                    ev[k] = slug(v)[:40] if k == "engine" else slug(v)
+            dur = duration if duration is not None else info.get("duration")
+            fps_ = fps if fps is not None else info.get("fps")
+            for k, v, conv in (("duration", dur, float), ("fps", fps_, float), ("width", info.get("width"), int),
+                               ("height", info.get("height"), int)):
+                if v:
+                    ev[k] = conv(v)
+            frm = frames if frames is not None else info.get("frames") or (
+                round(dur * fps_) if dur and fps_ else None)
+            if frm:
+                ev["frames"] = int(frm)
+            if status in ("rendering", "done", "approved", "rejected"):
+                ev["status"] = status
+            src_meta = video_source(src, source)
+            if src_meta:
+                ev["source"] = src_meta
+            poster = poster or image
+            if not poster and make_poster:
+                tmp = tempfile.mkdtemp(prefix="review-video-")
+                poster = make_video_poster(src, os.path.join(tmp, os.path.splitext(os.path.basename(src))[0]
+                                                             + "_poster.jpg"), info.get("duration"))
+            if poster:
+                prel = self.publish_image(poster)
+                if prel:
+                    ev["poster"] = prel
+            if not proxy and make_proxy and (info.get("height") or 0) > 720 and _proxy_on():
+                tmp = tmp or tempfile.mkdtemp(prefix="review-video-")
+                proxy = make_video_proxy(src, os.path.join(tmp, os.path.splitext(os.path.basename(src))[0]
+                                                           + "_720p.mp4"))
+            if proxy:
+                xrel = self.publish_file(proxy)
+                if xrel:
+                    ev["proxy"] = xrel
+            if self._post(ev):
+                return True
+            if "unknown event type" in str(self.last_error or ""):     # an older server: the same file as a render
+                return self.render(label, video=src, image=poster, frames=ev.get("frames"), fps=ev.get("fps"),
+                                   duration=ev.get("duration"), engine=engine or ev.get("engine"))
+            return False
+        except Exception as e:
+            return self._failed(e)
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def mark(self, project, asset, step, status, file=None, note=None):
+        """The director's approval of an asset step (#81): status approved | redo | running | done | clear; file (an
+        image or model) is published into this build and shown as the approved one."""
+        try:
+            if status not in MARK_STATUSES:
+                return self._failed(ValueError(f"mark: status must be one of {', '.join(MARK_STATUSES)}"))
+            ev = {"type": "mark", "project": slug(project), "asset": slug(asset), "step": slug(step),
+                  "status": status}
+            if not all((ev["project"], ev["asset"], ev["step"])):
+                return self._failed(ValueError("mark: project, asset and step must be slugs"))
+            if file:
+                rel = self.publish_image(file) if os.path.splitext(str(file))[1].lower() in PREVIEW_EXT else \
+                    self.publish_file(file)
+                if not rel:
+                    return False
+                ev["file"] = rel
+            if note:
+                ev["note"] = str(note)
+            return self._post(ev)
+        except Exception as e:
+            return self._failed(e)
+
+    def mark_video(self, video_rel, status, note=None):
+        """Approve / reject (or clear) a published video of this build: video_rel = '<build>/<file.mp4>'."""
+        if status not in VIDEO_MARKS:
+            return self._failed(ValueError(f"mark: a video status must be one of {', '.join(VIDEO_MARKS)}"))
+        ev = {"type": "mark", "video": str(video_rel), "status": status}
+        if note:
+            ev["note"] = str(note)
+        return self._post(ev)
 
     def done(self, message=None):
         return self._post({"type": "done", **({"message": str(message)} if message else {})})
@@ -767,11 +931,26 @@ class JobHook:
         return self.rv.step(label or os.path.splitext(os.path.basename(str(path)))[0], image=path, meta=meta)
 
     def finish(self, renders=(), gpu_s=None, message=None, done=True):
+        """Job done, then each render: one with a video goes to the Video section (Review.video: kind, shot and
+        engine from the path and the build's tags, `image` as the poster; an older server gets a render), an
+        image-only one stays a render; then the build is done."""
         gpu = round(time.monotonic() - self.t0, 1) if gpu_s is None else gpu_s
         ok = self.rv.job(self.tool, "done", 1.0, gpu_s=gpu, message=message or "done", job=self.key,
                          **self._detail({}))
+        tags = getattr(self.rv, "tags", None) or {}
         for r in renders or ():
-            ok = self.rv.render(**r) and ok
+            if r.get("video") and hasattr(self.rv, "video"):
+                kind = "turntable" if "turntable" in (tags.get("kind") or []) else (
+                    video_meta(r["video"]).get("video_kind") or {"clip": "clip", "render": "render"}.get(
+                        getattr(self.rv, "kind", None)))
+                subj = (tags.get("subject") or [None])[0] if len(tags.get("subject") or []) == 1 else None
+                ok = self.rv.video(r["video"], r.get("label"), image=r.get("image"), frames=r.get("frames"),
+                                   fps=r.get("fps"), duration=r.get("duration"), engine=r.get("engine"),
+                                   video_kind=kind, asset=subj,
+                                   shot=(tags.get("shot") or [None])[0] if len(tags.get("shot") or []) == 1 else None,
+                                   source={"workflow": self.label} if self.label else None) and ok
+            else:
+                ok = self.rv.render(**r) and ok
         if done:
             ok = self.rv.done(message) and ok
         return ok
@@ -782,9 +961,13 @@ class JobHook:
         return self.rv.fail(message)
 
 
-def job_hook(build, tool, kind="render", title=None, tags=None, label=None, **kw):
+def job_hook(build, tool, kind="render", title=None, tags=None, label=None, asset=None, pipeline_step=None,
+             folder=None, **kw):
     """A JobHook for --review BUILD or $FILM_REVIEW_BUILD, else None (never raises). title/tags: as Review();
-    label: the workflow name (JobHook.label)."""
+    label: the workflow name (JobHook.label); asset / pipeline_step / folder: the asset page and tree (#80 #81)."""
+    for key, val in (("asset", asset), ("pipeline_step", pipeline_step), ("folder", folder)):
+        if val:
+            kw[key] = val
     bid = (build or os.environ.get("FILM_REVIEW_BUILD") or "").strip()
     if not bid:
         return None
@@ -793,3 +976,348 @@ def job_hook(build, tool, kind="render", title=None, tags=None, label=None, **kw
         return JobHook(rv, tool, label=label) if rv.enabled else None
     except Exception:
         return None
+
+
+# ------------------------------------------------------------------ project tree, pipelines (#80 #81)
+def place_folder(episode=None, section="khac", item=None):
+    """The folder of a build in the project tree: '<episode or _chung>/<section>[/<item>]' (slugs), or None."""
+    parts = [slug(episode) if episode else "_chung", slug(section)] + ([slug(item)] if item else [])
+    if not all(parts):
+        return None
+    out = "/".join(parts)
+    return out if FOLDER_RE.match(out) else None
+
+
+def load_pipelines(path=None):
+    """tools/review/pipelines.json -> {"sections", "pipelines", "watch", "infer"} with every rule's regex compiled
+    ("re", case-insensitive). The same rules as server.py load_pipelines (a test keeps them equal): ids are slugs, a
+    rule whose regex does not compile is dropped with one warning, a missing or broken file gives empty tables. Never
+    raises."""
+    out = {"sections": [], "pipelines": {}, "watch": [], "infer": []}
+    try:
+        with open(path or PIPELINES_FILE, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return out
+    if not isinstance(doc, dict):
+        return out
+    sid = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+    out["sections"] = [list(x) for x in doc.get("sections") or []
+                       if isinstance(x, list) and len(x) == 2 and sid.match(str(x[0]))]
+    pipes = doc.get("pipelines") if isinstance(doc.get("pipelines"), dict) else {}
+    for pid, p in pipes.items():
+        if sid.match(str(pid)) and isinstance(p, dict):
+            out["pipelines"][pid] = {"label": str(p.get("label") or pid), "section": str(p.get("section") or "khac"),
+                                     "steps": [dict(id=st["id"], label=str(st.get("label") or st["id"]),
+                                                    gate=bool(st.get("gate")))
+                                               for st in p.get("steps") or []
+                                               if isinstance(st, dict) and sid.match(str(st.get("id", "")))]}
+    for key in ("watch", "infer"):
+        for i, r in enumerate(doc.get(key) or []):
+            if not isinstance(r, dict) or not isinstance(r.get("match"), str):
+                continue
+            try:
+                rx = re.compile(r["match"], re.I)
+            except (re.error, TypeError, ValueError, OverflowError, RecursionError):
+                warn_once(f"pipelines.json {key}[{i}]: bad regex dropped")
+                continue
+            rule = {k: v for k, v in r.items() if k != "match" and isinstance(v, (str, bool, int))}
+            for k in ("pipeline", "step", "section"):
+                if k in rule and not sid.match(str(rule[k])):
+                    rule.pop(k)
+            rule["re"] = rx
+            out[key].append(rule)
+    return out
+
+
+def pipeline_steps(pipelines=None):
+    """{pipeline id: [step ids]} of pipelines.json (review.py mark checks a step against it)."""
+    pipes = (pipelines or load_pipelines())["pipelines"]
+    return {pid: [st["id"] for st in p["steps"]] for pid, p in pipes.items()}
+
+
+# ------------------------------------------------------------------ videos (#82): metadata, mp4 boxes, ffmpeg
+_ENGINES = ((r"(?<![a-z0-9])h3(?![a-z0-9])|minimax", "comfy-h3"), (r"seedance", "seedance"),
+            (r"hunyuan", "comfy-hunyuan3d"), (r"qwen", "comfy-qwen"), (r"blender|renders3d", "blender"),
+            (r"(?<![a-z-])toon(?![a-z-])", "toon"), (r"seedream", "seedream"))
+_VERSION = re.compile(r"_v(\d{1,4})(?![0-9])")
+_ASSET_DIR = re.compile(r"^(turntable|motion|location)-([a-z0-9]+(?:-[a-z0-9]+)*?)(?:_v(\d+)[^/]*|_[^/]*)?$")
+
+
+def _engine_slug(text):
+    """'comfy:h3-i2v' -> 'comfy-h3', 'blender cycles' -> 'blender'; else the text as a slug (<= 40)."""
+    t = fold(text or "")
+    for pat, val in _ENGINES:
+        if re.search(pat, t):
+            return val
+    s = slug(t)
+    return s[:40] if s else None
+
+
+def video_meta(path):
+    """What a video's path says (#82): {shot, version, engine, video_kind, asset, project, episode} (only what is
+    found). q01t03_s64_h3_v05.mp4 -> s64, 5, comfy-h3, clip; renders3d/s21_v02/beauty.mp4 -> s21, 2, blender, render;
+    renders3d/turntable-huy_v3/turntable.mp4 -> turntable, asset huy, 3; renders3d/motion-huy/walk.mp4 -> motion, huy;
+    renders/q01t03_draft_v03.mp4 -> draft, 3. Never raises."""
+    out = {}
+    try:
+        p = str(path).replace("\\", "/")
+        parts = [x for x in p.split("/") if x]
+        low = [x.lower() for x in parts]
+        name = low[-1] if low else ""
+        stem = os.path.splitext(name)[0]
+        out.update({k: v for k, v in path_tags(path).items() if k in ("project", "episode", "shot")})
+        m = _SHOT_SEG.search(stem)
+        if m:
+            out["shot"] = m.group(1)
+        parent = low[-2] if len(low) > 1 else ""
+        grand = low[-3] if len(low) > 2 else ""
+        if grand == "renders3d" or parent == "renders3d":
+            folder = parent if grand == "renders3d" else stem
+            ma = _ASSET_DIR.match(folder)
+            if ma:
+                out["video_kind"] = {"turntable": "turntable", "motion": "motion", "location": "render"}[ma.group(1)]
+                out["asset"] = ma.group(2)
+                if ma.group(3):
+                    out["version"] = int(ma.group(3))
+            ms = re.match(r"^(s\d{2,3})(?![0-9])", folder)
+            if ms:
+                out["shot"] = ms.group(1)
+            mv = _VERSION.search(folder)
+            if mv and "version" not in out:
+                out["version"] = int(mv.group(1))
+            out.setdefault("video_kind", "render")
+            out["engine"] = "blender"
+        mv = _VERSION.search(stem)
+        if mv:
+            out["version"] = int(mv.group(1))
+        for k in ("draft", "final"):
+            if re.search(rf"(?:^|[_.-]){k}(?:[_.-]|$)", stem):
+                out["video_kind"] = k
+        if re.search(r"preview|playblast", stem) and out.get("video_kind") not in ("draft", "final"):
+            out["video_kind"] = "preview"
+        if "turntable" in stem and "video_kind" not in out:
+            out["video_kind"] = "turntable"
+        eng = _engine_slug(stem)
+        if eng in ("comfy-h3", "seedance"):
+            out["engine"] = eng
+            out.setdefault("video_kind", "clip")
+        if parent == "clips":
+            out.setdefault("video_kind", "clip")
+        elif parent == "renders" and "video_kind" not in out:
+            out["video_kind"] = "render"
+    except Exception:
+        pass
+    return out
+
+
+def _boxes(f, start, end):
+    """(type, payload start, box end) of the ISO-BMFF boxes in f[start:end] (seeks; never reads the payloads)."""
+    pos = start
+    while pos + 8 <= end:
+        f.seek(pos)
+        head = f.read(16)
+        if len(head) < 8:
+            return
+        size, typ = struct.unpack(">I4s", head[:8])
+        hdr = 8
+        if size == 1:
+            if len(head) < 16:
+                return
+            size = struct.unpack(">Q", head[8:16])[0]
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr:
+            return
+        yield typ, pos + hdr, min(pos + size, end)
+        pos += size
+
+
+def mp4_info(path):
+    """{duration, width, height, fps, frames} of an mp4/mov from its boxes (stdlib): duration from mvhd, size from the
+    video track's tkhd, fps from its mdhd timescale and stts; None when it cannot be read. moov is read wherever it
+    is (start or end of the file), at most 64 MB of it."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            moov = next(((s, e) for t, s, e in _boxes(f, 0, size) if t == b"moov"), None)
+            if not moov or moov[1] - moov[0] > 64 << 20:
+                return None
+            f.seek(moov[0])
+            data = f.read(moov[1] - moov[0])
+    except (OSError, struct.error, ValueError):
+        return None
+    import io
+    buf = io.BytesIO(data)
+    out = {}
+    try:
+        for typ, s, e in _boxes(buf, 0, len(data)):
+            if typ == b"mvhd":
+                ver = data[s]
+                scale, dur = (struct.unpack(">IQ", data[s + 20:s + 32]) if ver == 1
+                              else struct.unpack(">II", data[s + 12:s + 20]))
+                if scale:
+                    out["duration"] = round(dur / scale, 3)
+            elif typ == b"trak":
+                tr = _track(data, buf, s, e)
+                if tr.get("video") and "width" not in out:
+                    out.update({k: v for k, v in tr.items() if k != "video"})
+    except (struct.error, IndexError, ValueError):
+        pass
+    return out or None
+
+
+def _track(data, buf, s, e):
+    tr = {}
+    for typ, s2, e2 in _boxes(buf, s, e):
+        if typ == b"tkhd":
+            w, h = struct.unpack(">II", data[e2 - 8:e2])
+            tr["width"], tr["height"] = w >> 16, h >> 16
+        elif typ == b"mdia":
+            scale = None
+            for t3, s3, e3 in _boxes(buf, s2, e2):
+                if t3 == b"hdlr" and data[s3 + 8:s3 + 12] == b"vide":
+                    tr["video"] = True
+                elif t3 == b"mdhd":
+                    ver = data[s3]
+                    scale = struct.unpack(">I", data[s3 + (20 if ver == 1 else 12):s3 + (24 if ver == 1 else 16)])[0]
+                elif t3 == b"minf":
+                    for t4, s4, e4 in _boxes(buf, s3, e3):
+                        if t4 != b"stbl":
+                            continue
+                        for t5, s5, e5 in _boxes(buf, s4, e4):
+                            if t5 == b"stts":
+                                n = struct.unpack(">I", data[s5 + 4:s5 + 8])[0]
+                                total = ticks = 0
+                                for i in range(min(n, 100000)):
+                                    cnt, delta = struct.unpack(">II", data[s5 + 8 + 8 * i:s5 + 16 + 8 * i])
+                                    total += cnt
+                                    ticks += cnt * delta
+                                tr["_frames"], tr["_ticks"] = total, ticks
+            if scale and tr.get("_ticks"):
+                tr["fps"] = round(tr["_frames"] * scale / tr["_ticks"], 3)
+                tr["frames"] = tr["_frames"]
+    tr.pop("_frames", None)
+    tr.pop("_ticks", None)
+    return tr
+
+
+def video_source(path, given=None):
+    """A video's source panel: the whitelisted keys of the comfy sidecar <mp4>.json (workflow, model, seed, req,
+    prompt_id, gpu_seconds) plus the caller's keys (shot3d, keyframe, ledger, vo, ...); scalar values only, text
+    scrubbed (a path keeps its base name), at most 4 KB. Never raises."""
+    out = {}
+    try:
+        with open(str(path) + ".json", encoding="utf-8") as f:
+            side = json.load(f)
+        if isinstance(side, dict):
+            for k in SOURCE_KEYS:
+                v = side.get(k)
+                if isinstance(v, (str, int, float, bool)):
+                    out[k] = v
+    except (OSError, ValueError, TypeError):
+        pass
+    for k, v in (given or {}).items():
+        if isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", k) and isinstance(v, (str, int, float, bool)):
+            out[k] = v
+    for k, v in list(out.items()):
+        if isinstance(v, str):
+            out[k] = scrub(v, 300)
+    while out and len(json.dumps(out, ensure_ascii=False)) > 4000:
+        out.pop(next(reversed(out)))
+    return out
+
+
+def ffmpeg_exe():
+    """FILM_FFMPEG (a path, or 'off'), else ffmpeg on PATH, else None. Never downloaded."""
+    env = (os.environ.get("FILM_FFMPEG") or "").strip()
+    if env.lower() in ("off", "0", "no", "false"):
+        return None
+    if env:
+        return env if os.path.isfile(env) or shutil.which(env) else None
+    return shutil.which("ffmpeg")
+
+
+def _proxy_on():
+    return (os.environ.get("FILM_REVIEW_PROXY") or "").strip().lower() not in ("off", "0", "no", "false")
+
+
+def _run_ffmpeg(args, out, timeout):
+    exe = ffmpeg_exe()
+    if not exe:
+        warn_once("ffmpeg not found (FILM_FFMPEG or PATH): videos are published without poster/proxy")
+        return None
+    kw = {"creationflags": BELOW_NORMAL | 0x08000000} if os.name == "nt" else {}
+    if os.name != "nt" and hasattr(os, "nice"):
+        kw["preexec_fn"] = lambda: os.nice(10)
+    try:
+        r = subprocess.run([exe, "-hide_banner", "-nostdin", "-v", "error", "-y"] + args + [out],
+                           capture_output=True, timeout=timeout, **kw)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        warn_once(f"ffmpeg failed ({type(e).__name__}): no poster/proxy")
+        return None
+    if r.returncode or not os.path.isfile(out) or not os.path.getsize(out):
+        warn_once(f"ffmpeg failed (exit {r.returncode}): no poster/proxy for some videos")
+        return None
+    return out
+
+
+def make_video_poster(src, out, duration=None):
+    """The middle frame of src as a 640 px JPEG at out (CPU ffmpeg, low priority) -> out, or None."""
+    mid = max(0.0, (duration or 0) / 2.0)
+    return _run_ffmpeg(["-ss", f"{mid:.3f}", "-i", src, "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"], out, 120)
+
+
+def make_video_proxy(src, out):
+    """A 720p H.264 copy of src at out (libx264 veryfast crf 26, faststart; CPU only, no hardware encoder, low
+    priority, at most FFMPEG_TIMEOUT s) -> out, or None."""
+    return _run_ffmpeg(["-i", src, "-vf", "scale=-2:720", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k"], out,
+                       FFMPEG_TIMEOUT)
+
+
+def image_size(path):
+    """(width, height) from a PNG, JPEG, WebP or GIF header (stdlib), else None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                return struct.unpack(">II", head[16:24])
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                return struct.unpack("<HH", head[6:10])
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                kind = head[12:16]
+                if kind == b"VP8X":
+                    f.seek(24)
+                    b = f.read(6)
+                    return int.from_bytes(b[0:3], "little") + 1, int.from_bytes(b[3:6], "little") + 1
+                if kind == b"VP8 ":
+                    f.seek(26)
+                    w, h = struct.unpack("<HH", f.read(4))
+                    return w & 0x3FFF, h & 0x3FFF
+                if kind == b"VP8L":
+                    f.seek(21)
+                    b = f.read(4)
+                    bits = int.from_bytes(b, "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                while True:
+                    m = f.read(2)
+                    if len(m) < 2 or m[0] != 0xFF:
+                        return None
+                    while m[1] == 0xFF:
+                        m = m[1:] + f.read(1)
+                    if 0xC0 <= m[1] <= 0xCF and m[1] not in (0xC4, 0xC8, 0xCC):
+                        f.read(3)
+                        h, w = struct.unpack(">HH", f.read(4))
+                        return w, h
+                    if m[1] in (0xD8, 0x01) or 0xD0 <= m[1] <= 0xD7:
+                        continue
+                    ln = struct.unpack(">H", f.read(2))[0]
+                    f.seek(ln - 2, 1)
+    except (OSError, struct.error, ValueError, IndexError):
+        return None
+    return None

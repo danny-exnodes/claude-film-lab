@@ -1,0 +1,78 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "<image>"
+    }
+  },
+  "2": {
+    "class_type": "LoadMoGeModel",
+    "inputs": {
+      "model_name": "moge_3_vitl_fp16.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "MoGePanoramaInference",
+    "inputs": {
+      "moge_model": [
+        "2",
+        0
+      ],
+      "image": [
+        "1",
+        0
+      ],
+      "resolution_level": 9,
+      "split_resolution": 512,
+      "merge_resolution": 1920,
+      "batch_size": 4,
+      "refine_steps": 3
+    }
+  },
+  "4": {
+    "class_type": "MoGePointMapToMesh",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "batch_index": 0,
+      "decimation": 1,
+      "discontinuity_threshold": 0.04,
+      "texture": true
+    }
+  },
+  "5": {
+    "class_type": "SaveGLB",
+    "inputs": {
+      "mesh": [
+        "4",
+        0
+      ],
+      "filename_prefix": "film-lab/moge-pano"
+    }
+  },
+  "6": {
+    "class_type": "MoGeRender",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "output": "depth"
+    }
+  },
+  "7": {
+    "class_type": "SaveImageAdvanced",
+    "inputs": {
+      "images": [
+        "6",
+        0
+      ],
+      "filename_prefix": "film-lab/moge-pano_depth",
+      "format": "png",
+      "format.bit_depth": "16-bit",
+      "format.input_color_space": "sRGB"
+    }
+  }
+}

@@ -1,0 +1,92 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "<image>"
+    }
+  },
+  "20": {
+    "class_type": "LoadVideo",
+    "inputs": {
+      "file": "<video>"
+    }
+  },
+  "21": {
+    "class_type": "GetVideoComponents",
+    "inputs": {
+      "video": [
+        "20",
+        0
+      ]
+    }
+  },
+  "2": {
+    "class_type": "LoadDA3Model",
+    "inputs": {
+      "model_name": "depth_anything_3_mono_large.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "3": {
+    "class_type": "DA3Inference",
+    "inputs": {
+      "da3_model": [
+        "2",
+        0
+      ],
+      "image": [
+        "1",
+        0
+      ],
+      "resolution": 1008,
+      "resize_method": "upper_bound_resize",
+      "mode": "mono"
+    }
+  },
+  "4": {
+    "class_type": "DA3Render",
+    "inputs": {
+      "da3_geometry": [
+        "3",
+        0
+      ],
+      "output": "depth",
+      "output.normalization": "min_max",
+      "output.apply_sky_clip": false
+    }
+  },
+  "5": {
+    "class_type": "SaveImageAdvanced",
+    "inputs": {
+      "images": [
+        "4",
+        0
+      ],
+      "filename_prefix": "film-lab/da3_depth",
+      "format": "png",
+      "format.bit_depth": "16-bit",
+      "format.input_color_space": "sRGB"
+    }
+  },
+  "6": {
+    "class_type": "DA3Render",
+    "inputs": {
+      "da3_geometry": [
+        "3",
+        0
+      ],
+      "output": "sky_mask",
+      "output.colored": false
+    }
+  },
+  "7": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "6",
+        0
+      ],
+      "filename_prefix": "film-lab/da3_sky"
+    }
+  }
+}

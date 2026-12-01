@@ -350,7 +350,7 @@ class BudgetTest(StatusCase):
         code, out = self.run_status()
         jcode, d = self.data()
         self.assertEqual(code, jcode)
-        self.assertEqual(sorted(d), ["attention", "blocked", "budget", "creatures", "forecast", "gate", "gates", "local", "media",
+        self.assertEqual(sorted(d), ["attention", "blocked", "budget", "creatures", "forecast", "gate", "gates", "handoff", "local", "media",
                                      "method", "next", "notes", "shots", "stage", "style_frames", "video_engine"])
         for c in d["budget"]["caps"]:
             self.assertIn(f"{c['name']} {c['used']:g}/{c['cap']:g} ({c['left']:g} left)", out)

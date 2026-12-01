@@ -15,12 +15,51 @@
   // the target), pan-left/right (target moves), dolly (pos and target move together), crane (pos.y), orbit,
   // fly-through (move.path: waypoints [[x, y, z], ...] from pos, on a Catmull-Rom curve; move.look: 'ahead' aims the lens
   // `lead` (0.08) further along the path, lowered by `drop` (0.15) world units; otherwise target / move.target).
+  // Keyed moves (several key points, each at its own time): move.keys = { pos, target, fov, roll (radians, as `roll`),
+  // orbit (degrees about the target), focus, aperture }, COMPOSE.keys tracks in shot seconds ([{ t, v, ease }]; ease
+  // 'spline' flows through waypoints, 'hold' waits, 'bezier:[...]' shapes one segment). A channel left out keeps the
+  // static value. move.look: 'ahead' aims along the keyed path, `lead` seconds ahead (0.3), lowered by `drop`.
+  // Focus (3D looks: tools/toon/dof.js): camera.focus or move.keys.focus = a distance along the view axis (world units),
+  // a point [x, y, z], or 'subject' (the first cast member's centre); aperture = blur px at 1080 for a point at infinity
+  // (default 6). T.camera returns them as given; TOON.frameState resolves them at the frame (T.focusOf).
   T.CAMERA_DEFAULT = { pos: [0, 0.75, 4.2], target: [0, 0.55, 0], fov: 32 };
+  const fin = (v) => typeof v === 'number' && Number.isFinite(v);
+  const vec3 = (v) => Array.isArray(v) && v.length === 3 && v.every(fin);
+  const orbitAbout = (pos, target, a) => {             // a radians, in the ground plane
+    const dx = pos[0] - target[0], dz = pos[2] - target[2];
+    return [target[0] + dx * Math.cos(a) + dz * Math.sin(a), pos[1], target[2] - dx * Math.sin(a) + dz * Math.cos(a)];
+  };
+  const LEGACY_MOVE = ['t', 'pos', 'target', 'fov', 'orbit', 'path'];
   T.camera = (spec, t, follow) => {
     const s = Object.assign({}, T.CAMERA_DEFAULT, spec || {});
     let pos = s.pos.slice(), target = s.target.slice(), fov = s.fov, roll = s.roll || 0;
+    let focus = s.focus == null ? null : s.focus, aperture = s.aperture == null ? null : s.aperture;
     const m = s.move;
-    if (m && m.t) {
+    if (m && m.keys && typeof m.keys === 'object' && !Array.isArray(m.keys)) {
+      const K = m.keys, name = (ch) => 'toon.camera.move.keys.' + ch;
+      const legacy = LEGACY_MOVE.filter((k) => m[k] !== undefined);
+      if (legacy.length) T.warn(`camera.move has keys and ${legacy.join(', ')}: ${legacy.join(', ')} ignored (a keyed move follows its keys only)`);
+      const at = (ch) => (K[ch] == null ? null : C.keys(K[ch], t, name(ch)));
+      const p = at('pos'), q = at('target'), fv = at('fov'), rl = at('roll');
+      if (vec3(p)) pos = p;
+      if (vec3(q)) target = q;
+      if (fin(fv) && fv > 0) fov = fv;
+      if (fin(rl)) roll = rl;
+      if (m.look === 'ahead' && K.pos != null) {
+        // aim along the path: toward where the camera will be `lead` s later (near the end: along the last stretch)
+        const lead = fin(m.lead) && m.lead > 0 ? m.lead : 0.3, span = C.keys.span(K.pos);
+        const end = span ? span[1] : t, t0 = Math.min(t, end - lead), t1 = t0 + lead;
+        const a = C.keys(K.pos, t0, name('pos')), b = C.keys(K.pos, t1, name('pos'));
+        const d = vec3(a) && vec3(b) ? V.sub(b, a) : [0, 0, 0];
+        const dir = V.len(d) > 1e-6 ? d : V.norm(V.sub(target, pos));
+        target = V.add(V.add(pos, dir), [0, -(m.drop == null ? 0.15 : m.drop), 0]);
+      }
+      const ob = at('orbit');
+      if (fin(ob) && ob) pos = orbitAbout(pos, target, ob * Math.PI / 180);
+      if (K.focus != null) focus = K.focus;                  // a track, resolved by T.focusOf
+      const ap = at('aperture');
+      if (fin(ap)) aperture = ap;
+    } else if (m && m.t) {
       const k = C.easeOf(m.ease || 'inOut')(C.clamp((t - m.t[0]) / Math.max(1e-3, m.t[1] - m.t[0])));
       if (m.path && m.path.length) {
         const pts = [pos, ...m.path];
@@ -33,10 +72,7 @@
       } else if (m.pos) pos = V.lerp(pos, m.pos, k);
       if (m.target && m.look !== 'ahead') target = V.lerp(target, m.target, k);
       if (m.fov) fov = C.lerp(fov, m.fov, k);
-      if (m.orbit) {                       // rotate pos about the target in the ground plane
-        const a = (m.orbit * Math.PI / 180) * k, dx = pos[0] - target[0], dz = pos[2] - target[2];
-        pos = [target[0] + dx * Math.cos(a) + dz * Math.sin(a), pos[1], target[2] - dx * Math.sin(a) + dz * Math.cos(a)];
-      }
+      if (m.orbit) pos = orbitAbout(pos, target, (m.orbit * Math.PI / 180) * k);   // rotate pos about the target
     }
     if (s.follow && follow) {
       const f = s.follow, dx = follow[0] * f, dz = follow[2] * f;
@@ -47,7 +83,31 @@
       const seed = s.seed || 5;
       pos = [pos[0] + s.shake * (C.fbm(seed, t * 0.6, 1) - 0.5), pos[1] + s.shake * (C.fbm(seed, t * 0.6, 2) - 0.5), pos[2]];
     }
-    return { pos, target, fov, roll, near: 0.05, far: 200 };
+    return { pos, target, fov, roll, near: 0.05, far: 200, focus, aperture };
+  };
+
+  // The focus of a camera at time t -> { dist (world units along the view axis), aperture } or null. Every value (a
+  // distance, a point [x, y, z], 'subject' = the point `subject`) is turned into a distance at this frame before the
+  // keys are interpolated, so a rack from the walking subject to a far point follows the subject.
+  T.focusOf = (cam, t, subject) => {
+    const raw = cam.focus;
+    if (raw == null) return null;
+    const f = V.norm(V.sub(cam.target, cam.pos));
+    const dist = (v) => {
+      if (fin(v)) return v;
+      if (vec3(v)) return V.dot(V.sub(v, cam.pos), f);
+      if (v === 'subject') {
+        if (subject) return V.dot(V.sub(subject, cam.pos), f);
+        T.warn("camera focus 'subject': the shot has no cast member to focus on");
+        return NaN;
+      }
+      T.warn(`camera focus ${JSON.stringify(v)}: not a distance, a point [x, y, z] or 'subject'`);
+      return NaN;
+    };
+    const d = C.keys.isTrack(raw) ? C.keys(C.keys.map(raw, dist), t, 'toon.camera.move.keys.focus') : dist(raw);
+    if (!fin(d)) return null;
+    const ap = fin(cam.aperture) ? cam.aperture : 6;
+    return { dist: Math.max(cam.near * 1.01, d), aperture: C.clamp(ap, 0, 32) };
   };
 
   // A point at share k (0..1) of a Catmull-Rom curve through pts (the ends are clamped), by equal spans.

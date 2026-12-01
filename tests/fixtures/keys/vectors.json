@@ -1,0 +1,916 @@
+{
+ "note": "COMPOSE.keys (tools/compose/keys.js) and tools/compose/keys.py: analytic values both must give (tests/js/keys.test.cjs, tests/test_compose_keys.py)",
+ "cases": [
+  {
+   "name": "linear mid",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 5,
+   "tol": 1e-12
+  },
+  {
+   "name": "linear quarter",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0.5,
+   "v": 2.5,
+   "tol": 1e-12
+  },
+  {
+   "name": "in at u=0.5",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "in"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 1.25,
+   "tol": 1e-12
+  },
+  {
+   "name": "out at u=0.5",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "out"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 8.75,
+   "tol": 1e-12
+  },
+  {
+   "name": "inOut at u=0.5",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "inOut"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 5,
+   "tol": 1e-12
+  },
+  {
+   "name": "inOut at u=0.25",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "inOut"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0.5,
+   "v": 0.625,
+   "tol": 1e-12
+  },
+  {
+   "name": "inout alias at u=0.25 (shot3d spelling)",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "inout"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0.5,
+   "v": 0.625,
+   "tol": 1e-12
+  },
+  {
+   "name": "default ease is inOut",
+   "track": [
+    {
+     "t": 0,
+     "v": 0
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0.5,
+   "v": 0.625,
+   "tol": 1e-12
+  },
+  {
+   "name": "sine at u=0.5",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "sine"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 5,
+   "tol": 1e-12
+  },
+  {
+   "name": "sine at u=1/3",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "sine"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0.6666666666666666,
+   "v": 2.5,
+   "tol": 1e-12
+  },
+  {
+   "name": "before the first key: first value",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": -3,
+   "v": 0,
+   "tol": 1e-12
+  },
+  {
+   "name": "after the last key: last value",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 9,
+   "v": 10,
+   "tol": 1e-12
+  },
+  {
+   "name": "hold just before the next key",
+   "track": [
+    {
+     "t": 0,
+     "v": 1,
+     "ease": "hold"
+    },
+    {
+     "t": 1,
+     "v": 3,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 5
+    }
+   ],
+   "t": 0.999999,
+   "v": 1,
+   "tol": 1e-12
+  },
+  {
+   "name": "hold at the next key: jumps (right-continuous)",
+   "track": [
+    {
+     "t": 0,
+     "v": 1,
+     "ease": "hold"
+    },
+    {
+     "t": 1,
+     "v": 3,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 5
+    }
+   ],
+   "t": 1,
+   "v": 3,
+   "tol": 1e-12
+  },
+  {
+   "name": "hold then linear",
+   "track": [
+    {
+     "t": 0,
+     "v": 1,
+     "ease": "hold"
+    },
+    {
+     "t": 1,
+     "v": 3,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 5
+    }
+   ],
+   "t": 1.5,
+   "v": 4,
+   "tol": 1e-12
+  },
+  {
+   "name": "hold at its own key",
+   "track": [
+    {
+     "t": 0,
+     "v": 1,
+     "ease": "hold"
+    },
+    {
+     "t": 1,
+     "v": 3,
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": 5
+    }
+   ],
+   "t": 0,
+   "v": 1,
+   "tol": 1e-12
+  },
+  {
+   "name": "css ease at u=0",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "ease"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0,
+   "v": 0,
+   "tol": 1e-12
+  },
+  {
+   "name": "css ease at u=1",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "ease"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 2,
+   "v": 10,
+   "tol": 1e-12
+  },
+  {
+   "name": "css ease at u=0.5",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "ease"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 8.02403387584857,
+   "tol": 1e-09
+  },
+  {
+   "name": "bezier string ends at u=0",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "bezier:[0.42,0,0.58,1]"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0,
+   "v": 0,
+   "tol": 1e-12
+  },
+  {
+   "name": "bezier string ends at u=1",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "bezier:[0.42,0,0.58,1]"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 2,
+   "v": 10,
+   "tol": 1e-12
+  },
+  {
+   "name": "ease-in-out is symmetric at u=0.5",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "ease-in-out"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 5,
+   "tol": 1e-09
+  },
+  {
+   "name": "bezier linear in x: y(0.5)",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "bezier:[0.3333333333333333,-0.4,0.6666666666666666,1.4]"
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1,
+   "v": 5,
+   "tol": 1e-09
+  },
+  {
+   "name": "bezier linear in x overshoots: y(0.8)",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": [
+      0.3333333333333333,
+      -0.4,
+      0.6666666666666666,
+      1.4
+     ]
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 1.6,
+   "v": 10.112,
+   "tol": 1e-09
+  },
+  {
+   "name": "bezier linear in x undershoots: y(0.1)",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": [
+      0.3333333333333333,
+      -0.4,
+      0.6666666666666666,
+      1.4
+     ]
+    },
+    {
+     "t": 2,
+     "v": 10
+    }
+   ],
+   "t": 0.2,
+   "v": -0.584,
+   "tol": 1e-09
+  },
+  {
+   "name": "spline hits key 0",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "spline"
+    },
+    {
+     "t": 1,
+     "v": 1,
+     "ease": "spline"
+    },
+    {
+     "t": 3,
+     "v": 3
+    }
+   ],
+   "t": 0,
+   "v": 0,
+   "tol": 1e-12
+  },
+  {
+   "name": "spline hits key 1",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "spline"
+    },
+    {
+     "t": 1,
+     "v": 1,
+     "ease": "spline"
+    },
+    {
+     "t": 3,
+     "v": 3
+    }
+   ],
+   "t": 1,
+   "v": 1,
+   "tol": 1e-12
+  },
+  {
+   "name": "spline hits the last key",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "spline"
+    },
+    {
+     "t": 1,
+     "v": 1,
+     "ease": "spline"
+    },
+    {
+     "t": 3,
+     "v": 3
+    }
+   ],
+   "t": 3,
+   "v": 3,
+   "tol": 1e-12
+  },
+  {
+   "name": "spline segment 0 at u=0.5 (flat start, slope 1 at key 1)",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "spline"
+    },
+    {
+     "t": 1,
+     "v": 1,
+     "ease": "spline"
+    },
+    {
+     "t": 3,
+     "v": 3
+    }
+   ],
+   "t": 0.5,
+   "v": 0.375,
+   "tol": 1e-12
+  },
+  {
+   "name": "spline segment 1 at u=0.5 (slope 1 at key 1, flat end)",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "spline"
+    },
+    {
+     "t": 1,
+     "v": 1,
+     "ease": "spline"
+    },
+    {
+     "t": 3,
+     "v": 3
+    }
+   ],
+   "t": 2,
+   "v": 2.25,
+   "tol": 1e-12
+  },
+  {
+   "name": "array values",
+   "track": [
+    {
+     "t": 0,
+     "v": [
+      0,
+      10,
+      -4
+     ],
+     "ease": "linear"
+    },
+    {
+     "t": 2,
+     "v": [
+      4,
+      30,
+      0
+     ]
+    }
+   ],
+   "t": 1,
+   "v": [
+    2,
+    20,
+    -2
+   ],
+   "tol": 1e-12
+  },
+  {
+   "name": "array values, fractional t = 1/48",
+   "track": [
+    {
+     "t": 0,
+     "v": [
+      0,
+      48
+     ],
+     "ease": "linear"
+    },
+    {
+     "t": 1,
+     "v": [
+      48,
+      0
+     ]
+    }
+   ],
+   "t": 0.020833333333333332,
+   "v": [
+    1,
+    47
+   ],
+   "tol": 1e-12
+  },
+  {
+   "name": "fractional t = 1/96 (motion-blur sub-sample)",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "linear"
+    },
+    {
+     "t": 1,
+     "v": 96
+    }
+   ],
+   "t": 0.010416666666666666,
+   "v": 1,
+   "tol": 1e-12
+  },
+  {
+   "name": "fractional t inside a frame on the in ease",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "in"
+    },
+    {
+     "t": 1,
+     "v": 1
+    }
+   ],
+   "t": 0.5104166666666666,
+   "v": 0.13297639069733794,
+   "tol": 1e-12
+  },
+  {
+   "name": "one key: constant",
+   "track": [
+    {
+     "t": 4,
+     "v": 2.5
+    }
+   ],
+   "t": 0,
+   "v": 2.5,
+   "tol": 1e-12
+  },
+  {
+   "name": "object of channels",
+   "track": {
+    "zoom": [
+     {
+      "t": 0,
+      "v": 1,
+      "ease": "linear"
+     },
+     {
+      "t": 4,
+      "v": 1.2
+     }
+    ],
+    "pan": [
+     {
+      "t": 0,
+      "v": [
+       0,
+       0
+      ],
+      "ease": "hold"
+     },
+     {
+      "t": 2,
+      "v": [
+       30,
+       -10
+      ]
+     }
+    ]
+   },
+   "t": 3,
+   "v": {
+    "zoom": 1.15,
+    "pan": [
+     30,
+     -10
+    ]
+   },
+   "tol": 1e-12
+  }
+ ],
+ "check": [
+  {
+   "name": "not a list",
+   "track": {
+    "t": 0
+   },
+   "problems": [
+    "not a list of keys"
+   ]
+  },
+  {
+   "name": "empty",
+   "track": [],
+   "problems": [
+    "no keys"
+   ]
+  },
+  {
+   "name": "NaN-like value",
+   "track": [
+    {
+     "t": 0,
+     "v": "x"
+    },
+    {
+     "t": 1,
+     "v": 1
+    }
+   ],
+   "problems": [
+    "key 0: v "
+   ]
+  },
+  {
+   "name": "times not increasing",
+   "track": [
+    {
+     "t": 1,
+     "v": 0
+    },
+    {
+     "t": 1,
+     "v": 1
+    }
+   ],
+   "problems": [
+    "key 1: t=1 does not come after t=1"
+   ]
+  },
+  {
+   "name": "unknown ease",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "bouncy"
+    },
+    {
+     "t": 1,
+     "v": 1
+    }
+   ],
+   "problems": [
+    "key 0: unknown ease"
+   ]
+  },
+  {
+   "name": "bad bezier x",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "bezier:[1.5,0,0.5,1]"
+    },
+    {
+     "t": 1,
+     "v": 1
+    }
+   ],
+   "problems": [
+    "key 0: unknown ease"
+   ]
+  },
+  {
+   "name": "mixed kinds",
+   "track": [
+    {
+     "t": 0,
+     "v": 0
+    },
+    {
+     "t": 1,
+     "v": [
+      1,
+      2
+     ]
+    }
+   ],
+   "problems": [
+    "key 1: v"
+   ]
+  },
+  {
+   "name": "unknown field",
+   "track": [
+    {
+     "t": 0,
+     "v": 0,
+     "value": 3
+    }
+   ],
+   "problems": [
+    "key 0: unknown field \"value\""
+   ]
+  },
+  {
+   "name": "outside the shot window",
+   "track": [
+    {
+     "t": 4.5,
+     "v": 1
+    },
+    {
+     "t": 9.2,
+     "v": 1.1
+    }
+   ],
+   "from": 4.5,
+   "to": 9.0,
+   "problems": [
+    "key t=9.2 is outside"
+   ]
+  },
+  {
+   "name": "in film time",
+   "track": [
+    {
+     "t": 4.5,
+     "v": 1
+    },
+    {
+     "t": 9.0,
+     "v": 1.1
+    }
+   ],
+   "from": 4.5,
+   "to": 9.0,
+   "problems": []
+  },
+  {
+   "name": "in shot time",
+   "track": [
+    {
+     "t": 0,
+     "v": 1
+    },
+    {
+     "t": 4.5,
+     "v": 1.1
+    }
+   ],
+   "from": 4.5,
+   "to": 9.0,
+   "problems": []
+  },
+  {
+   "name": "film and shot time mixed",
+   "track": [
+    {
+     "t": 0,
+     "v": 1
+    },
+    {
+     "t": 6,
+     "v": 1.1
+    }
+   ],
+   "from": 4.5,
+   "to": 9.0,
+   "problems": [
+    "film time"
+   ]
+  },
+  {
+   "name": "inout and hold are known (shot3d camera.dof vocabulary)",
+   "track": [
+    {
+     "t": 0,
+     "v": 2,
+     "ease": "inout"
+    },
+    {
+     "t": 1,
+     "v": 5,
+     "ease": "hold"
+    },
+    {
+     "t": 2,
+     "v": 3
+    }
+   ],
+   "problems": []
+  }
+ ]
+}

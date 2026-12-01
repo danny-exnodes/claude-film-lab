@@ -69,7 +69,8 @@ Cách làm:
 Phương pháp dựng (đọc `method` trong `EPISODE.md`; skill `film-script` mục 4a):
 - `method: blender`: `camera` ∈ `static, push-in, pull-out, pan, tilt, orbit, dolly, crane, track` (đúng tên
   `camera.move` của `shots3d/s<NN>.json`: `pan`/`tilt` không có hướng `-left`/`-up`, không có `drift`/`handheld`); máy 3D thật nên rack
-  focus, pull-back, crane đều làm được (ghi tiêu cự, độ sâu trường ảnh mong muốn trong `action`).
+  focus, pull-back, crane đều làm được (ghi tiêu cự, f-stop và điểm lấy nét – asset hay xương, vd. `ho-giao.head` –
+  trong `action`; rack focus = các mốc `camera.dof.keys` `{t, focus, ease}` của `shot3d.json`, chuyển nét ≥ 1 s).
 - `method: code`: `camera` ∈ danh sách của `layers` (dưới) thêm `orbit, dolly, crane, track` (và các chuyển động máy
   toon của `motions.json`; không có `pan`, `tilt` trần); rack focus chỉ khi style có làm mờ theo độ sâu, không thì đổi
   thành cắt.

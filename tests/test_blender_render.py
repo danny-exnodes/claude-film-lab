@@ -253,5 +253,70 @@ class TestBlenderRender(helpers.TmpDirCase, unittest.TestCase):
         print(f"\n  real mesh-prep: {rep['prep']['blender']['retopo']} {rep['prep']['blender']['seconds']}")
 
 
+MAKE_SCENE = textwrap.dedent('''
+    import bpy, sys
+    out = sys.argv[sys.argv.index("--") + 1]
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o, do_unlink=True)
+    sc = bpy.context.scene
+    w = bpy.data.worlds.new("SfWorld")
+    w.use_nodes = True
+    sc.world = w
+    sun = bpy.data.objects.new("SfSun", bpy.data.lights.new("SfSun", "SUN"))
+    sc.collection.objects.link(sun)
+    cam = bpy.data.objects.new("CamA", bpy.data.cameras.new("CamA"))
+    cam.location = (0, -9, 2)
+    sc.collection.objects.link(cam)
+    sc.render.engine = "BLENDER_EEVEE"
+    sc.eevee.taa_render_samples = 7
+    sc.frame_start, sc.frame_end = 10, 40
+    bpy.ops.wm.save_as_mainfile(filepath=out)
+''')
+
+
+@unittest.skipUnless(BLENDER, f"Blender not found ({_WHY})")
+class TestSceneModeBlender(helpers.TmpDirCase, unittest.TestCase):
+    """Issue #95: `blender -b --factory-startup FILE.blend -P scene.py -- ... --scene-mode` keeps the .blend's world and
+    sun, adds the shot's assets and uses its camera. Background, --pose-only: nothing is rendered (no GPU work)."""
+
+    def setUp(self):
+        super().setUp()
+        self.blend = self.tmp / "sf.blend"
+        script = self.tmp / "make_scene.py"
+        script.write_text(MAKE_SCENE, encoding="utf-8")
+        r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(script), "--",
+                            str(self.blend)], capture_output=True, text=True, timeout=120, encoding="utf-8",
+                           errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        self.spec = self.tmp / "s21.json"
+        shot = dict(SHOT, assets=[{"id": "giot", "src": "preset:giot", "at": [0, 0, 0]}])
+        self.spec.write_text(json.dumps(shot), encoding="utf-8")
+
+    def pose(self, scene, name):
+        out = self.tmp / name
+        cmd = bl.command(BLENDER, str(self.spec), str(out), ["--pose-only", "--keep-engine", "--engine", "eevee"],
+                         scene=scene)
+        self.assertEqual(cmd[3], str(self.blend.resolve()))
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+        self.assertIn("film-blender: scene built", r.stdout)
+        self.assertFalse((out / "beauty").exists(), "pose-only renders nothing")
+        return json.loads((out / "pose.json").read_text(encoding="utf-8"))
+
+    def test_scene_mode_keeps_world_and_sun_and_uses_the_named_camera(self):
+        p = self.pose(f"{self.blend}#CamA", "a")
+        self.assertEqual(p["version"], 1)
+        self.assertEqual(p["world"], "SfWorld")
+        self.assertIn("SfSun", p["objects"])
+        self.assertIn("giot", p["objects"])
+        self.assertEqual(p["camera"], "CamA")
+        self.assertEqual(p["scene"]["camera"], "CamA")
+        self.assertTrue(p["scene"]["file"].endswith("sf.blend"))
+        self.assertNotIn("film_camera", p["objects"])
+        p = self.pose(str(self.blend), "b")                            # no #Camera: the shot3d camera
+        self.assertEqual((p["camera"], p["world"]), ("film_camera", "SfWorld"))
+        self.assertIn("CamA", p["objects"])
+
+
 if __name__ == "__main__":
     unittest.main()

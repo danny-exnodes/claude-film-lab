@@ -3,7 +3,7 @@
 // 2-4 images side by side, mark images as chosen. Live: new images appear as their step events arrive; the job's
 // progress shows image k/N and sampler step i/n. Chosen marks stay in this browser (the public page is read-only);
 // "Tải danh sách chọn" downloads them as JSON for the director/agent. No three.js.
-import { h, chip, bar, api, mediaUrl, fmtDur, store } from './lib.js';
+import { h, chip, bar, api, mediaUrl, dlLink, fmtDur, store } from './lib.js';
 import { loadTags, tagChips } from './tags.js';
 
 const ACTIVE = new Set(['queued', 'building', 'rendering']);
@@ -68,6 +68,7 @@ export default async function mount(root, [id], live, alive = () => true) {
   const btnOnly = h('button', { type: 'button', text: '★ Chỉ ảnh được chọn', onclick: () => { onlyChosen = !onlyChosen; paintGrid(); } });
   const btnClear = h('button', { type: 'button', text: 'Bỏ chọn so sánh', onclick: () => { compare.clear(); paintGrid(); } });
   const btnExport = h('button', { type: 'button', text: '⤓ Tải danh sách chọn', onclick: exportChosen });
+  const btnFiles = h('a', { class: 'btn', text: '⤓ Tệp / zip' });
   const grid = h('div', { class: 'gallery' });
   const empty = h('p', { class: 'empty' });
   const box = h('div', { class: 'lightbox', hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Ảnh lớn' });
@@ -76,7 +77,7 @@ export default async function mount(root, [id], live, alive = () => true) {
     h('div', { class: 'bp-head' }, h('a', { href: '#/', text: '← Bảng' }), h('h1', { text: build.name || build.title }),
       headChip, headBar, chips, h('span', { class: 'grow' }), elapsed),
     prog,
-    h('div', { class: 'gtools' }, count, btnCompare, btnClear, btnOnly, btnExport),
+    h('div', { class: 'gtools' }, count, btnCompare, btnClear, btnOnly, btnExport, btnFiles),
     grid, empty, box, cmp));
 
   function shownSteps() { return onlyChosen ? steps.filter((s) => chosen.has(s.image)) : steps; }
@@ -118,6 +119,7 @@ export default async function mount(root, [id], live, alive = () => true) {
     btnClear.disabled = !compare.size;
     btnOnly.classList.toggle('on', onlyChosen);
     btnExport.disabled = !chosen.size;
+    btnFiles.href = `#/files/${encodeURIComponent(id)}`;
     count.textContent = `${steps.length} ảnh · ${chosen.size} được chọn`;
   }
 
@@ -180,7 +182,9 @@ export default async function mount(root, [id], live, alive = () => true) {
         h('button', { type: 'button', text: '←', 'aria-label': 'Ảnh trước', disabled: i <= 0, onclick: () => showLarge(i - 1) }),
         h('button', { type: 'button', text: '→', 'aria-label': 'Ảnh sau', disabled: i >= steps.length - 1, onclick: () => showLarge(i + 1) }),
         h('button', { type: 'button', class: on ? 'on' : '', text: on ? '★ Được chọn' : '☆ Chọn', onclick: () => toggleChosen(s) }),
-        h('a', { class: 'btn', href: mediaUrl(s.image), target: '_blank', rel: 'noopener', text: 'Mở file ↗' }),
+        h('a', { class: 'btn', href: mediaUrl(s.original || s.image), target: '_blank', rel: 'noopener', text: 'Mở file ↗' }),
+        dlLink(s.image, '⤓ Tải ảnh'),
+        s.original && s.original !== s.image ? dlLink(s.original, '⤓ Bản gốc') : null,
         h('span', { class: 'grow' }), h('button', { type: 'button', text: '✕', 'aria-label': 'Đóng', onclick: close })),
       h('div', { class: 'lbbody' }, h('img', { src: mediaUrl(s.image), alt: s.label }), metaList(s)));
     box.hidden = false;

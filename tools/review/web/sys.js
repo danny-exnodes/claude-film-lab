@@ -152,10 +152,16 @@ export function systemPanels(live) {
   // Who holds the GPU lock (tools/gpu_run.py, read by monitor.py from out/_gpu/gpu.owner; free when absent).
   function paintOwner() {
     const o = latest && latest.gpu_owner;
-    const since = o && o.since ? Date.now() / 1000 + skew - o.since : null;
+    const now = Date.now() / 1000 + skew;
+    const since = o && o.since ? now - o.since : null;
+    // Jobs waiting in gpu_run's FIFO queue (#90): one label per job and how long it has waited, never a command line.
+    const queue = (latest && Array.isArray(latest.gpu_queue)) ? latest.gpu_queue : [];
+    const waiting = queue.length ? [h('span', { class: 'muted', text: ' · Chờ GPU:' }),
+      ...queue.map((q, i) => h('span', { class: 'pill', title: `Hàng chờ GPU, thứ ${i + 1}`,
+        text: q.since ? `${i + 1}. ${q.label} · ${fmtDur(now - q.since)}` : `${i + 1}. ${q.label}` }))] : [];
     owner.replaceChildren(h('span', { class: 'muted', text: 'Giữ GPU:' }),
       o ? h('span', { class: 'pill gpu', title: 'Khoá GPU (gpu_run)', text: o.label }) : h('span', { class: 'muted', text: latest ? 'rảnh' : '–' }),
-      since != null ? h('span', { class: 'muted mono', text: `${fmtDur(since)}` }) : null);
+      since != null ? h('span', { class: 'muted mono', text: `${fmtDur(since)}` }) : null, ...waiting);
   }
 
   function paintCharts() {
@@ -172,7 +178,8 @@ export function systemPanels(live) {
     const a = lastT ? Date.now() / 1000 + skew - lastT : null;
     const off = a == null || a > STALE;
     machine.classList.toggle('offline', off);
-    age.textContent = a == null ? 'chưa có số liệu (monitor.py chưa chạy)' : off ? `mất tín hiệu ${fmtDur(a)}` : 'trực tiếp';
+    age.textContent = a == null ? 'monitor.py chưa chạy: review.py up hoặc review.py monitor'
+      : off ? `mất tín hiệu ${fmtDur(a)} (monitor.py dừng? review.py monitor --restart)` : 'trực tiếp';
     age.className = 'age ' + (off ? 'off' : 'ok');
     comfyCard.classList.toggle('offline', !comfyAt || Date.now() / 1000 + skew - comfyAt > STALE);
   }
@@ -216,7 +223,7 @@ export function systemPanels(live) {
     if (!c) {
       cChip.className = 'chip s-queued'; cChip.textContent = 'chưa rõ';
       cQueue.textContent = '';
-      cBody.replaceChildren(h('p', { class: 'muted', text: 'Chưa có số liệu (monitor.py chưa chạy).' }));
+      cBody.replaceChildren(h('p', { class: 'muted', text: 'Chưa có số liệu: monitor.py chưa chạy (review.py up hoặc review.py monitor).' }));
       cHist.replaceChildren();
       return;
     }

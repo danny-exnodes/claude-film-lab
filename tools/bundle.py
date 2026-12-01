@@ -18,17 +18,32 @@ uses; render.json; keys: first.png, last.png, keyframes.json). The PNG frame fol
 mask/: ~3 MB a 1080p frame, hundreds of MB a shot) stay out: the compositor uses beauty.mp4, and the frames are
 rendered again from shots3d/s03.json. A folder without beauty.mp4 (render --no-mp4) brings its beauty/ frames, its
 only picture; --with-frames brings every frame folder. --with-turntables adds renders3d/turntable-<asset>[_v<NN>]/
-(the G2 model review; put it in the bundle of the G2 sample shot).
+and the motion tests renders3d/motion-<asset>[_v<NN>]/ (the G2 model review; put it in the bundle of the G2 sample shot).
 Without --episode-dir the episode text folder is looked up in the project working copy
 projects/<project>/<ep<NN>|q<NN>-t<NN>>-*/ (git-ignored, pulled from Drive), then in the legacy series/<project>/.
 The zip goes to Drive ClaudeFilmLab/<ProjectName>/04_SanXuat/<episode folder>/<YYYY-MM-DD>/ (docs/CONVENTIONS.md §11).
 Prints the path, size and the Drive connector file reference `sha256:<hex>:<absolute path>`.
+
+  python3 tools/bundle.py out/<project> --asset <slug> [--assets-md projects/<project>/<episode folder>/ASSETS.md] [--with-wip]
+
+--asset: an approved 3D model as one zip (issue #85). The row of <slug> in ASSETS.md (projects/<project>/*/ASSETS.md or
+projects/<project>/ASSETS.md; several rows: name the file with --assets-md) must have a DUYỆT that is not struck through
+(`~~DUYỆT ...~~ RÚT LẠI` is withdrawn: exit 2). The approved files are the backtick names with a file extension from that
+DUYỆT to the next ` · ` (a bare name sits next to the first full path: `huy_v3_1_lod.blend` beside
+`out/<p>/characters/huy/huy_v3_1.blend`; `file.blend#Collection` counts as file.blend). Added: the top-level files of
+out/<project>/*/renders3d/turntable-<slug>[_...]/ and motion-<slug>[_...]/ (stills, mp4, render.json; no frame folders),
+projects/<project>/characters|locations/<slug>/NOTES.md, and with --with-wip the asset's wip/ folder. Written with
+tools/packs.py to out/<project>/_packs/asset-<slug>_<version>.zip (version from the DUYỆT text, v3.1 -> v3-1, else its
+date; members keep their path from the repo root; _pack.json manifest), Drive folder 02_KinhThu/NhanVat/<slug> (or
+BoiCanh/<slug> for a location). drive_sync.py plan lists the zip as one upload and its files no longer one by one.
+Exit 2: no row, no approval, approved files missing.
 """
 import argparse, csv, datetime, glob, hashlib, io, json, os, re, shutil, sys, zipfile
 
 LAB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(LAB, "tools"))
 import episode_id  # noqa: E402
+from textio import utf8_stdio  # noqa: E402  (cp1252 consoles, #103)
 STORED = {".png", ".jpg", ".jpeg", ".mp4", ".webp", ".zip"}   # already compressed
 
 
@@ -224,11 +239,160 @@ def bundle(media, shot, series_dir=None, today=None, with_film=False, with_turnt
     return out, files, notes, series_dir
 
 
+# --- approved asset pack (--asset, #85) --------------------------------------------------------------------------
+
+class AssetError(Exception):
+    """Refused (exit 2): no ASSETS.md row, no approval line, approved files missing..."""
+
+
+RE_STRIKE = re.compile(r"~~.*?~~", re.S)
+RE_TICK = re.compile(r"`([^`]+)`")
+RE_FILE_EXT = re.compile(r"\.[A-Za-z0-9]{1,6}$")
+RE_VER = re.compile(r"\bv(\d+(?:[._]\d+)*)\b")
+RE_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+APPROVED = "DUYỆT"
+
+
+def assets_md_files(lab, project, given=None):
+    if given:
+        if not os.path.isfile(given):
+            raise AssetError(f"--assets-md {given}: file not found")
+        return [given]
+    base = os.path.join(lab, "projects", project)
+    return sorted(glob.glob(os.path.join(glob.escape(base), "*", "ASSETS.md"))) + \
+        ([os.path.join(base, "ASSETS.md")] if os.path.isfile(os.path.join(base, "ASSETS.md")) else [])
+
+
+def asset_row(files, slug):
+    """(ASSETS.md path, row cells) of the row whose first cell is the slug; AssetError when none or several."""
+    hits = []
+    for path in files:
+        with open(path, encoding="utf-8-sig") as f:
+            for n, line in enumerate(f, 1):
+                if not line.lstrip().startswith("|"):
+                    continue
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if cells and cells[0].strip("`* ") == slug:
+                    hits.append((path, n, cells))
+    if not hits:
+        raise AssetError(f"{slug}: no row in {', '.join(files) or 'any projects/<project>/*/ASSETS.md'}")
+    if len(hits) > 1:
+        raise AssetError(f"{slug}: several rows ({', '.join(f'{p}:{n}' for p, n, _ in hits)}): name the file with "
+                         "--assets-md")
+    return hits[0][0], hits[0][2]
+
+
+def approved_files(cells, slug):
+    """(version label, [file tokens]) of the approval of an ASSETS.md row: the first DUYỆT not struck through
+    (~~DUYỆT ...~~ RÚT LẠI = withdrawn), the backtick tokens with a file extension from there to the next ' · ' or the
+    end of the cell. Bare names are resolved later against the folder of the first full path."""
+    for cell in cells[1:]:
+        text = RE_STRIKE.sub("", cell)
+        i = text.find(APPROVED)
+        if i < 0:
+            continue
+        seg = text[i:]
+        cut = seg.find(" · ")
+        seg = seg[:cut] if cut >= 0 else seg
+        head = seg.split("`", 1)[0]
+        ver = RE_VER.search(head)
+        day = RE_DAY.search(head)
+        label = ("v" + re.sub(r"[._]", "-", ver.group(1))) if ver else (day.group(0) if day else "approved")
+        toks = []
+        for t in RE_TICK.findall(seg):
+            t = t.split("#", 1)[0].strip()
+            if RE_FILE_EXT.search(t) and " " not in t:
+                toks.append(t)
+        if not toks:
+            raise AssetError(f"{slug}: the {APPROVED} line names no file in backticks")
+        return label, toks
+    raise AssetError(f"{slug}: no approval line in ASSETS.md (a {APPROVED} that is not struck through)")
+
+
+def resolve_files(lab, toks):
+    full = [t for t in toks if "/" in t]
+    base = os.path.dirname(full[0]) if full else None
+    out = []
+    for t in toks:
+        rel = t if "/" in t else (f"{base}/{t}" if base else t)
+        out.append((t, os.path.normpath(os.path.join(lab, rel))))
+    return out
+
+
+def asset_render_dirs(out_project, slug):
+    """renders3d/turntable-<slug>[_...]/ and renders3d/motion-<slug>[_...]/ folders of every media folder (the G2 model
+    review and the motion tests)."""
+    pat = re.compile(rf"^(?:turntable|motion)-{re.escape(slug)}(?:_.*)?$")
+    found = []
+    for d in sorted(glob.glob(os.path.join(glob.escape(out_project), "*", RENDER3D, "*"))):
+        if os.path.isdir(d) and pat.match(os.path.basename(d)):
+            found.append(d)
+    return found
+
+
+def asset_bundle(out_project, slug, assets_md=None, with_wip=False):
+    """Write out/<project>/_packs/asset-<slug>_<version>.zip (tools/packs.py, kind asset). -> (zip, manifest, notes)."""
+    import packs as packmod
+    out_project = os.path.abspath(out_project)
+    project = os.path.basename(out_project)
+    lab = os.path.dirname(os.path.dirname(out_project))
+    if os.path.basename(os.path.dirname(out_project)) != "out" or not re.match(r"^[a-z0-9][a-z0-9-]*$", slug):
+        raise AssetError(f"--asset needs out/<project> as the media folder and a slug (got {out_project}, {slug!r})")
+    md, cells = asset_row(assets_md_files(lab, project, assets_md), slug)
+    label, toks = approved_files(cells, slug)
+    files = resolve_files(lab, toks)
+    missing = [t for t, full in files if not os.path.isfile(full)]
+    if missing:
+        raise AssetError(f"{slug}: approved file(s) missing: {', '.join(missing)}")
+    key = lambda full: os.path.relpath(full, lab).replace(os.sep, "/")
+    outside = [t for t, full in files if not key(full).startswith((f"out/{project}/", f"projects/{project}/"))]
+    if outside:
+        raise AssetError(f"{slug}: approved file(s) outside out/{project}/ and projects/{project}/: {', '.join(outside)}")
+    members = {key(full): full for _, full in files}
+    notes = [f"{len(members)} approved file(s) ({label}, {os.path.relpath(md)})"]
+    for d in asset_render_dirs(out_project, slug):
+        tops = [os.path.join(d, n) for n in sorted(os.listdir(d))
+                if os.path.isfile(os.path.join(d, n)) and not n.startswith(".")]
+        members.update({key(f): f for f in tops})
+        notes.append(f"{os.path.basename(d)}/ ({len(tops)} file(s))")
+    kinds = {k.split("/")[2] for k in members if k.startswith(f"out/{project}/")} & {"characters", "locations"}
+    kind = "locations" if kinds == {"locations"} else "characters"
+    for k in ("characters", "locations"):
+        note = os.path.join(lab, "projects", project, k, slug, "NOTES.md")
+        if os.path.isfile(note):
+            members[key(note)] = note
+            notes.append(f"{k}/{slug}/NOTES.md")
+            kind = k
+    if with_wip:
+        wip = os.path.join(out_project, kind, slug, "wip")
+        n = 0
+        for root, dirs, names in os.walk(wip):
+            dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+            for nm in sorted(names):
+                if not nm.startswith("."):
+                    members[key(os.path.join(root, nm))] = os.path.join(root, nm)
+                    n += 1
+        notes.append(f"wip/ ({n} file(s))")
+    drive = f"02_KinhThu/{'BoiCanh' if kind == 'locations' else 'NhanVat'}/{slug}"
+    zpath = os.path.join(packmod.pack_dir(lab, project), f"asset-{slug}_{label}.zip")
+    man = packmod.write_pack(zpath, [(k, full, k) for k, full in members.items()],
+                             {"kind": "asset", "source": None, "asset": slug, "approved": label, "drive_folder": drive,
+                              "assets_md": key(os.path.abspath(md)), "ignored": 0})
+    return zpath, man, notes
+
+
 def main(argv=None):
+    utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
-    p.add_argument("media", help="out/<project>/<id> (ep<NN> or q<NN>t<NN>)")
-    p.add_argument("--shot", required=True, help="shot id, e.g. s03")
+    p.add_argument("media", help="out/<project>/<id> (ep<NN> or q<NN>t<NN>); with --asset: out/<project>")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--shot", help="shot id, e.g. s03")
+    what.add_argument("--asset", metavar="SLUG", help="approved model: pack the files of its DUYỆT line in ASSETS.md "
+                                                      "+ turntable/motion renders + NOTES.md into out/<project>/_packs/")
+    p.add_argument("--assets-md", default=None,
+                   help="--asset: the ASSETS.md to read (default: projects/<project>/*/ASSETS.md and projects/<project>/ASSETS.md)")
+    p.add_argument("--with-wip", action="store_true", help="--asset: also the wip/ folder of the asset")
     p.add_argument("--episode-dir", "--series-dir", dest="series_dir", default=None,
                    help="projects/<project>/<episode folder> (prompts.csv, anchors.json); default: looked up")
     p.add_argument("--with-film", action="store_true",
@@ -239,6 +403,19 @@ def main(argv=None):
                    help="method blender: also include the PNG frame folders of the renders (beauty/, depth/, normal/, "
                         "line/, mask/); large, normally rendered again instead")
     a = p.parse_args(argv)
+    if a.asset:
+        try:
+            out, man, notes = asset_bundle(a.media, a.asset, a.assets_md, a.with_wip)
+        except AssetError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        size = os.path.getsize(out)
+        print(f"asset  {out}")
+        print(f"files  {len(man['files'])}: " + ", ".join(notes))
+        print(f"folder {man['drive_folder']} (drive_sync.py plan lists it as one upload)")
+        print(f"size   {size} bytes ({size / 1e6:.2f} MB)")
+        print(f"drive  sha256:{sha256(out)}:{out}")
+        return 0
     out, files, notes, sdir = bundle(a.media, a.shot, a.series_dir, with_film=a.with_film,
                                      with_turntables=a.with_turntables, with_frames=a.with_frames)
     size = os.path.getsize(out)

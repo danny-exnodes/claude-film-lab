@@ -64,6 +64,12 @@
     const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
     return t;
   };
+  // Render the scene and put it on the film's canvas; with a focus (fs.focus) through the depth-of-field pass.
+  L3.present = (r, scene, cam, fs, g) => {
+    if (fs.focus && T.dof && T.THREE) T.dof.render(T.THREE, r, scene, cam, fs);
+    else r.render(scene, cam);
+    g.drawImage(r.domElement, 0, 0, fs.W, fs.H);
+  };
   const camera3 = (THREE, fs) => {
     const cam = new THREE.PerspectiveCamera(fs.P.cam.fov, fs.W / fs.H, 0.05, 400);
     cam.position.set(...fs.P.cam.pos);
@@ -309,8 +315,7 @@
       for (const m of S.props.moving) m.position.x = m.userData.x0 + fs.t * m.userData.drift;
       const follow = fs.chars[0] ? fs.chars[0].J.rootPos : fs.beasts && fs.beasts[0] ? fs.beasts[0].J.rootPos : [0, 0, 0];
       S.key3.position.set(follow[0] - 4, 7, follow[2] + 5); S.key3.target.position.set(follow[0], 0, follow[2]);
-      r.render(S.scene, camera3(THREE, fs));
-      g.drawImage(r.domElement, 0, 0, fs.W, fs.H);
+      L3.present(r, S.scene, camera3(THREE, fs), fs, g);
     };
   }
   L3['clay-3d'] = solid('clay-3d');
@@ -447,8 +452,7 @@
     const follow = fs.chars[0] ? fs.chars[0].J.rootPos : [0, 0, 0];
     S.lamp.target.position.set(follow[0], 0.6, follow[2] - 2);
     const r = renderer(THREE, fs.W, fs.H, THREE.PCFSoftShadowMap);
-    r.render(S.scene, camera3(THREE, fs));
-    g.drawImage(r.domElement, 0, 0, fs.W, fs.H);
+    L3.present(r, S.scene, camera3(THREE, fs), fs, g);
     // a soft vignette from the lamp
     const vg = g.createRadialGradient(fs.W / 2, fs.H / 2, fs.H * 0.4, fs.W / 2, fs.H / 2, fs.H);
     vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(40,25,10,0.35)');
@@ -714,11 +718,11 @@
     S.key3.position.set(follow[0] - 5, 8, follow[2] + 3); S.key3.target.position.set(follow[0], 0, follow[2]);
     if (S.lantern) S.lantern.position.set(follow[0] + 0.35, 0.75, follow[2] + 0.25);
     const r = renderer(THREE, fs.W, fs.H, THREE.PCFSoftShadowMap);
-    r.render(S.scene, camera3(THREE, fs));
-    g.drawImage(r.domElement, 0, 0, fs.W, fs.H);
-    // tilt-shift: two blurred copies faded in above and below the focus line
+    L3.present(r, S.scene, camera3(THREE, fs), fs, g);
+    // tilt-shift: two blurred copies faded in above and below the focus line (not with a camera focus: the real
+    // depth of field replaces it)
     const ts = o.tiltShift == null ? 1 : o.tiltShift;
-    if (ts > 0) {
+    if (ts > 0 && !fs.focus) {
       const fy = o.focusY != null ? o.focusY * fs.H : (fs.chars[0] ? fs.P(fs.chars[0].J.center)[1] : fs.H * 0.55);
       const band = fs.H * (o.focusBand || 0.13);
       cache.ts = cache.ts && cache.ts.width === fs.W && cache.ts.height === fs.H ? cache.ts

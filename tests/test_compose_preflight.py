@@ -145,6 +145,90 @@ class TestPreflight(TmpDirCase, unittest.TestCase):
         r = run(self.film, "--preflight", "--init")
         self.assertEqual(r.returncode, 2)
         self.assertIn("--preflight runs alone", r.stderr)
+        r = run(self.film, "--preflight", "--section", SAMPLES / "plates-keys-section.js")
+        self.assertEqual(r.returncode, 2)
+
+
+SAMPLES = REPO / ".claude" / "skills" / "film-compose-shot" / "templates"
+
+
+@unittest.skipUnless(NODE, "node is not installed (the preflight runs the film's code under node)")
+class TestPreflightKeys(TmpDirCase, unittest.TestCase):
+    """The keyed-camera samples (#92) and the method: code preflight."""
+
+    def plates_film(self):
+        ep = self.tmp / "out" / "p" / "ep00"
+        (ep / "film" / "demo").mkdir(parents=True)
+        (ep / "plates").mkdir()
+        for name, (size, mode) in SIZES.items():
+            Image.new(mode, size).save(ep / "plates" / name)
+        anchors = self.tmp / "anchors.json"
+        anchors.write_text(json.dumps(DEMO.ANCHORS), encoding="utf-8")
+        film = ep / "film" / "demo" / "film.html"
+        shutil.copy(FIX / "cinecode" / "film.html", film)
+        r = run(film, "--init", "--section", SAMPLES / "plates-keys-section.js", "--anchors", anchors)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("plates-keys-section.js in place of the example scenes", r.stdout)
+        return film
+
+    def toon_film(self, section=None):
+        film = self.tmp / ("toon-" + (section or "template")) / "film.html"
+        film.parent.mkdir(parents=True)
+        shutil.copy(FIX / "cinecode" / "film.html", film)
+        r = run(film, "--init", "--toon", *(["--section", SAMPLES / section] if section else []))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return film
+
+    def preflight(self, film, code):
+        before = film.read_bytes()
+        r = run(film, "--preflight")
+        self.assertEqual(film.read_bytes(), before, "the preflight writes nothing")
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout
+
+    def edit(self, film, *pairs):
+        """Edits inside the FILM section only (the kit block above it has look names too)."""
+        html = film.read_text(encoding="utf-8")
+        i = html.index("// ============================== FILM")
+        head, body = html[:i], html[i:]
+        for old, new in pairs:
+            self.assertIn(old, body)
+            body = body.replace(old, new, 1)
+        film.write_text(head + body, encoding="utf-8")
+
+    def test_the_plates_keys_sample_is_clean(self):
+        out = self.preflight(self.plates_film(), 0)
+        self.assertIn("preflight: 0 error(s), 0 warning(s); 4 plate(s), 1 shot(s), 96 frame(s) drawn at 12 fps", out)
+
+    def test_a_key_outside_the_shot_an_unknown_ease_and_nan_are_errors(self):
+        film = self.plates_film()
+        self.edit(film, ("{ t: 8, v: 1.1 }]", "{ t: 9.5, v: 1.1 }]"),
+                  ("ease: 'bezier:[0.35,0,0.15,1]'", "ease: 'bezzier'"),
+                  ("{ t: 8, v: [-36, -10] }", "{ t: 8, v: [-36, NaN] }"))
+        out = self.preflight(film, 1)
+        self.assertRegex(out, r"(?m)^ERROR keys camera\.keys\.zoom: key t=9\.5 is outside shot s01 \[0, 8\] \(film time\)")
+        self.assertRegex(out, r'(?m)^ERROR keys camera\.keys\.pan: key 0: unknown ease "bezzier"')
+        self.assertRegex(out, r"(?m)^ERROR keys camera\.keys\.pan: key 1: v \[2 values\] is not a finite number")
+
+    def test_the_toon_template_and_the_toon_keys_sample_are_clean(self):
+        for section in (None, "toon-keys-section.js"):
+            with self.subTest(section=section):
+                out = self.preflight(self.toon_film(section), 0)
+                self.assertRegex(out, r"(?m)^preflight: 0 error\(s\), 0 warning\(s\); method: code, 0 plate\(s\), \d shot\(s\), 96 frame\(s\)")
+
+    def test_toon_errors_bad_look_key_outside_nan_fov_and_2d_focus_warns(self):
+        film = self.toon_film("toon-keys-section.js")
+        self.edit(film, ("look: 'clay-3d'", "look: 'clay-4d'"),
+                  ("{ t: 8, v: [0.6, 1.0, 3.0] }", "{ t: 8.5, v: [0.6, 1.0, 3.0] }"),
+                  ("fov: [{ t: 0, v: 36,", "fov: [{ t: 0, v: NaN,"))
+        out = self.preflight(film, 1)
+        self.assertRegex(out, r"(?m)^ERROR shot s01: look 'clay-4d' is not registered")
+        self.assertRegex(out, r"(?m)^ERROR keys toon\.camera\.move\.keys\.pos: key t=8\.5 is outside shot s01 \[0, 8\] \(shot time\)")
+        self.assertRegex(out, r"(?m)^ERROR keys toon\.camera\.move\.keys\.fov: key 0: v NaN is not a finite number")
+        film2 = self.toon_film()
+        self.edit(film2, ("target: [0, 0.56, 0], fov: 32,", "target: [0, 0.56, 0], fov: 32, focus: 'subject',"))
+        out = self.preflight(film2, 0)
+        self.assertRegex(out, r"(?m)^WARN toon: look 'flat-toon' draws no depth of field")
 
 
 if __name__ == "__main__":

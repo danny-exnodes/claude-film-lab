@@ -18,6 +18,7 @@ python tools/blender/blender.py render <shot3d.json> --out <dir> [--preview] [--
 python tools/blender/blender.py still <shot3d.json> --frame N --out <png>
 python tools/blender/blender.py turntable <asset.glb|preset:id> --out <dir> [--look L]
 python tools/blender/blender.py keyframes <shot3d.json> --out <dir>   # khung đầu + khung cuối → clip H3 nối hai khung
+python tools/blender/blender.py keyframes <shot3d.json> --out <dir> --scene <cảnh>.blend#Camera   # giữ trời, sương, mặt trời của cảnh .blend đã duyệt
 python tools/blender/blender.py lookbook --out <dir>                  # một khung mỗi look
 python tools/blender/blender.py mesh-check <mesh.glb> [--concept <concept>.png]   # báo cáo lưới + IoU bóng, không cần Blender
 python tools/blender/blender.py mesh-prep <c>_raw_v<NN>.glb --out <dir> --concept <concept>.png   # phôi → nền điêu khắc (§8)
@@ -45,6 +46,7 @@ Dữ liệu dự án (chữ, đẩy Drive như `shots.csv`). Schema phiên bản
 | `asset_root`, `materials` | look `realistic`: thư mục asset CC0 (`out/<project>/assets/`: `hdri/`, `textures/<id>/`, `models/`) và bộ texture PBR theo vai trò preset (`mountain`, `rock`, `ground`, `water`, `trunk`, `foliage`, `prim`) |
 | `assets[]` | `id` (= mã lớp `A-<id>`), `src` (`preset:<id>`, `prim:<cube\|sphere\|...>`, đường dẫn `.glb/.gltf` hoặc `<file>.blend[#Collection]` tính từ file spec; `.blend` giữ hair curves và geometry nodes), `at`, `rot`, `scale`, `anim` (`action`, `path` `[[giây, [x, y, z]], ...]`) |
 | `camera` | `move` (**bằng cột `camera` của `shots.csv`**, lệch → WARN), `from`, `to`, `target` (id asset), `lens`, `ease` |
+| `camera.dof` | lấy nét: `fstop`, `focus` (id asset, `<asset>.<xương\|object>`, mét hoặc `[x, y, z]`), `blades`, `space` (`diopter` mặc định \| `distance`), `keys` `[{t, focus, fstop?, ease?}]` cho rack focus (`ease` thêm `hold`), `enabled`; mục "Lấy nét và rack focus" |
 | `passes`, `depth_range` | `depth`, `normal`, `line`, `mask`; khoảng độ sâu cố định cho cả shot (gần = trắng, không chuẩn hoá từng khung) |
 
 Asset CC0 của `asset_root` (HDRI, bộ texture PBR, model scan Poly Haven/ambientCG) lấy bằng `tools/assets.py`:
@@ -65,6 +67,7 @@ giấy phép trong `ASSETS.md`; file GLB là media: `out/<project>/characters/<c
 | `s<NN>_preview/` (`_preview_v02/`…) | `render ... --preview` – shot mẫu, thử bố cục |
 | `s<NN>_keys/` | `keyframes` – khung đầu/cuối cho clip H3 |
 | `turntable-<asset>/` | `turntable` – duyệt model ở G2 |
+| `motion-<asset>/` (`_v02/`…) | `motion-test` – clip thử mỗi action (ngang + trước), `motion_check.json`, `motion.json`; G2 |
 
 Phôi sinh vật (§8) nằm cạnh model, không trong `renders3d/`: `out/<project>/characters/<c>/<c>_raw_v<NN>.glb` (+ `.json`)
 và `out/<project>/characters/<c>/prep_v<NN>/` (`mesh-prep`).
@@ -91,9 +94,9 @@ nén ngay trong `out/<project>/<id>/` → file về đúng `renders3d/<thư mụ
 | 2 | `film-writer` viết `shots.csv` theo §5 |
 | 3a | sinh vật chính: cổng thiết kế (`film-pipeline` mục 2.2): ảnh sách của chủ dự án → `film-iconographer` (`ICONOGRAPHY.md`, `DESIGN-OPTIONS.md`; bối cảnh `LOCATION-REFS.md`) → 2–3 concept Qwen-Image local (sửa chi tiết bằng `qwen-edit`) → **người dùng chọn** → `CHARACTER.md` `## Concept đã duyệt`. Chưa duyệt thì không dựng model của sinh vật đó |
 | 3 | `film-3d-artist`: model (preset, GLB có giấy phép, hoặc `.blend` tự dựng theo concept đã duyệt; sinh vật: phôi Hunyuan3D theo §8) + `ASSETS.md` + bản nháp `shots3d/s<NN>.json` (`blender.py check` sạch); nhiều nhóm sinh vật: đội song song theo `templates/episode/TEAM-3d.md` |
-| 4 | `film-3d-artist`: `turntable` mỗi model chính + một shot mẫu `render --preview` → **G2** (`status.py --gate G2`: turntable, shot mẫu, không vượt trần); duyệt xong: `bundle.py … --shot <shot mẫu> --with-turntables` (§3) |
+| 4 | `film-3d-artist`: `turntable` mỗi model chính + `motion-test` mỗi model có action (motion-check không FAIL, mục "Chuẩn chuyển động") + một shot mẫu `render --preview` → **G2** (`status.py --gate G2`: turntable, `motion test <asset>`, shot mẫu, không vượt trần); duyệt xong: `bundle.py … --shot <shot mẫu> --with-turntables` (§3, gói cả `motion-<asset>/`) |
 | 5 | `film-3d-artist`: `render` mọi shot không dùng lại (`renders3d/s<NN>/`); Nhật ký ghi phút GPU; mỗi shot duyệt: `bundle.py … --shot s<NN>` (§3) |
-| 6 | chỉ khi có `ai_motion`: `video_engine: comfy` → `film-animator` chạy `comfy.py run h3-i2v` với khung `keyframes` (`local-video.md`); `seedance` → như tập `seedance`; không có thì bỏ qua (Nhật ký: `khâu 6 bỏ qua`) |
+| 6 | chỉ khi có `ai_motion`: `video_engine: comfy` → `film-animator` chạy `comfy.py run h3-i2v` với khung `keyframes` (`local-video.md`); shot lai `hybrid.py` lấy khung khoá thẳng từ cảnh style frame đã duyệt bằng `--scene <cảnh>.blend#Camera` (`local-video.md` §9); `seedance` → như tập `seedance`; không có thì bỏ qua (Nhật ký: `khâu 6 bỏ qua`) |
 | 7–10 | `film-compositor`: style có khối `grade:` (vd. `chan-thuc-blender`) thì grade mỗi render trước (§7), rồi dùng chuỗi đã grade (hoặc `beauty/`, `beauty.mp4`) như một clip; sương, nắng, chữ bằng compose kit; âm thanh như mọi tập |
 
 ## 5. `shots.csv` của tập `blender`
@@ -114,6 +117,8 @@ nén ngay trong `out/<project>/<id>/` → file về đúng `renders3d/<thư mụ
       phút GPU local (ước lượng).
 - [ ] Model trong turntable đúng `ASSETS.md` (nguồn, giấy phép); tỉ lệ giữa các model hợp lý (linh vật `giot` cao 1.0).
 - [ ] Không vật nào xuyên đất, không trượt (model có chân đi bằng `anim.action`; preset không chân chỉ trôi/bay/đứng).
+- [ ] Mỗi model có action: `renders3d/motion-<asset>/` mới nhất có đủ action, motion-check không FAIL; `blender.py check
+      <shot> --deep` sạch (điểm lấy nét tồn tại, không kênh quay nào nhảy 360°).
 - [ ] Mọi shot có render bản dùng; cùng look, cùng engine, cùng `seed` như shot mẫu đã duyệt.
 - [ ] Style có `grade:`: mọi shot grade cùng tham số như shot mẫu đã duyệt (cùng `--params`), chủ thể có mask.
 
@@ -207,3 +212,58 @@ giấy phép `Tencent Hunyuan 3D 2.1 Community` (`docs/MODELS.md`, `THIRD_PARTY.
 **Giới hạn đã biết:** lưới "súp tam giác" 137k–1M, 18k–56k cạnh non-manifold, 119–473 cạnh hở; vây là tấm dày, tóc/bờm vỡ
 thành ~100 mảnh bay, gạc mất nhánh; tỉ lệ trôi 10–15 % với con nhiều chi; không có vảy nổi. QuadriFlow lỗi thì
 `mesh-prep` tự giảm mặt (decimate) và ghi vào cảnh báo.
+
+## Bối cảnh từ style frame
+
+Bài học Q1·T3 (2026-11-27, #94): đội dựng lại bối cảnh từ đầu cho ba cảnh và kết quả kém hơn chính cảnh Blender thô của
+style frame đã duyệt – vách đỏ Đan Hà thành "trụ hồng", dãy núi răng cưa thành hình nón Phú Sĩ, vách đá như tháp gạch, vòm
+hang là một thẻ phẳng – trong khi cảnh gốc của style frame vẫn còn nguyên. Vì vậy:
+
+1. **Điểm xuất phát là cảnh của style frame:** `out/<project>/locations/<slug>/<slug>_style.blend` + script đã dựng nó
+   (cột "Cách làm" của `STYLE-FRAMES.md`). Mở, lưu thành `<slug>_v<NN>.blend`; `_style.blend` chỉ đọc.
+2. **Mở rộng ra camera các shot** dùng bối cảnh (`E-<slug>` trong `shots.csv`, `shots3d/s<NN>.json`): thêm phần cảnh
+   máy quay thấy, giữ nguyên bố cục và ánh sáng đã duyệt.
+3. **Nâng chi tiết sau cùng:** khe nứt, vật liệu scan CC0 (`tools/assets.py`), matte cho chân trời xa. Dựng từ đầu chỉ khi
+   bối cảnh không có style frame (ghi lý do vào `NOTES.md` và cột Lý do của bảng đối chiếu).
+4. **Cổng tự kiểm trước khi trình:** render ở camera của style frame,
+   `python3 tools/styleframes.py compare <tập>/review/styleframes/<khung sf>.png <render>.png --board <tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png --label <slug>`,
+   một dòng trong bảng `## Bối cảnh đối chiếu` của `STYLE-FRAMES.md` (mẫu `templates/episode/STYLE-FRAMES.md`). `DRIFT`
+   = lệch độ nhạt, tương phản, bão hoà hay bảng màu: ghi lý do (cố ý) hoặc sửa rồi so lại; không nộp ảnh `DRIFT` không lý
+   do. Số đo không thay mắt: chủ dự án vẫn duyệt bằng ảnh, bảng so chỉ đặt cạnh.
+
+Lỗi đã gặp, soi trước khi nộp:
+
+| Lỗi | Dấu hiệu | Cách tránh |
+|---|---|---|
+| Lưới Hunyuan đè máy quay | khối đá chắn ống kính, mặt trong lộ ra ở shot gần | đặt phôi theo camera của shot, cắt phần trong frustum gần |
+| Chân khối cắt phẳng | đường cắt thẳng ở chân vách, khối "đặt lên" mặt đất | chôn chân khối xuống nền, phủ đá vụn/cỏ, sương chân núi |
+| Đá mịn như đất nặn | bề mặt không vân, bóng đều | displacement + vật liệu scan, khe nứt theo hướng phân lớp |
+| Thẻ matte lặp | cùng một dải núi xa lặp lại, mép thẻ thấy được | nhiều thẻ khác nhau, xoay/lật, sương che mép, một thẻ một độ xa |
+| Sai hình thể địa chất | "trụ hồng" thay vách Đan Hà, nón Phú Sĩ thay dãy răng cưa | so silhouette với style frame và ảnh tham chiếu (`LOCATION-REFS.md`) trước khi tô |
+
+Ví dụ trong dự án (dữ liệu dự án, không nằm trong repo): công thức bối cảnh đàn tế, file LOCATION-RECIPE.md trong thư mục
+film3d-blender/dan-te của tập Q1·T3 – thứ tự dựng, camera, vật liệu, matte, số đo so với style frame.
+
+## Bố cục từ địa lý thật (`tools/georef.py`)
+
+Sa bàn (bối cảnh rộng: dãy trùng điệp, sông, ruộng, làng) có thể lấy **bố cục** từ một vùng có thật bằng dữ liệu mở
+(#104), thay cho dựng tay từ đầu. Dữ liệu quyết định bố cục (dãy, thung lũng, lòng sông, làng, đường); công cụ của lab
+quyết định **hình vách và đỉnh**: DEM 30 m quá mềm (thử nghiệm 2026-11-28: 11–18 % diện tích dốc hơn 45° so với 31 % ở sa
+bàn dựng tay) nên `build` dựng vách bằng `--steep`, `--cliff`, chi tiết ridged, lọc xói mòn `--erosion`, rồi Hunyuan cho
+khối đá chính khi cần.
+
+1. `python3 tools/georef.py plan --center <lat>,<lon> --size-km 6 --out out/<project>/georef/<slug>` – không gọi mạng: ô
+   DEM/WorldCover, cửa sổ, dung lượng ước lượng, dòng credit. Báo chủ lab dung lượng, **hỏi trước khi tải**.
+2. `python3 tools/georef.py fetch … --yes` chỉ sau khi chủ lab đồng ý (đọc cửa sổ bằng range request: vài MB mỗi lớp).
+   Ô DEM đã có trên máy: `--dem-file <tile.tif>` (không tải, không cần `--yes` cho lớp đó).
+3. `python3 tools/georef.py build --out out/<project>/georef/<slug> --grid 1280 --cliff 0.85 --erosion 12 --preview` →
+   `build_v<NN>/terrain.npz` (khoá như `k3_terrain.npz`: `height` float32, hàng 0 = bắc, `size_m`, `river`,
+   `water_level`), `region/region.npz` (`cls` 0 rừng · 1 ruộng lúa · 2 làng · 3 sông · 4 bãi cát · 5 đá · 6 cỏ, `names`),
+   `region/layout.json` (làng, đường, nhà từ OSM), `vectors.json`, `s2_rgb.png` + `palette.json` (màu tham chiếu),
+   `georef.json` (gốc toạ độ = tâm, x đông, y bắc, cùng hệ với `route.json` của flycam). Mỏ đá / khu công nghiệp gần vách
+   (WorldCover xây dựng/đất trống cạnh dốc > 35°) được thay bằng đá/rừng (`--keep-quarries` để giữ).
+4. Ghi credit vào `ASSETS.md`: `python3 tools/georef.py credits --out out/<project>/georef/<slug> --markdown`.
+
+**Ảnh Google Maps/Earth, Bing, Esri, Mapbox không bao giờ là đầu vào dựng** (điều khoản cấm thu thập tự động và tạo nội
+dung từ ảnh của họ): chỉ làm tham chiếu tinh thần cho người xem, như ảnh sách của chủ dự án. Nguồn, giấy phép, định dạng:
+`tools/geo/README.md`.

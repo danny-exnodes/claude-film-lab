@@ -1,0 +1,74 @@
+{
+  "id": "moge-pano",
+  "title": "MoGe panorama: an equirect (2:1) -> textured GLB + depth",
+  "source": "https://github.com/Comfy-Org/workflow_templates (MIT, Copyright (c) 2023-present Comfy Org; THIRD_PARTY.md): template 3d_moge_panorama_to_mesh.json, flattened to API format; node classes, input names and wiring from the template and ComfyUI 0.43.1 core node sources, values ours",
+  "verified": false,
+  "kind": "geometry",
+  "module": "geometry",
+  "model_set": "geometry",
+  "ledger_model": "comfy:moge-pano",
+  "licence": "MoGe-3 (Microsoft): code MIT; weights as on the model card of Comfy-Org/MoGe (repackaged from microsoft/MoGe): read it before publishing anything made from them",
+  "input": {
+    "max_side": 4096,
+    "image": true,
+    "aspect": 2.0
+  },
+  "defaults": {
+    "detail": 9,
+    "edge": 0.04,
+    "refine": 3
+  },
+  "estimate": {
+    "seconds": 70,
+    "note": "owner's RTX 5070 Ti: MoGe panorama 61 s for a 4096x2048 equirect (2026-11-27)"
+  },
+  "params": {
+    "image": [
+      [
+        "1",
+        "image"
+      ]
+    ],
+    "detail": [
+      [
+        "3",
+        "resolution_level"
+      ]
+    ],
+    "refine": [
+      [
+        "3",
+        "refine_steps"
+      ]
+    ],
+    "edge": [
+      [
+        "4",
+        "discontinuity_threshold"
+      ]
+    ],
+    "prefix": [
+      [
+        "5",
+        "filename_prefix"
+      ]
+    ]
+  },
+  "outputs": {
+    "glb": {
+      "node": "5",
+      "ext": ".glb",
+      "suffix": ""
+    },
+    "depth": {
+      "node": "7",
+      "ext": ".png",
+      "suffix": "_depth"
+    }
+  },
+  "output": {
+    "node": "5",
+    "type": "mesh",
+    "ext": ".glb"
+  }
+}

@@ -23,6 +23,7 @@ import argparse, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import episode_id  # noqa: E402
+from textio import utf8_stdio  # noqa: E402  (cp1252 consoles, #103)
 
 TEXT_EXT = {".md", ".csv", ".json", ".txt", ".yaml", ".yml", ".html", ".js", ".mjs"}
 SKIP_DIRS = {"node_modules", ".git", "__pycache__"}
@@ -154,6 +155,7 @@ def apply(steps):
 
 
 def main(argv=None):
+    utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
     p.add_argument("old_id", help="current id, e.g. ep01")

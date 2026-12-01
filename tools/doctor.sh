@@ -9,8 +9,10 @@
 # a POST with an invalid resolution ("9999p") that Ark rejects before it creates a task. Should Ark
 # ever accept it, doctor FAILs and prints the task id so it can be cancelled in the Ark console.
 # Full mode also launches headless Chrome once through CHROME_PATH (when set) and renders a data: page.
-# Local engines (lines blender, comfy): n/a when absent (cloud), WARN when configured but broken, never FAIL; only
-# FILM_COMFY_URL on this machine is contacted, and only when FILM_COMFY_URL or FILM_COMFY_HOME is set.
+# Local engines (lines blender, blender-mcp, comfy): n/a when absent (cloud), WARN when configured but broken, never
+# FAIL; only FILM_COMFY_URL on this machine is contacted, and only when FILM_COMFY_URL or FILM_COMFY_HOME is set;
+# blender-mcp only tries a connect to 127.0.0.1:9876 (nothing is sent).
+# GPU health (lines gpu-tdr, gpu-resets, bugcheck): the Windows lab PC only, read-only, never FAIL (tools/gpu_health.py).
 # The exit code is the number of FAIL lines. Never prints or searches for API keys.
 # ARK_DIR (default /opt/byteplus) is where the ark.py link lives; tests point it elsewhere.
 set -u
@@ -169,6 +171,17 @@ else
   elif [ -n "${FILM_BLENDER:-}" ]; then warn blender "FILM_BLENDER=$FILM_BLENDER is set but not usable: ${last:-no output} (docs/RUNBOOK.md: Blender)"
   else warn blender "blender.py find failed (rc $rc): ${last:-no output}"; fi
 fi
+# blender-mcp (Blender MCP server + add-on, owner's PC): `blender.py mcp-status` reads files and makes one localhost
+# connect (nothing sent). 1 = not installed (n/a), 4 = installed but the Windows stdin patch or the add-on is missing.
+if [ ! -f "$LAB/tools/blender/blender.py" ]; then na blender-mcp "tools/blender/blender.py not in this checkout"
+else
+  out=$(timeout 20 python3 "$LAB/tools/blender/blender.py" mcp-status 2>&1); rc=$?
+  first=$(echo "$out" | grep -v '^[[:space:]]*$' | head -1 | sed 's/^blender-mcp: //' | cut -c1-120)
+  if [ $rc = 0 ]; then ok blender-mcp "$first"
+  elif [ $rc = 4 ]; then warn blender-mcp "$first (docs/RUNBOOK.md: Blender MCP)"
+  elif [ $rc = 124 ]; then warn blender-mcp "blender.py mcp-status gave no answer within 20 s"
+  else na blender-mcp "not installed (optional: Blender GUI + MCP on the owner's PC)"; fi
+fi
 if [ ! -f "$LAB/tools/comfy/comfy.py" ]; then na comfy "tools/comfy/comfy.py not in this checkout"
 elif [ -z "${FILM_COMFY_URL:-}" ] && [ -z "${FILM_COMFY_HOME:-}" ]; then
   na comfy "FILM_COMFY_URL and FILM_COMFY_HOME unset (local video engine, owner's PC only)"
@@ -183,6 +196,20 @@ else
       else warn comfy "$curl_: ${last:-no answer}; start it: python tools/comfy/comfy.py start (docs/RUNBOOK.md: ComfyUI)"; fi ;;
     *) warn comfy "FILM_COMFY_URL=$curl_ is not this machine: not contacted (the local engine listens on http://127.0.0.1:8188)" ;;
   esac
+fi
+# GPU health of the Windows lab PC (#100, #102): gpu-tdr (TdrDelay), gpu-resets (LiveKernelEvent/TDR in 24 h, dumps on
+# C:), bugcheck (48 h, with bucket and a new CUDA env). Read-only (registry, wevtutil, folder sizes), never FAIL; one
+# INFO line on any other host. tools/gpu_health.py prints "STATUS<TAB>name<TAB>message".
+if [ ! -f "$LAB/tools/gpu_health.py" ]; then na gpu-health "tools/gpu_health.py not in this checkout"
+else
+  gh_out=$(timeout 90 python3 "$LAB/tools/gpu_health.py" doctor 2>/dev/null) || gh_out=$(printf 'INFO\tgpu-health\tgpu_health.py failed or timed out')
+  while IFS=$'\t' read -r gh_st gh_name gh_msg; do
+    case "$gh_st" in
+      OK) ok "$gh_name" "$gh_msg" ;;
+      WARN) warn "$gh_name" "$gh_msg" ;;
+      INFO) na "$gh_name" "$gh_msg" ;;
+    esac
+  done <<< "$gh_out"
 fi
 if [ $QUICK = 0 ]; then
   # WebGL2 in headless Chromium (software, SwiftShader): the TOON 3D looks render through it

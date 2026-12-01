@@ -1,0 +1,168 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "<image>"
+    }
+  },
+  "2": {
+    "class_type": "LoadMoGeModel",
+    "inputs": {
+      "model_name": "moge_3_vitl_fp16.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "MoGeInference",
+    "inputs": {
+      "moge_model": [
+        "2",
+        0
+      ],
+      "image": [
+        "1",
+        0
+      ],
+      "resolution_level": 9,
+      "fov_x_degrees": 0.0,
+      "batch_size": 1,
+      "force_projection": true,
+      "apply_mask": true,
+      "refine_steps": 3
+    }
+  },
+  "4": {
+    "class_type": "MoGePointMapToMesh",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "batch_index": 0,
+      "decimation": 1,
+      "discontinuity_threshold": 0.04,
+      "texture": true
+    }
+  },
+  "5": {
+    "class_type": "SaveGLB",
+    "inputs": {
+      "mesh": [
+        "4",
+        0
+      ],
+      "filename_prefix": "film-lab/moge"
+    }
+  },
+  "6": {
+    "class_type": "MoGeRender",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "output": "depth"
+    }
+  },
+  "7": {
+    "class_type": "SaveImageAdvanced",
+    "inputs": {
+      "images": [
+        "6",
+        0
+      ],
+      "filename_prefix": "film-lab/moge_depth",
+      "format": "png",
+      "format.bit_depth": "16-bit",
+      "format.input_color_space": "sRGB"
+    }
+  },
+  "8": {
+    "class_type": "MoGeRender",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "output": "normal_opengl"
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "8",
+        0
+      ],
+      "filename_prefix": "film-lab/moge_normal"
+    }
+  },
+  "10": {
+    "class_type": "MoGeRender",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "output": "mask"
+    }
+  },
+  "11": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "10",
+        0
+      ],
+      "filename_prefix": "film-lab/moge_mask"
+    }
+  },
+  "12": {
+    "class_type": "MoGeGeometryToFOV",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "axis": "horizontal",
+      "unit": "degrees"
+    }
+  },
+  "13": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "12",
+        0
+      ]
+    }
+  },
+  "14": {
+    "class_type": "MoGeGeometryToFOV",
+    "inputs": {
+      "moge_geometry": [
+        "3",
+        0
+      ],
+      "axis": "vertical",
+      "unit": "degrees"
+    }
+  },
+  "15": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "14",
+        0
+      ]
+    }
+  },
+  "16": {
+    "class_type": "PreviewAny",
+    "inputs": {
+      "source": [
+        "12",
+        1
+      ]
+    }
+  }
+}

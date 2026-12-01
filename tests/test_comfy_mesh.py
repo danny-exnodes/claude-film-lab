@@ -218,10 +218,10 @@ class TestRefusals(MeshCase):
         self.assertIn("hunyuan3d needs --image", err)
         code, _, err = self.run_still("--octree", "512")
         self.assertEqual(code, 2)
-        self.assertIn("--octree/--allow-bg are for the image-to-3D workflow", err)
+        self.assertIn("--octree (hunyuan3d): flag(s) of other workflows", err)
         code, _, err = self.run_clip(test_comfy.I2V, "--allow-bg")
         self.assertEqual(code, 2)
-        self.assertIn("--octree/--allow-bg are for the image-to-3D workflow", err)
+        self.assertIn("--allow-bg (hunyuan3d, trellis2): flag(s) of other workflows", err)
         self.assertFalse(os.path.exists(self.ledger))
 
     def test_allow_bg_sends_a_bad_background_with_a_warning(self):

@@ -38,8 +38,9 @@ không có CLI. ID thư mục luôn lấy từ `PROJECT.md`, không tìm theo t�
 1. Hỏi người dùng một lần: tên dự án, slug `<project>`, tên thư mục `<ProjectName>` (PascalCase không dấu), style mặc định.
 2. Tạo `ClaudeFilmLab/<ProjectName>/` và cây thư mục CONVENTIONS §11.1 (`create_file`, mimeType
    `application/vnd.google-apps.folder`, `parentId` = thư mục cha), ghi từng ID.
-3. Chép `templates/project/{PROJECT.md, SERIES.md, TienDo_SanXuat.csv, pronunciation.csv}` vào `projects/<project>/`,
-   điền slug, tên, style, ID. Đẩy `PROJECT.md` → `00_QuanLy/`, `SERIES.md` và `pronunciation.csv` → `02_KinhThu/` (file chữ, `disableConversionToGoogleType: true`).
+3. Chép `templates/project/{PROJECT.md, SERIES.md, TienDo_SanXuat.csv, pronunciation.csv, .drivesyncignore}` vào
+   `projects/<project>/`, điền slug, tên, style, ID. Đẩy `PROJECT.md` và `.drivesyncignore` → `00_QuanLy/`, `SERIES.md` và
+   `pronunciation.csv` → `02_KinhThu/` (file chữ, `disableConversionToGoogleType: true`).
 4. `templates/project/README_CauTruc.md` (thay `<ProjectName>`, `<Tên dự án>`) → `00_QuanLy/README_CauTruc` dạng Google
    Doc; `TienDo_SanXuat.csv` → `00_QuanLy/TienDo_SanXuat` dạng Google Sheet (để Drive chuyển đổi). Ghi hai ID vào
    `drive.files`, đẩy lại `PROJECT.md`. Báo người dùng link thư mục và chỗ thả tài liệu (`01_TaiLieuGoc/_ChoPhanLoai/`).
@@ -56,6 +57,9 @@ không có CLI. ID thư mục luôn lấy từ `PROJECT.md`, không tìm theo t�
    bằng tay.** Mỗi file vẫn tốn ≈ 1,33 × kích thước của nó trong ngữ cảnh: vẫn kéo theo khâu. Lệch kích thước hay
    không thấy kết quả → tải lại; file do agent con tải → `--transcript <glob>` (CONVENTIONS §11.6 bước 2). Phiên local:
    connector trả `Binary content (…) saved to <file>` → `save` tự đọc file đó; cần thì `--from-file <file> --size <fileSize>`.
+   Thêm `--modified <modifiedTime>` (giá trị `search_files` in ra) cho mỗi file: `save` từ chối (mã thoát 1, không ghi gì)
+   khi bản Drive cũ hơn file local hoặc không đổi từ `.pulled.at`; không có `--modified` mà file này từng được máy này
+   đẩy với ID khác (`.pushed.log`) thì cũng từ chối. `--force` chỉ khi chắc chắn bỏ bản local.
    `04_SanXuat/ep<NN>-<slug>/ledger.csv` → `out/<project>/ep<NN>/ledger.csv` (**bắt buộc** trước khi tạo ảnh: trần
    ngân sách cộng dồn từ ledger; thư mục có **hai** `ledger.csv` hoặc container đã có ledger riêng → tải mọi bản rồi
    `python3 tools/ark.py ledger-merge <các bản> -o out/<project>/ep<NN>/ledger.csv`, không chọn bản mới nhất –
@@ -70,6 +74,14 @@ không có CLI. ID thư mục luôn lấy từ `PROJECT.md`, không tìm theo t�
    `snapshot` từ chối (mã thoát 1) khi còn thay đổi chưa đẩy: đẩy chúng trước, không dùng `--force` để cho qua.
 4. Có file trong `01_TaiLieuGoc/_ChoPhanLoai/`: đặt tên theo §11.4, chuyển vào đúng thư mục, ghi `DanhMuc.csv`, báo người dùng.
 
+**Phiên local trên máy chủ lab (bản làm việc còn nguyên giữa các phiên; #103):** bản local là nguồn khi nó mới hơn
+Drive. Đầu phiên, trước khi kéo:
+1. `python3 tools/drive_sync.py plan projects/<project> --state` (thêm `--episode <id>` để chỉ xem một tập): file nào
+   được liệt kê là việc local **chưa đẩy** → đẩy nó (mục Đẩy), không kéo đè.
+2. Chỉ kéo file mà `search_files` cho `modifiedTime` sau `.pulled.at` (người dùng hay phiên khác đã sửa trên Drive), luôn
+   kèm `save … --modified <modifiedTime>`; `save` tự từ chối bản Drive cũ hơn.
+3. Có `HANDOFF.md` cạnh `EPISODE.md` thì đọc nó ngay sau `EPISODE.md` (mục 1), trước mọi việc khác.
+
 **Đẩy (sau mỗi khâu, sau mỗi vòng sửa theo ghi chú, trước khi dừng phiên):**
 1. Lập danh sách: `python3 tools/drive_sync.py plan projects/<project> --include-out out/<project>` (không gọi mạng).
    Mã thoát 1 = có thư mục thiếu ID (`MISSING – create folder … under <ID cha> first`) hoặc file UNMAPPED: tạo thư mục
@@ -79,6 +91,14 @@ không có CLI. ID thư mục luôn lấy từ `PROJECT.md`, không tìm theo t�
    (SHK Q1·T3, 11/2026: mất cả bản 600 s chờ G4). `plan` in `!!! UNSAVED MEDIA` (cả khi không có `--include-out`) khi
    còn file như vậy chưa lên Drive, và `status.py` có dòng `UNSAVED media`: không dừng phiên khi còn dòng đó.
    `[sheet]` `TienDo_SanXuat` theo bước 3. Báo người dùng danh sách trước khi tải.
+   Thư mục làm việc (script của đội 3D trong `<tập>/film3d-blender/`, `.blend` và ảnh soi trong
+   `out/<project>/characters/<slug>/`, lời bình `vo/`, thư mục `demo-*/`) không đẩy từng file: gói mỗi thư mục thành
+   **một** zip, `python3 tools/drive_sync.py pack projects/<project> --dir <thư mục> [--drive-folder 99_LuuTru/_packs]`
+   (CONVENTIONS §11.6 "Gói thư mục làm việc"); `plan` coi zip là một mục đẩy, báo `!!! STALE PACK` khi thư mục đã đổi
+   (gói lại). File không bao giờ đẩy (`*.blend1`, `__pycache__/`, log, trung gian): `projects/<project>/.drivesyncignore`.
+   Cuối phiên chỉ cần đẩy file trạng thái: `python3 tools/drive_sync.py plan projects/<project> --state` (EPISODE,
+   ASSETS, HANDOFF, CHARACTER, LOCATION, budget, prompts, shots, ledger; ≤ 20 file một tập); `--core` thêm tài liệu cốt
+   lõi (script, CAMERA-BIBLE, STYLE-FRAMES, `review/*.md`).
 2. Mỗi file đúng theo `plan`: với file CHANGED, trước khi tải chạy câu `search_files` của nó – kết quả có
    `modifiedTime` sau `.pulled.at` và ID không có trong `.pushed.log` = người dùng đã sửa → tải về, gộp trước.
    `create_file` (`title`, `parentId`, `contentMimeType`, `base64Content=sha256:<hex>:<đường dẫn tuyệt đối>`,
@@ -100,7 +120,8 @@ không có CLI. ID thư mục luôn lấy từ `PROJECT.md`, không tìm theo t�
 
 1. Kéo dự án (mục 0), rồi đọc `projects/<project>/ep<NN>-<slug>/EPISODE.md`. **Không dựa vào lịch sử chat**: chỉ những gì
    ghi trong EPISODE.md và file của tập trên Drive mới là sự thật. Không kéo được (không có Drive connector): dừng, báo
-   người dùng; không dựng lại dữ liệu từ trí nhớ.
+   người dùng; không dựng lại dữ liệu từ trí nhớ. Thư mục tập có `HANDOFF.md` (bàn giao của phiên dài trước, mục 6):
+   đọc ngay sau EPISODE.md – trạng thái máy, việc dở, quyết định chờ; `status.py` in dòng `HANDOFF` trong mục `NEXT`.
 2. Chạy `python3 tools/status.py projects/<project>/ep<NN>-<slug>` (chỉ đọc, không tốn phí): một màn hình gồm khâu và
    cổng, việc tiếp theo, ngân sách đã tiêu/trần, request trả phí còn dở, trạng thái từng lớp tranh, media chưa đóng gói.
 3. Xử lý mọi dòng `BLOCKED` / `OPEN` / `MISSING` trước khi làm tiếp (mã thoát 1 = còn việc phải xử lý): `BLOCKED` = khâu
@@ -230,8 +251,9 @@ kiểm tra, rồi báo người dùng mở phiên local. `tools/doctor.sh --quic
   `python3 tools/assets.py plan <id> ... --asset-root out/<project>/assets` (id từ `assets.py search` hoặc mục 5 của
   `LOCATION-REFS.md`), đưa người dùng danh sách và tổng dung lượng, chỉ chạy `assets.py fetch ... --yes` khi người dùng
   đồng ý (ổ đĩa máy chủ lab ít chỗ); asset nào dùng ở shot nào ghi vào `ASSETS.md`.
-- **Khâu 4 → G2:** `film-3d-artist` chạy turntable mỗi model chính và một shot mẫu `--preview`; `status.py --gate G2` kiểm
-  turntable, shot mẫu, không vượt trần.
+- **Khâu 4 → G2:** `film-3d-artist` chạy turntable mỗi model chính, `motion-test` (kèm số đo `motion-check`) mỗi model có
+  action và một shot mẫu `--preview`; `status.py --gate G2` kiểm turntable, dòng `motion test <asset>` (motion-check
+  không FAIL; FAIL = sửa rig, không che bằng clip H3), shot mẫu, không vượt trần.
 - **Khâu 5:** `film-3d-artist` render mọi shot không dùng lại (`renders3d/s<NN>/`). Không giao `film-plate-maker`.
   Render chỉ có trong máy: shot duyệt nào cũng gói (`bundle.py --shot s<NN>`, mục 7) và tải lên Drive.
 - **Khâu 6:** chỉ khi có `ai_motion` (theo `video_engine` dưới đây); không có thì Nhật ký `khâu 6 bỏ qua (method blender)`.
@@ -322,6 +344,13 @@ shot mẫu G2.
    độ nhạt, tương phản, bão hoà hay bảng màu quá ngưỡng: xem bằng mắt, sửa look/grade trước khi làm tiếp).
    `status.py --gate G2` báo `[MISSING] approved style frames` khi bảng chưa đủ; `check_episode.py` WARN từ khâu 4 (tập
    đã qua G2 trước khi có bước này: INFO).
+   **Bối cảnh 3D (#94):** bối cảnh có style frame được dựng tiếp từ cảnh của khung đó
+   (`out/<project>/locations/<slug>/<slug>_style.blend` → `<slug>_v<NN>.blend`), không dựng lại từ đầu; trước khi trình
+   ảnh bối cảnh, `film-3d-artist` render ở camera của style frame và chạy `styleframes.py compare … --board
+   <tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png --label <slug>`, ghi bảng `## Bối cảnh đối chiếu` của
+   `STYLE-FRAMES.md` (`DRIFT` phải có lý do). Đạo diễn gửi người dùng ảnh bối cảnh **kèm bảng so**; bối cảnh chưa có dòng
+   thì chưa trình. `status.py` in `locations vs style frame: N/M compared`; `check_episode.py` WARN dòng thiếu bảng so,
+   `DRIFT` không lý do, và từ khâu 4 bối cảnh chưa có dòng.
 
 ### 2.4 Đạo diễn hình ảnh (khâu 2b): `CAMERA-BIBLE.md`
 
@@ -392,6 +421,10 @@ Ghi chú người dùng đã đổi thành tham số: <nếu có>
   `gpu_run.py`), nên đội song song chủ yếu cho phần dựng model, không cho render. Agent hết lượt giữa chừng: đọc
   `NOTES.md` của nó rồi giao tiếp đúng phần "còn lại", không giao lại từ đầu. Xong cả đội: **đạo diễn** gộp các
   `NOTES.md` vào `ASSETS.md` (một người sửa một file), chạy `check_episode.py`.
+  Hợp đồng dựng **bối cảnh** ghi: `out/<project>/locations/<slug>/<slug>_style.blend` (điểm xuất phát, chỉ đọc), khung
+  style frame để so, tên bảng so `<tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png`, và "Xong khi: dòng `ok` (hoặc
+  `DRIFT` có lý do) trong `## Bối cảnh đối chiếu`" (mục 2.3). Script của đội nằm trong `<tập>/film3d-blender/`; đạo diễn
+  gói thư mục đó khi đẩy (`drive_sync.py pack`, mục 0).
 - Agent không có Bash (`film-writer`, `film-dop`, `film-art-director`, `film-researcher`, `film-publisher`, `film-reviewer`)
   không chạy được `check_episode.py`: bạn chạy sau khi agent xong, ERROR thì giao lại kèm nguyên văn dòng lỗi.
 - `film-reviewer` chỉ nhận đường dẫn sản phẩm và `review/check-v<N>.txt`, không nhận mô tả quá trình làm. Trước khâu 9
@@ -419,6 +452,13 @@ Ghi chú người dùng đã đổi thành tham số: <nếu có>
    trong `TienDo_SanXuat`. **Không commit dữ liệu dự án vào repo** (`projects/`, `out/` bị git bỏ qua).
    Container bị thu hồi khi rảnh: chưa đẩy là mất.
 3. Chỉ khi bạn sửa lõi (công cụ, skill, style pack, mẫu) mới commit + push repo, tách khỏi dữ liệu dự án.
+4. **Đóng phiên dài** (phiên local nhiều giờ/ngày trên máy chủ lab, hoặc trước khi giao tập cho phiên khác):
+   - viết `<tập>/HANDOFF.md` theo `templates/episode/HANDOFF.md` (trạng thái máy và dịch vụ, quyết định của chủ lab
+     nguyên văn, việc dở theo hạng mục kèm lệnh chạy tiếp, số đo, việc tay của chủ lab, quyết định chờ, issue liên quan,
+     repo và Drive); bản cũ đổi tên thành `HANDOFF_<YYYY-MM-DD>.md` (ngày của bản cũ), không ghi đè;
+   - `python3 tools/drive_sync.py plan projects/<project> --state` và đẩy mọi file nó liệt kê (cả hai HANDOFF);
+   - gói thư mục làm việc đã đổi (`drive_sync.py pack`, mục 0) rồi `plan --include-out out/<project>` đẩy các zip và
+     media chưa lưu.
 
 ## 7. Lưu media lên Drive
 
@@ -439,6 +479,10 @@ Gói shot và ảnh khóa chỉ sau khi người dùng duyệt (G2 cho ảnh kh�
    ghi ID vào `PROJECT.md`) bằng `create_file` với tham chiếu đó; người dùng duyệt từng lần tải. Bản nháp và bản
    cuối đã nằm trong `_ChuaDuyet/`: duyệt xong chỉ chuyển (đoạn trên).
    Ảnh khóa nhân vật/bối cảnh duyệt ở G2 → `02_KinhThu/NhanVat/<c>/`, `02_KinhThu/BoiCanh/<l>/`.
+   Model 3D vừa được duyệt (dòng `DUYỆT` trong `ASSETS.md`): `python3 tools/bundle.py out/<project> --asset <slug>` →
+   `out/<project>/_packs/asset-<slug>_<bản>.zip` gồm đúng các file của dòng `DUYỆT` (`.blend`, LOD), turntable và
+   motion test trong `renders3d/`, `NOTES.md`; `drive_sync.py plan --include-out` đẩy nó vào `02_KinhThu/NhanVat/<slug>/`
+   như một mục. Dòng bị gạch (`~~DUYỆT…~~ RÚT LẠI`) không gói được.
 3. Ghi `drive_link` và `approved=yes` vào `prompts.csv`, ghi Nhật ký, đẩy chữ (mục 0).
 
 ## 8. Không làm

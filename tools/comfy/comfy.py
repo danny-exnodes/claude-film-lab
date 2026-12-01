@@ -4,7 +4,11 @@
   python tools/comfy/comfy.py ping                         GET /system_stats: ComfyUI, python, torch, GPU, VRAM, offline
   python tools/comfy/comfy.py start [--wait 120] [--dry-run]
                      run the installed ComfyUI headless on FILM_COMFY_URL (127.0.0.1:8188), paid API nodes blocked
-                     (--offline); does nothing when a server already answers there (e.g. the Desktop app is open)
+                     (--offline); does nothing when a server already answers there (e.g. the Desktop app is open).
+                     Log: <work>/server-<YYYY-MM-DD>.log; server.json {pid, started, url, log, by} beside it.
+                     Refuses (exit 2, starts and kills nothing) while another process holds the GPU lock for a
+                     `comfy run`, when the port is open but /system_stats is silent (busy or hung), or when
+                     server.json's server process still runs
   python tools/comfy/comfy.py install [--dry-run] [--portable] [--lock L]
                      check the install against comfy.lock.json; never downloads a model (only lists what is missing);
                      --portable downloads + extracts the pinned portable ComfyUI when none is installed
@@ -20,20 +24,31 @@
   python tools/comfy/comfy.py workflows                    id, title, model files, inputs, constraints
   python tools/comfy/comfy.py run <workflow> (--prompt TEXT | --prompt-file F.json|.yaml) --out <clips>/<name>_v<NN>.mp4
                      [--image START.png [--last END.png]] [--ref IMG ...] [--guide SECONDS=IMG ...] [--ref-size match|max]
-                     [--seconds 5] [--res 480p|768p] [--seed N] [--steps N] [--turbo] [--timeout 2400] [--keep-frames]
+                     [--seconds 5] [--res 480p|768p] [--seed N] [--steps N] [--turbo] [--timeout S] [--keep-frames]
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
   python tools/comfy/comfy.py run qwen-t2i (--prompt TEXT | --prompt-file F.txt) --out <concepts>/<id>_v<NN>.png
                      [--negative TEXT (cfg > 1 only)] [--size 1664x928] [--seed N] [--steps 30] [--cfg 2.5] [--turbo]
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
   python tools/comfy/comfy.py run qwen-edit --image IN.png [--ref R.png ...] (--prompt TEXT | --prompt-file F.txt)
                      --out <dir>/<id>_v<NN>.png [--lightning 4|8] [--steps N] [--cfg C] [--denoise D] [--seed N]
-                     [--size WxH] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)]
+                     [--size WxH] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)] [--lora FILE[:S] ...]
   python tools/comfy/comfy.py run hunyuan3d --image <concept on white>.png --out <asset>_raw_v<NN>.glb
                      [--octree 256|512] [--steps 30] [--cfg 5] [--seed N] [--allow-bg]
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
+  python tools/comfy/comfy.py run --resume <out>.job.json [--dry-run] [--review BUILD] [--timeout S]
+                     send a failed job again: the recorded command, seed and graph (refused when an input, the
+                     workflow file or the graph changed, or the output exists); the ledger note says resume-of=<req>
+  python tools/comfy/comfy.py run moge --image <clean plate>.png --out <dir>/<name>_v<NN>.glb [--detail 0..9] [--fov DEG]
+                     [--edge 0.04] [--refine 3] (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
+  python tools/comfy/comfy.py run moge-pano --image <equirect 2:1>.png --out <dir>/<name>_v<NN>.glb [--detail N] [--edge F]
+  python tools/comfy/comfy.py run da3 (--image IMG --out <dir>/<name>_v<NN>.png | --video CLIP.mp4 --out <dir>/<name>_depth_v<NN>)
+                     [--work-px 1008|504] (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
+  python tools/comfy/comfy.py run trellis2 --image <subject on white>.png --out <asset>_raw_v<NN>.glb [--steps 20] [--cfg 7.5]
+                     [--seed N] [--voxel-res 1024|1536] [--faces 200000] [--texture-size 1024|2048|4096] [--allow-bg]
   python tools/comfy/comfy.py interrupt (--prompt-id ID | --ledger L.csv)     stop our own job(s), never a global stop
   python tools/comfy/comfy.py free        POST /free: ComfyUI unloads its models (after a failed --keep-models batch);
-                                          starts nothing, queues nothing, takes no GPU lock
+                                          starts nothing, queues nothing; takes the GPU lock without waiting
+                                          (refused, exit 2, while another job holds it: it would unload its models)
 
 Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.json):
   h3-i2v   MiniMax H3 image-to-video with audio: --image START (first frame), optional --last END (first-last frame);
@@ -50,10 +65,22 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
            center-cropped when the aspect differs). 40 steps, cfg 4; --lightning 4|8 = lightx2v LoRA (4/8 steps,
            cfg 1). --negative only when cfg > 1 (refused at cfg 1: no effect). --denoise < 1 keeps more of image 1.
            --ref-mode vl: refs only seen by the VL encoder. Ledger kind image, model comfy:qwen-edit.
+           --lora FILE[:STRENGTH] (repeat, at most 3; strength -2..2, not 0, default 1): extra LoRAs chained after the
+           speed LoRA; each must be a comfy.lock.json entry (folder loras, workflow qwen-edit, optional "--lora").
   hunyuan3d Hunyuan3D 2.1 image-to-3D (one untextured GLB, a sculpt blank for tools/blender/blender.py mesh-prep):
            --image = the approved concept, whole subject on plain white (else refused; --allow-bg); --octree 256
            (default, ~40 s) | 512 (with --steps 50, ~3 min). Ledger kind image, model comfy:hunyuan3d. The code is
            tools/comfy/mesh3d.py. Weights: Tencent Hunyuan 3D 2.1 Community License (not valid in the EU/UK/South Korea).
+  moge     MoGe-3 ViT-L geometry from one clean-plate image: textured GLB (metres) + 16-bit depth (near = white,
+           normalized per image) + normal + sky mask PNGs + FOV/focal in the sidecar (tools/comfy/geometry.py).
+  moge-pano MoGe panorama: an equirect (2:1) -> GLB + depth. da3: Depth Anything 3 Mono-Large relative depth of a
+           still (16-bit, near = white, + sky mask) or of every frame of a clip (--video: one range for the whole
+           clip, aligned frame to frame here). Ledger kind image, cost 0.
+  trellis2 TRELLIS.2 (int8) image-to-3D with a PBR texture (base colour, metallic, roughness) from a subject on plain
+           white: thin parts, roofs, leaves, architecture (tools/comfy/trellis2.py; MIT). Ledger kind image.
+Module workflows: a meta with "module": "<stem>" runs tools/comfy/<stem>.py (run/describe); a flag of another workflow
+(MODULE_FLAGS: --octree, --allow-bg, --detail, --fov, --edge, --refine, --video, --work-px, --voxel-res, --faces,
+--texture-size) is refused (exit 2) before anything else.
 H3 rules: length = 17k+5 frames at 24 fps (`--seconds` is snapped up); the start frame is center-cropped to the canvas
 aspect and resized with Lanczos to exactly the canvas in a temp file before upload (the node would stretch it; the source file is
 never touched); CFG-distilled: no negative prompt (--negative is refused); 20 steps; --turbo (Lightning LoRA, few
@@ -80,17 +107,30 @@ download never replaces a file that appeared meanwhile. Before the lock is relea
 free_memory) so the next holder (a Blender render) gets the 16 GB VRAM (--keep-models skips it, for a batch of
 consecutive comfy runs); when polling lost the server, up to LOST_WAIT (10 min) waiting for our prompt to leave
 ComfyUI's queue (else the ledger note says it may still run).
+Timeout (#100): --timeout S, else automatic: max(2400, 3 x the GPU estimate), printed before the run (H3 768p 8 s:
+estimate ~2700 s -> 8100 s; tools: h3_estimate). A job estimated over 15 min says it holds the GPU for the whole run and
+its estimate goes into gpu.owner (`python tools/gpu_run.py status` shows it).
+Server lost (#91): before POST /prompt the job writes <out>.job.json (argv with the seed pinned, inputs' sha256, the
+graph's sha256 with placeholder upload names); it is removed once the output is saved. When polling fails POLL_ERRORS
+times, or the server forgets the prompt, the run classifies the loss (server-down: nothing listens; server-unresponsive:
+the port is open but silent; server-restarted: server.json names another server; prompt-lost; poll-errors), prints
+the server log's last lines (an OOM or Traceback line goes into the note), the events.jsonl lines of the job's window
+and, on Windows, a GPU reset (tools/gpu_health.py); the ledger row is failed with reason=<category> and the resume
+command, the job file stays with status failed. events.jsonl (next to server.json): one line per start, free,
+interrupt, run start/end: time, command, agent, pid, the GPU holder's label (never prompts).
 
 Env: FILM_COMFY_URL (default http://127.0.0.1:8188), FILM_COMFY_HOME (Windows default
 %LOCALAPPDATA%\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI: Desktop layout ComfyUI\\.venv\\Scripts\\python.exe + ComfyUI\\main.py;
 the portable layout python_embeded\\python.exe + ComfyUI\\main.py works too), FILM_COMFY_MODELS (Windows default
-%LOCALAPPDATA%\\Comfy-Desktop\\ComfyUI-Shared\\models, else <ComfyUI>/models), FILM_COMFY_PYTHON (python for `start`), FILM_COMFY_WORK (start: input/output/temp/user + log, default <lab>/out/_comfy),
+%LOCALAPPDATA%\\Comfy-Desktop\\ComfyUI-Shared\\models, else <ComfyUI>/models), FILM_COMFY_PYTHON (python for `start`), FILM_COMFY_WORK (start: input/output/temp/user + log, default <lab>/out/_comfy;
+also server.json + events.jsonl, default the main checkout's out/_comfy), FILM_COMFY_LOG (a server log to show),
 FILM_COMFY_MODEL_PATHS (extra_model_paths yaml for `start`; default: the Desktop's instance yaml), FILM_LEDGER,
 FILM_AGENT, FILM_REVIEW_BUILD (= --review BUILD: publish the job's start, progress at most every 2 s, end and the clip
 to the review server, tools/review/; offline-safe, never changes the run). No key is needed or read; nothing but
 FILM_COMFY_URL (and the local review ingest port when --review is on) is contacted (except `install --portable`).
 """
-import argparse, base64, contextlib, glob, hashlib, http.client, io, json, os, queue, re, secrets, shutil, signal
+import argparse, base64, contextlib, datetime, glob, hashlib, http.client, io, json, math, os, queue, re, secrets
+import shutil, signal
 import socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,11 +153,7 @@ LOST_POLL = 5             # seconds between /queue tries during that wait
 FREE_WAIT = 10            # seconds to wait for VRAM to come back after POST /free
 UPLOAD_TIMEOUT = 120
 START_POLL = 2
-# GPU seconds per sampling step for a 124-frame (5.2 s) clip on the owner's RTX 5070 Ti, plus a fixed setup/decode
-# overhead. 768p measured 2026-11-25: 20 steps x ~34 s + ~33 s = 713 s (the 20 GB model streams from RAM: 16 GB VRAM).
-# 480p (~10 s/step) comes from the owner's own Desktop logs. Step time is scaled linearly by the frame count.
-SECONDS_PER_STEP = {"768p": 34.0, "480p": 10.0}
-SETUP_SECONDS = 35.0
+# The H3 time estimate (h3_estimate, H3_ANCHORS) and the automatic --timeout are defined below run()'s helpers (#100).
 # Every node class a graph sent by `run` may contain: exactly the classes of workflows/*.json plus the nodes `run`
 # adds itself (LoadImage per reference, MiniMaxH3AddGuide per --guide). All are ComfyUI core nodes; ComfyUI's paid
 # API/partner nodes (e.g. the Minimax*Node classes of comfy_api_nodes) are not in it, so they can never be queued.
@@ -134,6 +170,16 @@ ALLOWED_NODES = frozenset({
     # hunyuan3d (Hunyuan3D 2.1 image-to-3D; also ModelSamplingAuraFlow, KSampler)
     "ImageOnlyCheckpointLoader", "CLIPVisionEncode", "Hunyuan3Dv2Conditioning", "EmptyLatentHunyuan3Dv2",
     "VAEDecodeHunyuan3D", "VoxelToMesh", "SaveGLB",
+    # MoGe (moge, moge-pano: geometry from one image / an equirect; tools/comfy/geometry.py)
+    "LoadMoGeModel", "MoGeInference", "MoGePanoramaInference", "MoGeRender", "MoGePointMapToMesh",
+    "MoGeGeometryToFOV", "PreviewAny", "SaveImageAdvanced",
+    # Depth-Anything-3 (da3: depth of a still or of a clip's frames; tools/comfy/geometry.py)
+    "LoadDA3Model", "DA3Inference", "DA3Render", "LoadVideo", "GetVideoComponents",
+    # TRELLIS.2 (trellis2: image-to-3D with PBR texture + core mesh post-process; tools/comfy/trellis2.py)
+    "CLIPVisionLoader", "InvertMask", "ImageCropToMask", "Trellis2Conditioning", "CFGOverride", "RescaleCFG",
+    "ModelSamplingSD3", "EmptyTrellis2LatentStructure", "VaeDecodeStructureTrellis2", "Trellis2ShapeStage",
+    "Trellis2UpsampleStage", "VaeDecodeShapeTrellis", "Trellis2TextureStage", "VaeDecodeTextureTrellis",
+    "DecimateMesh", "MeshSmoothNormals", "UnwrapMesh", "BakeTextureFromVoxel", "ApplyTextureToMesh",
 })
 # /object_info's python_module of a class: core nodes come from these modules. A paid API/partner node
 # (comfy_api_nodes) or a custom node that registered a class under a core name is refused before anything is sent.
@@ -142,7 +188,8 @@ REFUSED_MODULES = ("comfy_api_nodes", "custom_nodes")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"       # RFC 6455
 GPU_HOLD = contextlib.ExitStack()                     # the GPU lock of the running `run` (released by main())
 MODEL_INPUTS = {"UNETLoader": "unet_name", "LoraLoaderModelOnly": "lora_name", "CLIPLoader": "clip_name",
-                "VAELoader": "vae_name", "ImageOnlyCheckpointLoader": "ckpt_name"}
+                "VAELoader": "vae_name", "ImageOnlyCheckpointLoader": "ckpt_name",
+                "LoadMoGeModel": "model_name", "LoadDA3Model": "model_name", "CLIPVisionLoader": "clip_name"}
 MODEL_FOLDER_ALIASES = {"diffusion_models": ("diffusion_models", "unet"), "text_encoders": ("text_encoders", "clip")}
 I2V_HEADER = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
 PROMPT_FIELDS = {
@@ -474,6 +521,15 @@ def build_graph(template, meta, v):
             g[str(nid + i)] = {"class_type": "LoadImage", "inputs": {"image": name}}
             for node in refs.get("nodes") or [refs["node"]]:
                 g[node]["inputs"][f"{refs['prefix']}{refs['first'] + i}"] = [str(nid + i), 0]
+    xl = meta.get("extra_loras")
+    if xl and v.get("loras"):                    # qwen-edit --lora: LoraLoaderModelOnly chain before the sampler
+        prev = [xl["after"] if xl["after"] in g else xl["after_no_speed"], 0]
+        for i, (name, strength) in enumerate(v["loras"]):
+            nid = str(xl["ids_from"] + i)
+            g[nid] = {"class_type": "LoraLoaderModelOnly",
+                      "inputs": {"model": prev, "lora_name": name, "strength_model": float(strength)}}
+            prev = [nid, 0]
+        g[xl["consumer"][0]]["inputs"][xl["consumer"][1]] = prev
     gd = meta.get("guides")
     if gd and v.get("guides"):
         prev, nid = list(gd["positive"]), gd["ids_from"]
@@ -1027,15 +1083,537 @@ def write_json_atomic(path, obj):
     os.replace(tmp, path)
 
 
-def hold_gpu(wid):
-    """Take the lab's GPU lock (tools/gpu_run.py) until main() returns: waits while a Blender render or another job
-    holds it. Refusal (exit 2, nothing sent, no ledger row) when it stays busy for FILM_GPU_WAIT seconds."""
+def hold_gpu(wid, eta=None):
+    """Take the lab's GPU lock (tools/gpu_run.py) until main() returns: waits in the GPU queue while a Blender render
+    or another job holds it. Refusal (exit 2, nothing sent, no ledger row) when it stays busy for FILM_GPU_WAIT
+    seconds. eta: the job's GPU estimate (s; default: the one auto_timeout() was given), shown by `gpu_run.py
+    status`; a long job (over LONG_JOB) says that it holds the GPU for the whole run, model loading included."""
     agent = (os.environ.get("FILM_AGENT") or "").strip()
     label = f"{agent + ': ' if agent else ''}comfy run {wid}"
+    eta = eta if eta is not None else JOB_ETA.get("est")
+    if eta and eta > LONG_JOB:
+        print(f"long job (~{eta / 60:.0f} min): the GPU is held for the whole run (docs: local-video.md, long jobs)",
+              flush=True)
     try:
-        GPU_HOLD.enter_context(gpu_run.gpu_lock(label, gpu_run.default_wait()))
+        GPU_HOLD.enter_context(gpu_run.gpu_lock(label, gpu_run.default_wait(), eta=eta))
     except gpu_run.GpuBusy as e:
         refuse(f"{e} (FILM_GPU_WAIT); nothing sent")
+
+
+# --- estimate, timeout, job file, server-down detection, queue_and_wait (#91, #100) ----------------------------------
+# H3 GPU seconds at 20 steps on the owner's RTX 5070 Ti (setup + decode included). 768p 124 frames measured 2026-11-25
+# (713 s); 768p 192 frames ran over 40 min and was cut by the old 2400 s timeout (#100): 2700 s is a conservative
+# placeholder until it is measured (docs/BACKLOG.md); 480p 124 frames from the owner's Desktop logs. Between anchors the
+# time is interpolated log-log, outside them extrapolated with the 768p slope (~3: attention over the frames), and it
+# scales linearly with the steps (the turbo LoRA's few steps included).
+H3_ANCHORS = {"768p": [(124, 713.0), (192, 2700.0)], "480p": [(124, 235.0)]}
+H3_STEPS = 20
+TIMEOUT_FLOOR = 2400.0      # seconds: the smallest automatic --timeout (the old fixed default)
+TIMEOUT_FACTOR = 3.0        # automatic --timeout = max(TIMEOUT_FLOOR, TIMEOUT_FACTOR x estimate)
+LONG_JOB = 900.0            # an estimate above this (s) is a long job: said so, and its estimate goes into gpu.owner
+JOB_ETA = {}                # {"est": seconds} of the job being prepared (set by auto_timeout, read by hold_gpu)
+LOST_PROMPT = 30.0          # seconds our prompt may be neither queued, running nor in /history before it is lost
+LOG_TAIL = 30               # server log lines printed when the server is lost
+LOG_FAULT = re.compile(r"out of memory|outofmemory|cuda error|memoryerror|traceback|killed|segmentation fault|"
+                       r"access violation|exception", re.I)
+
+
+def h3_estimate(res, frames, steps):
+    """GPU seconds of an H3 clip: res '768p'|'480p', frames, sampler steps (from H3_ANCHORS)."""
+    pts = H3_ANCHORS.get(res) or H3_ANCHORS["768p"]
+    (f0, s0), (f1, s1) = H3_ANCHORS["768p"][0], H3_ANCHORS["768p"][-1]
+    slope = math.log(s1 / s0) / math.log(f1 / f0)
+    frames = max(1, int(frames))
+    if len(pts) > 1 and pts[0][0] <= frames <= pts[-1][0]:
+        for (fa, sa), (fb, sb) in zip(pts, pts[1:]):
+            if fa <= frames <= fb:
+                k = math.log(sb / sa) / math.log(fb / fa)
+                base = sa * (frames / fa) ** k
+                break
+    else:
+        fa, sa = pts[0] if frames < pts[0][0] else pts[-1]
+        base = sa * (frames / fa) ** slope
+    return round(base * max(1, int(steps)) / H3_STEPS, 1)
+
+
+def auto_timeout(a, est):
+    """Seconds before `run` interrupts its prompt: an explicit --timeout wins, else max(TIMEOUT_FLOOR, TIMEOUT_FACTOR x
+    est). Sets a.timeout (read by the poll loop) and prints the automatic value."""
+    JOB_ETA["est"] = float(est or 0) or None      # hold_gpu() puts it into gpu.owner (status shows it)
+    if getattr(a, "timeout_explicit", False):
+        return a.timeout
+    a.timeout = max(TIMEOUT_FLOOR, TIMEOUT_FACTOR * float(est or 0))
+    print(f"timeout: auto {a.timeout:.0f} s (max({TIMEOUT_FLOOR:.0f}, {TIMEOUT_FACTOR:g} x estimate); --timeout S "
+          "overrides)")
+    return a.timeout
+
+
+def pid_alive(pid):
+    """True when a process with this pid runs. Windows: OpenProcess (os.kill would TERMINATE it), else kill 0."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.restype = ctypes.c_void_p
+            k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k.CloseHandle.argtypes = [ctypes.c_void_p]
+            h = k.OpenProcess(0x1000, False, pid)                    # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5                  # ERROR_ACCESS_DENIED: it exists
+            try:
+                code = ctypes.c_uint32()
+                return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259    # STILL_ACTIVE
+            finally:
+                k.CloseHandle(h)
+        except (OSError, AttributeError, ValueError):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def state_dir():
+    """Where server.json and events.jsonl live: FILM_COMFY_WORK, else the MAIN checkout's out/_comfy (one ComfyUI
+    server is shared by every worktree, like the GPU lock)."""
+    env = os.environ.get("FILM_COMFY_WORK")
+    if env:
+        return os.path.abspath(env)
+    return os.path.join(gpu_run.main_checkout(), "out", "_comfy")
+
+
+def server_json_path():
+    return os.path.join(state_dir(), "server.json")
+
+
+def read_server():
+    """server.json written by `start` ({"pid", "started", "url", "log", "by"}), or None."""
+    try:
+        with open(server_json_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def journal(cmd, **kw):
+    """One line in <state>/events.jsonl: what touched the shared server (start, free, interrupt, run start/end), who
+    (FILM_AGENT, pid) and who held the GPU. Job labels only, never prompts or paths. Never raises."""
+    try:
+        owner = gpu_run.read_owner() or {}
+        rec = {"t": ark.utc_now(), "cmd": cmd, "agent": (os.environ.get("FILM_AGENT") or "main")[:60],
+               "pid": os.getpid(), "gpu_holder": gpu_run.clean_label(owner.get("label")) if owner else None}
+        rec.update({k: v for k, v in kw.items() if v is not None})
+        path = os.path.join(state_dir(), "events.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:                       # noqa: BLE001  (a journal line must never break a job)
+        pass
+
+
+def events_between(t0, t1=None, limit=20):
+    """The events.jsonl lines whose time is in [t0, t1] (epoch seconds), newest last."""
+    out = []
+    try:
+        with open(os.path.join(state_dir(), "events.jsonl"), encoding="utf-8") as f:
+            for line in f.readlines()[-500:]:
+                try:
+                    d = json.loads(line)
+                    t = datetime.datetime.fromisoformat(str(d.get("t")).replace("Z", "+00:00")).timestamp()
+                except (ValueError, TypeError):
+                    continue
+                if t >= t0 - 1 and (t1 is None or t <= t1 + 1):
+                    out.append(d)
+    except OSError:
+        pass
+    return out[-limit:]
+
+
+def server_log():
+    """The ComfyUI log to show: server.json "log", else the newest <work>/server-*.log, else <work>/server.log, else
+    FILM_COMFY_LOG, else the newest <FILM_COMFY_HOME>/logs/*.log (Comfy Desktop's own server). None when none exists."""
+    srv = read_server() or {}
+    cands = [srv.get("log")]
+    for d in dict.fromkeys([comfy_work(), state_dir()]):
+        dated = sorted(glob.glob(os.path.join(d, "server-*.log")), key=lambda p: (os.path.getmtime(p), p))
+        cands += dated[-1:] + [os.path.join(d, "server.log")]
+    cands.append(os.environ.get("FILM_COMFY_LOG"))
+    home = comfy_home()
+    if home:
+        logs = sorted(glob.glob(os.path.join(home, "logs", "*.log")), key=os.path.getmtime)
+        cands += logs[-1:]
+    return next((p for p in cands if p and os.path.isfile(p)), None)
+
+
+def port_open(timeout=2.0):
+    """True when something accepts a TCP connection on FILM_COMFY_URL's host:port."""
+    u = urllib.parse.urlparse(base_url())
+    try:
+        with socket.create_connection((u.hostname or "127.0.0.1", u.port or 80), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def gpu_health_events(since):
+    """Windows GPU resets/bugchecks since `since` (epoch s) from tools/gpu_health.py, or [] (not Windows, missing)."""
+    path = os.path.join(os.path.dirname(HERE), "gpu_health.py")
+    if not os.path.isfile(path):
+        return []
+    try:
+        import importlib.util
+        sp = importlib.util.spec_from_file_location("film_gpu_health", path)
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        return mod.events_since(since) or []
+    except Exception:                       # noqa: BLE001  (diagnostics only)
+        return []
+
+
+def lost_server(pid, err, t0, job=None, srv0=None):
+    """Polling lost the server (#91): classify, show the evidence. -> (category, note). category: server-down
+    (nothing listens), server-unresponsive (the port is open, /system_stats does not answer), server-restarted
+    (server.json names another server than at the job's start), prompt-lost (the server answers but forgot our
+    prompt), poll-errors (the server answers, /history keeps failing). Prints the server log's tail and the
+    events.jsonl lines of the job's window; a GPU reset (Windows event) refines the category."""
+    wall0 = time.time() - (time.monotonic() - t0)
+    up = system_stats() is not None
+    srv = read_server()
+    changed = bool(srv and srv0 is not None and (srv.get("pid"), srv.get("started")) != (srv0.get("pid"),
+                                                                                         srv0.get("started")))
+    if srv and srv0 is None and _iso_after(srv.get("started"), wall0):
+        changed = True                      # no server.json at the start, one written during the job
+    if not up:
+        cat = "server-unresponsive" if port_open() else "server-down"
+    elif changed:
+        cat = "server-restarted"
+    else:
+        cat = "prompt-lost" if err is None else "poll-errors"
+    bits = []
+    for ev in gpu_health_events(wall0):
+        what = ev.get("kind") or "GPU event"
+        code = ev.get("code")
+        at = str(ev.get("time") or "")[11:16]
+        bits.append(f"GPU {what}{' ' + str(code) if code else ''}{' at ' + at if at else ''}")
+    if bits:
+        cat_note = f"{cat} ({'; '.join(bits[:3])})"
+    else:
+        cat_note = cat
+    log = server_log()
+    fault = None
+    if log:
+        tail = _tail(log, LOG_TAIL)
+        fault = next((l.strip() for l in reversed(tail.splitlines()) if LOG_FAULT.search(l)), None)
+        print(f"comfy: last {LOG_TAIL} lines of {log}:\n{tail}", file=sys.stderr)
+    else:
+        print("comfy: no ComfyUI server log found (server.json, out/_comfy/server-*.log, FILM_COMFY_LOG)",
+              file=sys.stderr)
+    evs = [e for e in events_between(wall0) if e.get("pid") != os.getpid()]
+    if evs:
+        print("comfy: other events on the shared server during this job (events.jsonl):", file=sys.stderr)
+        for e in evs:
+            print("  " + " · ".join(f"{k}={e[k]}" for k in ("t", "cmd", "agent", "pid", "gpu_holder") if e.get(k)),
+                  file=sys.stderr)
+    note = f"reason={cat_note}"
+    if err is not None:
+        note += f"; polling stopped: {err}"
+    if fault:
+        note += f"; log: {' '.join(fault.split())[:160]}"
+    if evs:
+        note += "; events: " + ", ".join(f"{e.get('cmd')} by {e.get('agent')}" for e in evs[-3:])
+    return cat, note
+
+
+def _iso_after(text, t):
+    try:
+        return datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp() > t
+    except (TypeError, ValueError):
+        return False
+
+
+def job_path(a):
+    return a.out + ".job.json"
+
+
+def run_argv(a, seed):
+    """The `run` arguments to record for --resume: as typed, --dry-run left out, --seed pinned to the seed used."""
+    out, skip = [], False
+    raw = list(getattr(a, "run_argv", None) or [])
+    for i, tok in enumerate(raw):
+        if skip:
+            skip = False
+            continue
+        if tok in ("--seed",):
+            skip = True
+            continue
+        if tok.startswith("--seed=") or tok == "--dry-run":
+            continue
+        out.append(tok)
+    return out + ["--seed", str(seed)]
+
+
+def workflow_sha(wid):
+    p = os.path.join(WORKFLOWS, f"{wid}.json")
+    return sha256_file(p) if os.path.isfile(p) else None
+
+
+def write_job(a, job, *, rid, pid):
+    """<out>.job.json (status running) before POST /prompt: what --resume needs to send the same graph again."""
+    rec = {"tool": "tools/comfy/comfy.py", "workflow": a.workflow, "argv": run_argv(a, job.get("seed")),
+           "cwd": os.getcwd(), "out": os.path.abspath(a.out), "seed": job.get("seed"), "req": rid, "prompt_id": pid,
+           "plan_sha256": job.get("plan_sha256"), "workflow_file_sha256": workflow_sha(a.workflow),
+           "inputs": {k: v for k, v in (job.get("inputs") or {}).items()}, "ledger": a.ledger,
+           "created": ark.utc_now(), "status": "running", "run_pid": os.getpid()}
+    if getattr(a, "resume_of", None):
+        rec["resume_of"] = a.resume_of
+    try:
+        write_json_atomic(job_path(a), rec)
+    except OSError as e:
+        warn(f"could not write {job_path(a)} ({e}): --resume will not be possible for this job")
+
+
+def job_status(a, status, reason="", gpu_s=None):
+    """Mark the job file failed/interrupted (kept for --resume)."""
+    path = job_path(a)
+    try:
+        with open(path, encoding="utf-8") as f:
+            rec = json.load(f)
+        rec.update(status=status, reason=reason, ended=ark.utc_now())
+        if gpu_s is not None:
+            rec["gpu_s"] = gpu_s
+        write_json_atomic(path, rec)
+    except (OSError, ValueError):
+        pass
+
+
+def job_done(a):
+    """The job's outputs are saved: its <out>.job.json goes."""
+    with contextlib.suppress(OSError):
+        os.remove(job_path(a))
+
+
+def resume_tag(a):
+    """'resume-of=<req>' for the ledger note of a --resume run, else ''."""
+    return f"resume-of={a.resume_of}" if getattr(a, "resume_of", None) else ""
+
+
+def resume_check(a, plan_sha):
+    """--resume: the graph this run would send (placeholder upload names) must be the recorded one (exit 2)."""
+    job = getattr(a, "resume_job", None)
+    if job and job.get("plan_sha256") and plan_sha != job["plan_sha256"]:
+        refuse(f"--resume: the graph differs from the recorded job (plan sha {plan_sha[:12]} != "
+               f"{job['plan_sha256'][:12]}: the code or a default changed); run it as a new job instead")
+
+
+def load_resume(path):
+    """--resume FILE (the job file, or the output path next to it) -> the job dict; refusals exit 2."""
+    jp = path if path.endswith(".job.json") else path + ".job.json"
+    try:
+        with open(jp, encoding="utf-8") as f:
+            job = json.load(f)
+    except (OSError, ValueError) as e:
+        refuse(f"--resume {path}: no readable job file {jp} ({e})")
+    if not isinstance(job, dict) or not isinstance(job.get("argv"), list) or not job.get("workflow"):
+        refuse(f"--resume {jp}: not a comfy.py job file")
+    if job.get("status") == "running" and pid_alive(job.get("run_pid")) and job.get("run_pid") != os.getpid():
+        refuse(f"--resume {jp}: its run (pid {job.get('run_pid')}) is still running")
+    if job.get("workflow_file_sha256") and workflow_sha(job["workflow"]) != job["workflow_file_sha256"]:
+        refuse(f"--resume {jp}: tools/comfy/workflows/{job['workflow']}.json changed since the job; run it as a new "
+               "job instead")
+    for p, sha in (job.get("inputs") or {}).items():
+        if not os.path.isfile(p):
+            refuse(f"--resume {jp}: input {p} is gone")
+        if sha and sha256_file(p) != sha:
+            refuse(f"--resume {jp}: input {p} changed since the job (sha256 differs); run it as a new job instead")
+    out = job.get("out")
+    if out and (os.path.isfile(out) and os.path.getsize(out) > 0 or os.path.isfile(out + ".json")):
+        refuse(f"--resume {jp}: {out} exists now (versions only go up)")
+    return jp, job
+
+
+def resume_argv(argv):
+    """`run --resume F [--dry-run] [--review B] [--timeout S]` -> (the recorded run argv + those flags, job)."""
+    rest = list(argv[1:])
+    i = rest.index("--resume") if "--resume" in rest else next(
+        (n for n, t in enumerate(rest) if t.startswith("--resume=")), None)
+    if rest[i].startswith("--resume="):
+        path, extra = rest[i].split("=", 1)[1], rest[:i] + rest[i + 1:]
+    else:
+        if i + 1 >= len(rest):
+            refuse("--resume needs the job file (<out>.job.json) or the output path")
+        path, extra = rest[i + 1], rest[:i] + rest[i + 2:]
+    allowed, n = [], 0
+    while n < len(extra):
+        tok = extra[n]
+        key = tok.split("=", 1)[0]
+        if tok == "--dry-run":
+            allowed.append(tok)
+        elif key in ("--review", "--timeout"):
+            if "=" in tok:
+                allowed.append(tok)
+            elif n + 1 < len(extra):
+                allowed += [tok, extra[n + 1]]
+                n += 1
+            else:
+                refuse(f"{tok} needs a value")
+        else:
+            refuse(f"--resume replays the recorded job: only --dry-run, --review and --timeout may be added, not {tok}")
+        n += 1
+    jp, job = load_resume(path)
+    if job.get("cwd") and os.path.isdir(job["cwd"]) and os.path.normcase(os.getcwd()) != os.path.normcase(job["cwd"]):
+        print(f"comfy: --resume runs in the job's folder {job['cwd']} (relative paths of the recorded command)")
+        os.chdir(job["cwd"])
+    print(f"comfy: resuming {jp} (req {str(job.get('req', '?'))[:12]}, seed {job.get('seed')}, "
+          f"status {job.get('status')}{', ' + job['reason'] if job.get('reason') else ''})")
+    return ["run"] + list(job["argv"]) + allowed, job
+
+
+def _prompt_refusal(e):
+    detail = e.body or str(e)
+    try:
+        j = json.loads(e.body or "")
+        errs = [f"{n}: " + "; ".join(x.get("message", "") + " " + str(x.get("details", ""))
+                                     for x in v.get("errors", [])) for n, v in (j.get("node_errors") or {}).items()]
+        detail = (j.get("error") or {}).get("message", "") + (" | " + " | ".join(errs) if errs else "")
+    except (ValueError, AttributeError):
+        pass
+    return detail
+
+
+def queue_and_wait(a, graph, *, pid, client_id, rid, final, est, hook=None, steps=None, t0=None, job=None):
+    """POST /prompt, then poll /history until the prompt ends (server-down / unresponsive / restarted detection,
+    timeout, log tail, events.jsonl). -> (entry, wall_seconds) when the prompt finished with status success and no
+    execution_error / execution_interrupted; else None AFTER it called final(status, note, usage, cat=...) itself
+    (the caller returns FAILED). job = {"seed", "inputs": {path: sha256}, "plan_sha256"}: <a.out>.job.json is written
+    (status running) before POST and kept with status/reason on failure. steps: a started StepListener (sampler
+    progress) or None (progress by time and queue state). Polls every POLL_SECONDS; a.timeout is the limit."""
+    t0 = time.monotonic() if t0 is None else t0
+    wid = getattr(a, "workflow", None)
+    resume_cmd = f"python tools/comfy/comfy.py run --resume {job_path(a)}"
+
+    def fail(status, note, usage="", cat=None, reason=None):
+        if job is not None:
+            note = f"{note}; resume: {resume_cmd}"
+        final(status, note, usage, cat=cat)
+        if job is not None:                 # after final(): the caller's final may mark the job with its category
+            m = re.search(r"gpu_s=([\d.]+)", usage or "")
+            job_status(a, status, reason or cat or status, float(m.group(1)) if m else None)
+        journal("run-end", prompt_id=pid, workflow=wid, status=status, reason=reason or cat)
+        return None
+
+    if job is not None:
+        rj = getattr(a, "resume_job", None)
+        if rj and rj.get("plan_sha256") and job.get("plan_sha256") != rj["plan_sha256"]:
+            final("failed", "resume refused: the graph differs from the recorded job", cat="resume refused")
+            return None
+        write_job(a, job, rid=rid, pid=pid)
+    srv0 = read_server()
+    journal("run-start", prompt_id=pid, workflow=wid, req=rid[:12])
+
+    def publish_steps(el):
+        if steps is None:
+            return
+        for v, m in steps.drain():
+            print(f"step {v}/{m} elapsed {int(el)}s", flush=True)
+            if hook and m:
+                hook.update(min(0.99, v / m), f"step {v}/{m} · {int(el)} s", force=True, step=v, steps=m,
+                            eta=round(el / v * (m - v), 1) if v else None)
+
+    try:
+        call("POST", "/prompt", {"prompt": graph, "client_id": client_id, "prompt_id": pid})
+    except ComfyError as e:
+        if e.status is None:                # nothing answered: the server is gone, not a refusal of the graph
+            cat, note = lost_server(pid, e, t0, job, srv0)
+            print(f"ComfyUI did not take the prompt ({e}): {cat}", file=sys.stderr)
+            if job is not None:
+                print(f"resume: {resume_cmd}", file=sys.stderr)
+            return fail("failed", note, cat="server down", reason=cat)
+        detail = _prompt_refusal(e)
+        print(f"ComfyUI refused the prompt: {detail}", file=sys.stderr)
+        return fail("failed", "prompt refused by ComfyUI: " + " ".join(detail.split())[:300], cat="prompt refused",
+                    reason="prompt refused")
+    print(f"queued prompt {pid} (req {rid[:12]})"
+          + (" · no websocket: progress by time" if steps is not None and not steps.ok else ""), flush=True)
+    entry, last_state, last_print, errors, missing_since, last_q = None, None, 0.0, 0, None, -1e9
+    while True:
+        el = time.monotonic() - t0
+        try:
+            hist = call("GET", f"/history/{pid}")
+            errors = 0
+        except ComfyError as e:
+            errors += 1
+            if errors > POLL_ERRORS:
+                gone = wait_gone(pid)           # the GPU lock stays held while the prompt may still run
+                cat, note = lost_server(pid, e, t0, job, srv0)
+                usage = f"gpu_s={round(el, 1)}"
+                print(f"lost the server while polling ({e}): {cat}; {gone}", file=sys.stderr)
+                if job is not None:
+                    print(f"resume: {resume_cmd}", file=sys.stderr)
+                return fail("failed", f"{note}; {gone}", usage,
+                            cat="server lost" if cat == "poll-errors" else "server down", reason=cat)
+            hist = {}
+        entry = hist.get(pid)
+        st = (entry or {}).get("status") or {}
+        if entry and (st.get("completed") or st.get("status_str") in ("success", "error")):
+            break
+        if el > a.timeout:
+            note = stop_prompt(pid)
+            print(f"timeout after {a.timeout:g}s: prompt {pid} stopped ({note})", file=sys.stderr)
+            return fail("interrupted", f"timeout after {a.timeout:g}s ({note})", f"gpu_s={round(el, 1)}",
+                        cat="timeout", reason="timeout")
+        publish_steps(el)
+        stepping = steps is not None and steps.ok and steps.last is not None
+        s = None
+        if not stepping or el - last_q >= LOST_PROMPT / 2:
+            s = queue_state(pid)
+            last_q = el
+        if s is not None and not stepping:
+            if hook and not (steps is not None and steps.last):
+                hook.update(min(0.99, el / est) if est else 0.0, f"{s} · {int(el)} s / ~{int(est)} s")
+            if s != last_state or el - last_print >= PROGRESS_SECONDS:
+                print(f"step {s} elapsed {int(el)}s", flush=True)
+                last_state, last_print = s, el
+        if s == "waiting" and not entry:        # neither queued, running nor in the history: the server forgot it
+            missing_since = el if missing_since is None else missing_since
+            if el - missing_since >= LOST_PROMPT:
+                cat, note = lost_server(pid, None, t0, job, srv0)
+                print(f"prompt {pid} is no longer known to ComfyUI: {cat}", file=sys.stderr)
+                if job is not None:
+                    print(f"resume: {resume_cmd}", file=sys.stderr)
+                return fail("failed", note, f"gpu_s={round(el, 1)}", cat="server down", reason=cat)
+        elif s is not None:
+            missing_since = None
+        time.sleep(POLL_SECONDS)
+    wall = time.monotonic() - t0
+    if steps is not None:
+        steps.wait_last()
+        publish_steps(wall)
+    gpu = gpu_seconds(entry, wall)
+    usage = f"gpu_s={gpu:g}"
+    msgs = exec_messages(entry)
+    if st.get("status_str") != "success" or "execution_error" in msgs or "execution_interrupted" in msgs:
+        if "execution_interrupted" in msgs:
+            print(f"prompt {pid} was interrupted", file=sys.stderr)
+            return fail("interrupted", "interrupted on the server", usage, cat="interrupted on the server",
+                        reason="interrupted on the server")
+        err = msgs.get("execution_error") or {}
+        why = f"{err.get('node_type', '?')} (node {err.get('node_id', '?')}): {err.get('exception_message', st)}"
+        print(f"ComfyUI execution error: {why}", file=sys.stderr)
+        return fail("failed", "execution error: " + " ".join(str(why).split())[:300], usage, cat="execution error",
+                    reason="execution error")
+    journal("run-end", prompt_id=pid, workflow=wid, status="done")
+    return entry, wall
 
 
 class StepListener(threading.Thread):
@@ -1192,13 +1770,57 @@ def mesh3d():
     return mod
 
 
+# Run flags that belong to some workflows only: argparse dest -> the workflow ids that take it. Any other workflow
+# refuses the flag at the top of run() (foreign_flags), so a module never sees a flag that is not its own.
+MODULE_FLAGS = {
+    "octree": ("hunyuan3d",),
+    "allow_bg": ("hunyuan3d", "trellis2"),
+    "detail": ("moge", "moge-pano"),
+    "fov": ("moge",),
+    "refine": ("moge", "moge-pano"),
+    "edge": ("moge", "moge-pano"),
+    "video": ("da3",),
+    "work_px": ("da3",),
+    "voxel_res": ("trellis2",),
+    "faces": ("trellis2",),
+    "texture_size": ("trellis2",),
+}
+
+
+def foreign_flags(a, wid):
+    """['--flag (workflows)', ...] of the MODULE_FLAGS set on the command line that workflow `wid` does not take."""
+    out = []
+    for dest, wids in MODULE_FLAGS.items():
+        v = getattr(a, dest, None)
+        if v is not None and v is not False and wid not in wids:
+            out.append(f"--{dest.replace('_', '-')} ({', '.join(wids)})")
+    return out
+
+
+def comfy_module(stem):
+    """tools/comfy/<stem>.py of a meta "module" (run/describe), loaded on use; refused when it is not there."""
+    import importlib.util
+    path = os.path.join(HERE, f"{stem}.py")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", str(stem)) or not os.path.isfile(path):
+        refuse(f"workflow module {stem!r}: no tools/comfy/{stem}.py")
+    sp = importlib.util.spec_from_file_location(f"film_comfy_{stem}", path)
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
+
+
 def run(a):
     wid = a.workflow
+    if getattr(a, "lora", None) and wid != "qwen-edit":
+        refuse(f"{wid}: --lora is qwen-edit only (extra LoRAs of the image edit)")
     template, meta, wf_sha = load_workflow(wid)
+    bad = foreign_flags(a, wid)
+    if bad:
+        refuse(f"{wid}: {', '.join(bad)}: flag(s) of other workflows, not of {wid}")
+    if meta.get("module"):
+        return comfy_module(meta["module"]).run(_Helpers(), a, wid, template, meta, wf_sha)
     if meta.get("kind") == "mesh":
         return mesh3d().run(_Helpers(), a, wid, template, meta, wf_sha)
-    if a.octree is not None or a.allow_bg:
-        refuse(f"{wid}: --octree/--allow-bg are for the image-to-3D workflow (hunyuan3d)")
     if meta.get("kind") == "image":
         return run_image(a, wid, template, meta, wf_sha)
     plan = check_inputs(a, meta, wid)
@@ -1217,6 +1839,8 @@ def run(a):
     bad = disallowed(graph) or dangling(graph)
     if bad:
         refuse(f"{wid}: filled graph is not runnable: {', '.join(bad)}")
+    plan_sha = graph_sha(graph)             # placeholder upload names: the same for every run of the same command
+    resume_check(a, plan_sha)
     models = model_entries(graph, lock)
     model = MODEL_PREFIX + wid
     print(f"workflow {wid} ({model}) · {len(graph)} nodes · {w}x{h} ({plan['res']}) · {plan['frames']} frames "
@@ -1232,8 +1856,9 @@ def run(a):
     for idx, p in plan["guides"]:
         print(f"guide frame {idx} ({idx / plan['fps']:.2f} s): {p} -> {w}x{h} lanczos")
     print("models: " + ", ".join(f for *_, f in models))
-    est = plan["steps"] * SECONDS_PER_STEP.get(plan["res"], 34.0) * plan["frames"] / 124 + SETUP_SECONDS
+    est = h3_estimate(plan["res"], plan["frames"], plan["steps"])
     print(f"estimate ~{est / 60:.1f} min of GPU (estimate; measure)")
+    auto_timeout(a, est)
     mdir = models_dir(layout(comfy_home()))
     if a.dry_run:
         if mdir and os.path.isdir(mdir):
@@ -1296,7 +1921,8 @@ def run(a):
     pid = str(uuid.uuid4())
     req = {"kind": "video", "model": model, "size": f"{w}x{h}", "seconds": f"{plan['clip_seconds']:g}", "count": 1,
            "out": a.out, "task_id": pid}
-    seed_note = f"seed={plan['seed']}"
+    seed_note = "; ".join(x for x in (f"seed={plan['seed']}", resume_tag(a)) if x)
+    job = {"seed": plan["seed"], "inputs": {v["path"]: v["sha256"] for v in inputs.values()}, "plan_sha256": plan_sha}
     ark.make_out_dir(a.out)
     hook = None
     ark.reserve(a, req, rid, tag=seed_note)
@@ -1311,6 +1937,8 @@ def run(a):
         if not state["logged"]:
             ark.log_row(a, req, rid, status, "; ".join(x for x in (seed_note, note) if x), usage=usage)
             state["logged"] = True
+            if status != "ok":
+                job_status(a, status, cat or status)
             if hook and status != "ok":
                 hook.failed(f"{status}: {cat}" if cat else status)
 
@@ -1319,65 +1947,13 @@ def run(a):
         if hook:
             hook.key = f"comfy-{pid}"      # the review monitor links ComfyUI's running prompt to this build by it
             hook.start(f"{wid} · {plan['frames']} frames {w}x{h} · ~{est / 60:.0f} min GPU (estimate)")
-        try:
-            r = call("POST", "/prompt", {"prompt": graph, "client_id": "film-lab-" + rid[:12], "prompt_id": pid})
-        except ComfyError as e:
-            detail = e.body or str(e)
-            try:
-                j = json.loads(e.body or "")
-                errs = [f"{n}: " + "; ".join(x.get("message", "") + " " + str(x.get("details", ""))
-                                             for x in v.get("errors", [])) for n, v in (j.get("node_errors") or {}).items()]
-                detail = (j.get("error") or {}).get("message", "") + (" | " + " | ".join(errs) if errs else "")
-            except ValueError:
-                pass
-            final("failed", "prompt refused by ComfyUI: " + " ".join(detail.split())[:300], cat="prompt refused")
-            print(f"ComfyUI refused the prompt: {detail}", file=sys.stderr)
+        got = queue_and_wait(a, graph, pid=pid, client_id="film-lab-" + rid[:12], rid=rid, final=final, est=est,
+                             hook=hook, t0=t0, job=job)
+        if got is None:
             return FAILED
-        print(f"queued prompt {r.get('prompt_id', pid)} (req {rid[:12]})", flush=True)
-        entry, last_state, last_print, errors = None, None, 0.0, 0
-        while True:
-            el = time.monotonic() - t0
-            try:
-                hist = call("GET", f"/history/{pid}")
-                errors = 0
-            except ComfyError as e:
-                errors += 1
-                if errors > POLL_ERRORS:
-                    gone = wait_gone(pid)           # the GPU lock stays held while the prompt may still run
-                    final("failed", f"polling stopped: {e}; {gone}", f"gpu_s={round(el, 1)}", cat="server lost")
-                    print(f"lost the server while polling ({e}); {gone}", file=sys.stderr)
-                    return FAILED
-                hist = {}
-            entry = hist.get(pid)
-            st = (entry or {}).get("status") or {}
-            if entry and (st.get("completed") or st.get("status_str") in ("success", "error")):
-                break
-            if el > a.timeout:
-                note = stop_prompt(pid)
-                final("interrupted", f"timeout after {a.timeout:g}s ({note})", f"gpu_s={round(el, 1)}", cat="timeout")
-                print(f"timeout after {a.timeout:g}s: prompt {pid} stopped ({note})", file=sys.stderr)
-                return FAILED
-            s = queue_state(pid)
-            if hook:
-                hook.update(min(0.99, el / est) if est else 0.0, f"{s} · {int(el)} s / ~{int(est)} s")
-            if s != last_state or el - last_print >= PROGRESS_SECONDS:
-                print(f"step {s} elapsed {int(el)}s", flush=True)
-                last_state, last_print = s, el
-            time.sleep(POLL_SECONDS)
-        wall = time.monotonic() - t0
+        entry, wall = got
         gpu = gpu_seconds(entry, wall)
         usage = f"gpu_s={gpu:g}"
-        msgs = exec_messages(entry)
-        if st.get("status_str") != "success" or "execution_error" in msgs or "execution_interrupted" in msgs:
-            if "execution_interrupted" in msgs:
-                final("interrupted", "interrupted on the server", usage, cat="interrupted on the server")
-                print(f"prompt {pid} was interrupted", file=sys.stderr)
-                return FAILED
-            err = msgs.get("execution_error") or {}
-            why = f"{err.get('node_type', '?')} (node {err.get('node_id', '?')}): {err.get('exception_message', st)}"
-            final("failed", "execution error: " + " ".join(str(why).split())[:300], usage, cat="execution error")
-            print(f"ComfyUI execution error: {why}", file=sys.stderr)
-            return FAILED
         item = find_output(entry, meta["output"]["node"])
         if not item:
             final("failed", "no mp4 in the prompt's history outputs", usage, cat="no output")
@@ -1411,6 +1987,7 @@ def run(a):
             "graph": graph,
         }
         write_json_atomic(a.out + ".json", sidecar)
+        job_done(a)
         final("ok", "", usage)
         if hook:
             hook.finish([{"label": os.path.splitext(os.path.basename(a.out))[0], "video": a.out,
@@ -1578,6 +2155,7 @@ def check_edit_inputs(a, meta, wid):
     if not 0 <= seed <= 0xFFFFFFFFFFFFFFFF:
         refuse("--seed must be 0..2^64-1")
     ref_mode = a.ref_mode or d["ref_mode"]
+    loras = extra_loras(a, meta, wid)
     mp = float(d["megapixels"])
     e = meta.get("estimate") or {}
     est = (e.get("setup_seconds", 8.0) + steps * e.get("seconds_per_step", 3.0) * (2 if cfg != 1.0 else 1) * mp
@@ -1586,7 +2164,47 @@ def check_edit_inputs(a, meta, wid):
             "seed": seed, "turbo": bool(light), "lightning": a.lightning if light else None,
             "lora": light["lora"] if light else None, "negative": a.negative if a.negative is not None
             else d.get("negative", ""), "denoise": float(denoise), "refs": refs, "ref_mode": ref_mode,
-            "megapixels": mp, "work": working_size(in_w, in_h, mp), "estimate": est}
+            "megapixels": mp, "work": working_size(in_w, in_h, mp), "estimate": est, "loras": loras}
+
+
+def lora_arg(text):
+    """'FILE[:STRENGTH]' -> (file, strength); the file is a bare model file name (no folder)."""
+    name, sep, val = str(text).strip().rpartition(":")
+    if not sep or not re.fullmatch(r"[-+]?[0-9]*\.?[0-9]+", val):
+        name, val = str(text).strip(), "1"
+    bad = name_problem(name, "file")
+    if bad:
+        refuse(f"--lora {text!r}: {bad} (give the file name in ComfyUI's loras/ folder, optionally :STRENGTH)")
+    strength = float(val)
+    if not -2.0 <= strength <= 2.0 or strength == 0:
+        refuse(f"--lora {text!r}: strength must be -2..2 and not 0 (default 1)")
+    return name, strength
+
+
+def extra_loras(a, meta, wid):
+    """--lora FILE[:S] of qwen-edit -> [{file, strength, size, sha256}] checked against the lock (set qwen-edit-loras):
+    an unknown LoRA is refused (2) before anything is sent."""
+    raw = getattr(a, "lora", None) or []
+    if not raw:
+        return []
+    xl = meta.get("extra_loras")
+    if not xl:
+        refuse(f"{wid}: --lora is not supported by this workflow")
+    if len(raw) > xl["max"]:
+        refuse(f"--lora: at most {xl['max']} extra LoRAs (got {len(raw)})")
+    lock = load_lock()
+    out = []
+    for text in raw:
+        name, strength = lora_arg(text)
+        if any(x["file"] == name for x in out):
+            refuse(f"--lora {name}: given twice")
+        e = next((m for m in lock["models"] if m["file"] == name and m["folder"] == "loras"
+                  and wid in (m.get("workflows") or []) and m.get("optional") == "--lora"), None)
+        if not e:
+            refuse(f"--lora {name}: not a LoRA of the lock for {wid}: add it to comfy.lock.json (set "
+                   "qwen-edit-loras: folder loras, workflows [qwen-edit], optional \"--lora\", size, sha256, licence)")
+        out.append({"file": name, "strength": strength, "size": e.get("size"), "sha256": e.get("sha256")})
+    return out
 
 
 def run_image(a, wid, template, meta, wf_sha):
@@ -1607,10 +2225,14 @@ def run_image(a, wid, template, meta, wf_sha):
                       drop=meta["ref_modes"][plan["ref_mode"]]["drop"])
         if plan["lora"]:
             values["lora"] = plan["lora"]
+        if plan["loras"]:
+            values["loras"] = [(x["file"], x["strength"]) for x in plan["loras"]]
     graph = build_graph(template, meta, values)
     bad = disallowed(graph) or dangling(graph)
     if bad:
         refuse(f"{wid}: filled graph is not runnable: {', '.join(bad)}")
+    plan_sha = graph_sha(graph)             # placeholder upload names: the same for every run of the same command
+    resume_check(a, plan_sha)
     models = model_entries(graph, lock)
     model = meta.get("ledger_model") or MODEL_PREFIX + wid
     speed = (f" (lightning {plan['lightning']} LoRA)" if edit else " (turbo LoRA)") if plan["turbo"] else ""
@@ -1623,8 +2245,11 @@ def run_image(a, wid, template, meta, wf_sha):
               + (" (center crop)" if plan["crop"] == "center" else "") + " lanczos")
         for i, p in enumerate(plan["refs"], 2):
             print(f"Picture {i}: {p} (ref-mode {plan['ref_mode']})")
+        for x in plan["loras"]:
+            print(f"extra LoRA {x['file']} strength {x['strength']:g}")
     print("models: " + ", ".join(f for *_, f in models))
     print(f"estimate ~{est:.0f} s of GPU (estimate; a session's first run also loads the models)")
+    auto_timeout(a, est)
     mdir = models_dir(layout(comfy_home()))
     if a.dry_run:
         if mdir and os.path.isdir(mdir):
@@ -1669,7 +2294,10 @@ def run_image(a, wid, template, meta, wf_sha):
     pid = str(uuid.uuid4())
     client_id = "film-lab-" + rid[:12]
     req = {"kind": "image", "model": model, "size": f"{w}x{h}", "count": 1, "out": a.out, "task_id": pid}
-    seed_note = f"seed={plan['seed']}"
+    seed_note = "; ".join(x for x in (f"seed={plan['seed']}", resume_tag(a)) if x)
+    if edit and plan["loras"]:
+        seed_note += "; " + "; ".join(f"lora={x['file']}:{x['strength']:g}" for x in plan["loras"])
+    job = {"seed": plan["seed"], "inputs": {v["path"]: v["sha256"] for v in inputs.values()}, "plan_sha256": plan_sha}
     ark.make_out_dir(a.out)
     hook = None
     steps = StepListener(client_id, meta.get("progress_node"))
@@ -1685,15 +2313,10 @@ def run_image(a, wid, template, meta, wf_sha):
         if not state["logged"]:
             ark.log_row(a, req, rid, status, "; ".join(x for x in (seed_note, note) if x), usage=usage)
             state["logged"] = True
+            if status != "ok":
+                job_status(a, status, cat or status)
             if hook and status != "ok":
                 hook.failed(f"{status}: {cat}" if cat else status)
-
-    def publish_steps(el):
-        for v, m in steps.drain():
-            print(f"step {v}/{m} elapsed {int(el)}s", flush=True)
-            if hook and m:
-                hook.update(min(0.99, v / m), f"step {v}/{m} · {int(el)} s", force=True, step=v, steps=m,
-                            eta=round(el / v * (m - v), 1) if v else None)
 
     try:                                    # everything after the pending row: an interrupt writes the final row
         hook = review_hook(a, "image")
@@ -1702,70 +2325,13 @@ def run_image(a, wid, template, meta, wf_sha):
             hook.start(f"{wid} · {w}x{h} · {plan['steps']} steps · ~{est:.0f} s GPU (estimate)")
         if steps.connect():
             steps.start()
-        try:
-            call("POST", "/prompt", {"prompt": graph, "client_id": client_id, "prompt_id": pid})
-        except ComfyError as e:
-            detail = e.body or str(e)
-            try:
-                j = json.loads(e.body or "")
-                errs = [f"{n}: " + "; ".join(x.get("message", "") + " " + str(x.get("details", ""))
-                                             for x in v.get("errors", [])) for n, v in (j.get("node_errors") or {}).items()]
-                detail = (j.get("error") or {}).get("message", "") + (" | " + " | ".join(errs) if errs else "")
-            except ValueError:
-                pass
-            final("failed", "prompt refused by ComfyUI: " + " ".join(detail.split())[:300], cat="prompt refused")
-            print(f"ComfyUI refused the prompt: {detail}", file=sys.stderr)
+        got = queue_and_wait(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook,
+                             steps=steps, t0=t0, job=job)
+        if got is None:
             return FAILED
-        print(f"queued prompt {pid} (req {rid[:12]})" + ("" if steps.ok else " · no websocket: progress by time"),
-              flush=True)
-        entry, last_state, last_print, errors = None, None, 0.0, 0
-        while True:
-            el = time.monotonic() - t0
-            try:
-                hist = call("GET", f"/history/{pid}")
-                errors = 0
-            except ComfyError as e:
-                errors += 1
-                if errors > POLL_ERRORS:
-                    gone = wait_gone(pid)           # the GPU lock stays held while the prompt may still run
-                    final("failed", f"polling stopped: {e}; {gone}", f"gpu_s={round(el, 1)}", cat="server lost")
-                    print(f"lost the server while polling ({e}); {gone}", file=sys.stderr)
-                    return FAILED
-                hist = {}
-            entry = hist.get(pid)
-            st = (entry or {}).get("status") or {}
-            if entry and (st.get("completed") or st.get("status_str") in ("success", "error")):
-                break
-            if el > a.timeout:
-                note = stop_prompt(pid)
-                final("interrupted", f"timeout after {a.timeout:g}s ({note})", f"gpu_s={round(el, 1)}", cat="timeout")
-                print(f"timeout after {a.timeout:g}s: prompt {pid} stopped ({note})", file=sys.stderr)
-                return FAILED
-            publish_steps(el)
-            if not steps.ok or steps.last is None:
-                s = queue_state(pid)
-                if hook and not steps.last:
-                    hook.update(min(0.99, el / est) if est else 0.0, f"{s} · {int(el)} s / ~{int(est)} s")
-                if s != last_state or el - last_print >= PROGRESS_SECONDS:
-                    print(f"step {s} elapsed {int(el)}s", flush=True)
-                    last_state, last_print = s, el
-            time.sleep(POLL_SECONDS)
-        wall = time.monotonic() - t0
-        steps.wait_last()
-        publish_steps(wall)
+        entry, wall = got
         gpu = gpu_seconds(entry, wall)
         usage = f"gpu_s={gpu:g}"
-        msgs = exec_messages(entry)
-        if st.get("status_str") != "success" or "execution_error" in msgs or "execution_interrupted" in msgs:
-            if "execution_interrupted" in msgs:
-                final("interrupted", "interrupted on the server", usage, cat="interrupted on the server")
-                print(f"prompt {pid} was interrupted", file=sys.stderr)
-                return FAILED
-            err = msgs.get("execution_error") or {}
-            why = f"{err.get('node_type', '?')} (node {err.get('node_id', '?')}): {err.get('exception_message', st)}"
-            final("failed", "execution error: " + " ".join(str(why).split())[:300], usage, cat="execution error")
-            print(f"ComfyUI execution error: {why}", file=sys.stderr)
-            return FAILED
         ext = meta["output"].get("ext", ".png")
         item = find_output(entry, meta["output"]["node"], ext)
         if not item:
@@ -1798,8 +2364,11 @@ def run_image(a, wid, template, meta, wf_sha):
         if edit:
             sidecar.update(lightning=plan["lightning"], denoise=plan["denoise"], ref_mode=plan["ref_mode"],
                            megapixels=plan["megapixels"], working_size=list(plan["work"]), crop=plan["crop"],
-                           input_size=[plan["in_width"], plan["in_height"]], inputs=inputs)
+                           input_size=[plan["in_width"], plan["in_height"]], inputs=inputs,
+                           loras=[{"file": x["file"], "strength": x["strength"], "sha256": x["sha256"]}
+                                  for x in plan["loras"]])
         write_json_atomic(a.out + ".json", sidecar)
+        job_done(a)
         final("ok", "", usage)
         if hook:
             # The gallery of the review build (#64): the prompt is shown there on purpose (the owner picks concepts
@@ -1847,6 +2416,7 @@ def start(a):
         return 0
     if host not in ("127.0.0.1", "localhost", "::1"):
         refuse(f"FILM_COMFY_URL {base_url()} is not this machine: start only launches a local server")
+    start_guard(host, port)
     home = comfy_home()
     lay = layout(home)
     if not lay:
@@ -1874,7 +2444,7 @@ def start(a):
     work = comfy_work()
     for kind in ("input", "output", "temp", "user"):
         cmd += [f"--{kind}-directory", os.path.join(work, kind)]
-    log = os.path.join(work, "server.log")
+    log = os.path.join(work, f"server-{datetime.date.today().isoformat()}.log")   # one per day, appended (#91)
     print("command: " + subprocess.list2cmdline(cmd))
     print(f"log: {log}")
     if a.dry_run:
@@ -1889,7 +2459,17 @@ def start(a):
         kw["start_new_session"] = True
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     with open(log, "ab") as lf:
+        lf.write(f"\n===== comfy.py start {ark.utc_now()} by {os.environ.get('FILM_AGENT') or 'main'} =====\n".encode())
+        lf.flush()
         proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env, **kw)
+    srv = {"pid": proc.pid, "started": ark.utc_now(), "url": base_url(), "log": os.path.abspath(log),
+           "by": (os.environ.get("FILM_AGENT") or "main")[:60]}
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        write_json_atomic(server_json_path(), srv)
+    except OSError as e:
+        warn(f"could not write {server_json_path()} ({e})")
+    journal("start", server_pid=proc.pid)
     print(f"started pid {proc.pid}; waiting up to {a.wait}s for {base_url()}", flush=True)
     t0 = time.monotonic()
     while time.monotonic() - t0 < a.wait:
@@ -1906,6 +2486,27 @@ def start(a):
     print(f"ComfyUI (pid {proc.pid}) is not answering after {a.wait}s; it may still be loading. Check {log} "
           "and run `comfy.py ping`", file=sys.stderr)
     return FAILED
+
+
+def start_guard(host, port):
+    """`start` refuses (exit 2, nothing launched, nothing killed) when a restart could hit a running job (#91):
+    another process holds the GPU lock for a `comfy run` (it may be waiting for its server); something listens on the
+    port but /system_stats does not answer (busy or hung, not down); server.json names a server process that still
+    runs."""
+    rb = "docs/RUNBOOK.md: ComfyUI tắt giữa job"
+    if port_open():
+        refuse(f"something listens on {host}:{port} but /system_stats does not answer: ComfyUI is busy (a long job) or "
+               f"hung, not down. Not starting a second server; check `python tools/gpu_run.py status` ({rb})")
+    srv = read_server()
+    if srv and pid_alive(srv.get("pid")):
+        refuse(f"server.json names ComfyUI pid {srv.get('pid')} (started {srv.get('started')} by {srv.get('by')}), "
+               f"which still runs: it may still be loading or be hung. Not starting another one ({rb})")
+    owner, free = gpu_run.status()
+    if free and hasattr(gpu_run, "status2"):          # a light `comfy run` may hold slot 2 alone
+        owner, free = gpu_run.status2()
+    if not free and owner and "comfy run" in str(owner.get("label", "")) and not gpu_run.held_by_parent():
+        refuse(f"the GPU is held by {gpu_run.describe(owner)}: that job may be waiting for its server to come back. "
+               f"Not restarting under it; wait until `python tools/gpu_run.py status` no longer shows it ({rb})")
 
 
 def _tail(path, n=20):
@@ -1984,6 +2585,9 @@ FAMILIES = (                               # first match wins (Qwen-Edit before 
     ("Wan", r"(^|[^a-z])wan(\d|[^a-z]|$)|umt5"),
     ("SeedVR2", r"seedvr"),
     ("Z-Image", r"z[_-]?image"),
+    ("MoGe", r"moge"),
+    ("Depth-Anything-3", r"depth[_-]?anything[_-]?3|(^|[^a-z])da3([^a-z]|$)"),
+    ("TRELLIS.2", r"trellis[_-]?2|dino[_-]?v3"),
 )
 FAMILY_ORDER = [f for f, _ in FAMILIES] + ["other"]
 GB = 1e9
@@ -2572,6 +3176,9 @@ def workflows_cmd(a):
             print(f"  graph: {len(graph)} nodes · verified against a live /object_info: "
                   f"{'yes' if meta.get('verified') else 'no (unverified)'}")
             continue
+        if meta.get("module"):
+            comfy_module(meta["module"]).describe(_Helpers(), graph, meta, lock)
+            continue
         if meta.get("kind") == "mesh":
             mesh3d().describe(_Helpers(), graph, meta, lock)
             continue
@@ -2630,6 +3237,7 @@ def interrupt(a):
         return FAILED
     running = {x[1] for x in q.get("queue_running") or [] if len(x) > 1}
     pending = {x[1] for x in q.get("queue_pending") or [] if len(x) > 1}
+    journal("interrupt", prompt_ids=[i for i in ids if i in running or i in pending][:10])
     failed = 0
     for pid in ids:
         if pid in running:
@@ -2656,12 +3264,21 @@ def interrupt(a):
 
 def free_cmd(a):
     """POST /free {unload_models, free_memory}: what `run` does before it releases the GPU lock, for the case a batch
-    stopped after a --keep-models call. Never starts or queues anything (ComfyUI unloads after its current job)."""
+    stopped after a --keep-models call. Never starts or queues anything (ComfyUI unloads after its current job).
+    It takes the GPU lock without waiting (#91): while another job holds it (or waits in the queue) /free would
+    unload the models under that job, so it is refused (exit 2)."""
+    agent = (os.environ.get("FILM_AGENT") or "").strip()
     try:
-        call("POST", "/free", {"unload_models": True, "free_memory": True}, timeout=10)
-    except ComfyError as e:
-        print(f"ComfyUI is not reachable at {base_url()} ({e}): nothing to free", file=sys.stderr)
-        return FAILED
+        with gpu_run.gpu_lock(f"{agent + ': ' if agent else ''}comfy free", 0, quiet=True):
+            try:
+                call("POST", "/free", {"unload_models": True, "free_memory": True}, timeout=10)
+            except ComfyError as e:
+                print(f"ComfyUI is not reachable at {base_url()} ({e}): nothing to free", file=sys.stderr)
+                return FAILED
+    except gpu_run.GpuBusy as e:
+        who = gpu_run.describe(e.holder) if e.holder else "jobs waiting in the GPU queue"
+        refuse(f"/free would unload the models under {who}: wait until it ends (python tools/gpu_run.py status)")
+    journal("free")
     print(f"comfy: asked ComfyUI at {base_url()} to unload its models (POST /free)")
     return 0
 
@@ -2729,15 +3346,34 @@ r.add_argument("--denoise", type=float, default=None,
                help="qwen-edit: 1.0 (default) redraws image 1; 0.6-0.85 keeps its shapes")
 r.add_argument("--ref-mode", choices=["full", "vl"], default=None,
                help="qwen-edit: full (default: refs are also reference latents) | vl (refs only seen by the VL encoder)")
+r.add_argument("--lora", action="append", default=None, metavar="FILE[:S]",
+               help="qwen-edit: an extra LoRA of the lock (set qwen-edit-loras), strength -2..2 (default 1); "
+                    "repeat, at most 3")
 r.add_argument("--octree", type=int, default=None, help="hunyuan3d: mesh grid 256 (default) | 512 (finer, ~3 min)")
-r.add_argument("--allow-bg", action="store_true", help="hunyuan3d: send an image whose border is not plain white")
+r.add_argument("--allow-bg", action="store_true",
+               help="hunyuan3d, trellis2: send an image whose border is not plain white")
+r.add_argument("--detail", type=int, default=None, help="moge, moge-pano: resolution level 0..9 (default 9, most detail)")
+r.add_argument("--fov", type=float, default=None, help="moge: horizontal field of view in degrees (default 0 = estimated)")
+r.add_argument("--edge", type=float, default=None,
+               help="moge, moge-pano: drop mesh faces across depth jumps above this share (default 0.04; 0 = off)")
+r.add_argument("--refine", type=int, default=None, help="moge, moge-pano: MoGe-3 refine steps 0..8 (default 3)")
+r.add_argument("--video", default=None, metavar="CLIP.mp4",
+               help="da3: depth of every frame of this clip (--out = a new folder <name>_depth_v<NN>)")
+r.add_argument("--work-px", type=int, default=None,
+               help="da3: working resolution, a multiple of 14 (default 1008 for a still, 504 for a clip)")
+r.add_argument("--voxel-res", type=int, default=None, help="trellis2: shape resolution 1024 | 1536 (default 1536)")
+r.add_argument("--faces", type=int, default=None, help="trellis2: triangle budget of the GLB (default 200000)")
+r.add_argument("--texture-size", type=int, default=None,
+               help="trellis2: PBR texture size 1024 | 2048 | 4096 (default 2048)")
 r.add_argument("--out", required=True,
                help="<clips>/<name>_v<NN>.mp4 | <concepts>/<id>_v<NN>.png | <dir>/<id>_v<NN>.png | "
-                    "<asset>_raw_v<NN>.glb (must not exist)")
+                    "<asset>_raw_v<NN>.glb | <dir>/<name>_v<NN>.glb (moge) | <dir>/<name>_depth_v<NN> (da3 --video) "
+                    "(must not exist)")
 r.add_argument("--ledger", default=None, help="the episode's ledger.csv (env FILM_LEDGER)")
 r.add_argument("--no-ledger", action="store_true", help="ad-hoc test without a ledger (main session only)")
 r.add_argument("--dry-run", action="store_true", help="validate and print the filled graph summary; send nothing")
-r.add_argument("--timeout", type=positive_float, default=2400, help="seconds before the job is interrupted (2400)")
+r.add_argument("--timeout", type=positive_float, default=None,
+               help="seconds before the job is interrupted (default: auto, max(2400, 3 x the GPU estimate))")
 r.add_argument("--review", default=None, metavar="BUILD",
                help="publish progress + the clip/image to the review server (env FILM_REVIEW_BUILD; tools/review/)")
 r.add_argument("--keep-models", action="store_true",
@@ -2756,8 +3392,18 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
         except (AttributeError, ValueError):
             pass
+    argv = list(sys.argv[1:] if argv is None else argv)
+    resume = None
+    if argv[:1] == ["run"] and any(t == "--resume" or t.startswith("--resume=") for t in argv[1:]):
+        argv, resume = resume_argv(argv)            # replays <out>.job.json (#91)
     a = p.parse_args(argv)
     if a.cmd == "run":
+        a.run_argv = argv[1:]                       # recorded in <out>.job.json for --resume (seed pinned there)
+        a.timeout_explicit = a.timeout is not None
+        if a.timeout is None:
+            a.timeout = TIMEOUT_FLOOR               # numeric for every workflow; run/run_image/mesh3d raise it (auto)
+        a.resume_job = resume
+        a.resume_of = (resume or {}).get("req")
         prev = {}
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:

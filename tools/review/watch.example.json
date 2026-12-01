@@ -1,0 +1,15 @@
+{
+  "dirs": ["characters", "locations", "q01t03/renders3d"],
+  "glb": {
+    "preview": true,
+    "full": true,
+    "preview_tris": 300000,
+    "draco": true,
+    "animations": "auto",
+    "max_glb_mb": 60,
+    "decimate": null,
+    "preview_from_glb": true
+  },
+  "since": 12,
+  "interval": 5
+}

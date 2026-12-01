@@ -49,7 +49,8 @@ PRESETS = {
         "width": ("num", 1, 5000), "depth": ("num", 1, 5000)}},
     "ground": {"height": 0.0, "actions": (), "params": {
         "width": ("num", 1, 5000), "depth": ("num", 1, 5000), "relief": ("num", 0, 50), "seed": ("int", 0, 2 ** 31 - 1)}},
-    "giot": {"height": 1.0, "actions": ("idle", "hop", "walk", "wave"), "params": {
+    "giot": {"height": 1.0, "actions": ("idle", "hop", "walk", "wave"),
+             "parts": ("body", "hipL", "hipR", "shoulderL", "shoulderR"), "params": {
         "body": ("color", None, None), "cheek": ("color", None, None)}},
     "cyc": {"height": 0.0, "actions": (), "params": {
         "width": ("num", 0.5, 5000), "depth": ("num", 0.5, 5000), "back": ("num", 0.1, 5000),
@@ -72,7 +73,10 @@ TURNTABLE_VIEWS = {"front": 0.0, "34": 35.0, "side": 90.0, "back": 180.0, "head"
 TURNTABLE_DEFAULTS = {"fill": 0.7, "stills": [], "front": 0.0, "backdrop": "cyc", "head_bone": "head", "lens": 50.0,
                       "studio": False}
 BACKDROPS = ("cyc", "none")
-WORLD_KEYS = {"paper", "ink", "mist", "mist_range", "sun", "hdri", "hdri_strength", "hdri_rot", "sun_strength"}
+WORLD_KEYS = {"paper", "ink", "mist", "mist_range", "sun", "hdri", "hdri_strength", "hdri_rot", "sun_strength",
+              "mist_volume"}
+MIST_RECIPES = ("cheap", "final")          # tools/blender/mist.py RECIPES (issue #110)
+MIST_VOLUME_KEYS = {"recipe", "density", "height", "color", "far"}
 # look `realistic`: preset roles that get a PBR texture set from `materials` (role -> texture id, folder or object)
 MATERIAL_ROLES = ("mountain", "rock", "ground", "water", "trunk", "foliage", "prim")
 MATERIAL_KEYS = {"tex", "scale", "displace"}
@@ -84,7 +88,16 @@ HDRI_EXT = (".hdr", ".exr")
 ASSET_KEYS = {"id", "src", "at", "rot", "scale", "fit", "color", "ink", "params", "anim", "mask", "lines", "note"}
 ANIM_KEYS = {"action", "path", "ease", "face_path", "speed", "fps"}
 CAMERA_KEYS = {"move", "from", "to", "target", "target_to", "aim", "lens", "lens_to", "roll", "ease", "t", "amount",
-               "degrees", "rise"}
+               "degrees", "rise", "dof"}
+# camera.dof (issue #79): depth of field and rack focus. keys[].ease shapes the span to the next key (compose's
+# keys.js convention); `hold` keeps the key's focus until the next one (a snap).
+DOF_KEYS = {"enabled", "fstop", "focus", "blades", "rotation", "ratio", "ease", "space", "keys"}
+DOF_KEY_KEYS = {"t", "focus", "fstop", "ease"}
+DOF_EASES = EASES + ("hold",)
+DOF_SPACES = ("diopter", "distance")         # racks move evenly in 1/d (a lens ring) or in metres
+DOF_DEFAULTS = {"enabled": True, "fstop": 2.8, "blades": 0, "rotation": 0.0, "ratio": 1.0, "space": "diopter"}
+FSTOP_RANGE = (0.5, 128)
+MIN_FOCUS = 0.05                             # metres: a target at or behind the camera focuses here
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -272,6 +285,8 @@ def validate(data, base_dir=None):
             _range(err, "world.hdri_rot", world["hdri_rot"], -360, 360)
         if "sun_strength" in world:
             _range(err, "world.sun_strength", world["sun_strength"], 0, 50)
+        if "mist_volume" in world:
+            _validate_mist_volume(err, world["mist_volume"])
     if "asset_root" in data:
         r = data["asset_root"]
         if not (isinstance(r, str) and r):
@@ -284,6 +299,8 @@ def validate(data, base_dir=None):
     seconds = data.get("seconds", DEFAULTS["seconds"]) if _num(data.get("seconds", 5)) else DEFAULTS["seconds"]
     ids = _validate_assets(err, data.get("assets"), base_dir, seconds)
     _validate_camera(err, data.get("camera"), ids, data.get("assets") if isinstance(data.get("assets"), list) else [])
+    if isinstance(data.get("camera"), dict) and "dof" in data["camera"]:
+        _validate_dof(err, data["camera"]["dof"], ids, base_dir, seconds, "turntable" in data)
     if "turntable" in data:
         _validate_turntable(err, data["turntable"], ids)
 
@@ -301,6 +318,27 @@ def validate(data, base_dir=None):
         if not (_vec(dr, 2) and 0 < dr[0] < dr[1]):
             err.add("depth_range", "must be [near, far] metres with 0 < near < far")
     return list(err)
+
+
+def _validate_mist_volume(err, mv):
+    """world.mist_volume: "cheap" | "final" | {recipe, density, height, color, far} (a mist box over the camera
+    frustum, built by scene.py with tools/blender/mist.py)."""
+    p = "world.mist_volume"
+    if isinstance(mv, str):
+        if mv not in MIST_RECIPES:
+            err.add(p, f"{mv!r} is not one of {', '.join(MIST_RECIPES)} (or an object)")
+        return
+    if not isinstance(mv, dict):
+        err.add(p, "must be \"cheap\", \"final\" or an object {recipe, density, height, color, far}")
+        return
+    _unknown(err, mv, MIST_VOLUME_KEYS, p)
+    if "recipe" in mv and mv["recipe"] not in MIST_RECIPES:
+        err.add(f"{p}.recipe", f"{mv['recipe']!r} is not one of {', '.join(MIST_RECIPES)}")
+    for k, lo, hi in (("density", 1e-7, 1.0), ("height", 0.1, 1e5), ("far", 10.0, 2e5)):
+        if k in mv:
+            _range(err, f"{p}.{k}", mv[k], lo, hi)
+    if "color" in mv and not (isinstance(mv["color"], str) and HEX_RE.match(mv["color"])):
+        err.add(f"{p}.color", "must be a colour '#rrggbb'")
 
 
 def _validate_turntable(err, tt, ids):
@@ -543,6 +581,133 @@ def _validate_camera(err, cam, ids, assets):
             err.add("camera.target", "is where the camera stands")
 
 
+def parse_focus(focus):
+    """A camera.dof focus -> ("asset", id, part or None) | ("distance", metres) | ("point", [x, y, z]) | None.
+    An asset id has no dot (ID_RE), so `ho-giao.hand.L` is asset `ho-giao`, bone `hand.L`."""
+    if isinstance(focus, str) and focus:
+        aid, _, part = focus.partition(".")
+        return ("asset", aid, part or None)
+    if _num(focus):
+        return ("distance", float(focus))
+    if _vec(focus):
+        return ("point", [float(x) for x in focus])
+    return None
+
+
+def gltf_names(path):
+    """Node names (bones included) of a .glb/.gltf, read from its JSON (stdlib). Raises ValueError/OSError."""
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if head[:4] == b"glTF":
+            n, kind = struct.unpack("<II", f.read(8))
+            if kind != 0x4E4F534A:
+                raise ValueError("first GLB chunk is not JSON")
+            doc = json.loads(f.read(n).decode("utf-8"))
+        else:
+            doc = json.loads((head + f.read()).decode("utf-8"))
+    return [str(nd.get("name")) for nd in doc.get("nodes") or [] if nd.get("name")]
+
+
+def _focus_ok(err, path, focus, ids, base_dir):
+    kind = parse_focus(focus)
+    if kind is None:
+        err.add(path, "must be an asset id, <asset>.<bone|object>, metres (number) or [x, y, z]")
+        return
+    if kind[0] == "distance":
+        if not MIN_FOCUS <= kind[1] <= 100000:
+            err.add(path, f"distance must be between {MIN_FOCUS} and 100000 metres (got {kind[1]:g})")
+        return
+    if kind[0] != "asset":
+        return
+    aid, part = kind[1], kind[2]
+    if aid not in ids:
+        err.add(path, f"unknown asset {aid!r} ({', '.join(ids) or 'none'})")
+        return
+    if part is None:
+        return
+    src = ids[aid].get("src")
+    sk = _src_kind(src)
+    if sk == "preset":
+        parts = PRESETS.get(src[7:], {}).get("parts", ())
+        if part not in parts:
+            err.add(path, f"{src} has no part {part!r} ({', '.join(parts) or 'none'})")
+    elif sk == "prim":
+        err.add(path, f"primitive {src} has no parts (focus on {aid!r})")
+    elif sk == "file" and base_dir is not None:
+        fpath = _abs(base_dir, src)
+        if os.path.isfile(fpath):
+            try:
+                names = gltf_names(fpath)
+            except (OSError, ValueError) as e:
+                err.add(path, f"cannot read the node names of {os.path.basename(src)}: {e}")
+                return
+            if part not in names:
+                shown = ", ".join(names[:12]) + (", ..." if len(names) > 12 else "")
+                err.add(path, f"bone/node {part!r} not found in {os.path.basename(src)} ({shown or 'no named nodes'})")
+    # .blend parts are checked inside Blender (blender.py check --deep, and at render time)
+
+
+def _validate_dof(err, dof, ids, base_dir, seconds, turntable=False):
+    p = "camera.dof"
+    if not isinstance(dof, dict):
+        err.add(p, "must be an object {fstop, focus, keys, ...}")
+        return
+    if turntable:
+        err.add(p, "turntable specs do not use depth of field (the camera is framed on the asset)")
+    _unknown(err, dof, DOF_KEYS, p)
+    if "enabled" in dof and not isinstance(dof["enabled"], bool):
+        err.add(f"{p}.enabled", "must be true or false")
+    if "fstop" in dof:
+        _range(err, f"{p}.fstop", dof["fstop"], *FSTOP_RANGE)
+    if "blades" in dof:
+        b = dof["blades"]
+        if not _int(b) or not (b == 0 or 3 <= b <= 16):
+            err.add(f"{p}.blades", "must be 0 (round) or 3..16")
+    if "rotation" in dof:
+        _range(err, f"{p}.rotation", dof["rotation"], -180, 180)
+    if "ratio" in dof:
+        _range(err, f"{p}.ratio", dof["ratio"], 0.25, 4)
+    if "ease" in dof and dof["ease"] not in DOF_EASES:
+        err.add(f"{p}.ease", f"{dof['ease']!r} is not one of {', '.join(DOF_EASES)}")
+    if "space" in dof and dof["space"] not in DOF_SPACES:
+        err.add(f"{p}.space", f"{dof['space']!r} is not one of {', '.join(DOF_SPACES)}")
+    if "focus" in dof:
+        _focus_ok(err, f"{p}.focus", dof["focus"], ids, base_dir)
+    keys = dof.get("keys")
+    if keys is None:
+        if "focus" not in dof:
+            err.add(f"{p}.focus", "missing (an asset id, <asset>.<bone>, metres or [x, y, z]; or give keys)")
+        return
+    if not isinstance(keys, list) or not keys:
+        err.add(f"{p}.keys", "must be a non-empty list of {t, focus, fstop?, ease?}")
+        return
+    last = None
+    for j, k in enumerate(keys):
+        kp = f"{p}.keys[{j}]"
+        if not isinstance(k, dict):
+            err.add(kp, "must be an object {t, focus, fstop?, ease?}")
+            continue
+        _unknown(err, k, DOF_KEY_KEYS, kp)
+        t = k.get("t")
+        if not _num(t):
+            err.add(f"{kp}.t", "missing (seconds)" if "t" not in k else "must be a number (seconds)")
+        else:
+            if t < 0 or t > seconds + 1e-9:
+                err.add(f"{kp}.t", f"time {t:g} is outside the shot (0..{seconds:g} s)")
+            if last is not None and t <= last:
+                err.add(f"{kp}.t", "times must increase")
+            last = t
+        if "focus" not in k:
+            err.add(f"{kp}.focus", "missing")
+        else:
+            _focus_ok(err, f"{kp}.focus", k["focus"], ids, base_dir)
+        if "fstop" in k:
+            _range(err, f"{kp}.fstop", k["fstop"], *FSTOP_RANGE)
+        if "ease" in k and k["ease"] not in DOF_EASES:
+            err.add(f"{kp}.ease", f"{k['ease']!r} is not one of {', '.join(DOF_EASES)}")
+
+
 # ------------------------------------------------------------------ defaults
 def normalize(data):
     """A deep copy of a valid spec with every default filled in."""
@@ -569,6 +734,11 @@ def normalize(data):
         c.setdefault("degrees", MOVE_DEGREES[c["move"]])
     if "aim" not in c:
         c["aim"] = default_aim(d, c["target"])
+    if "dof" in c:
+        dof = c["dof"]
+        for k, v in DOF_DEFAULTS.items():
+            dof.setdefault(k, v)
+        dof.setdefault("ease", c["ease"])
     if "turntable" in d:
         for k, v in TURNTABLE_DEFAULTS.items():
             d["turntable"].setdefault(k, json.loads(json.dumps(v)))
@@ -853,6 +1023,24 @@ def path_heading(asset, t, dt=1.0 / 24):
     return math.degrees(math.atan2(dx, -dy))
 
 
+def heading_series(asset, fps, n):
+    """Unwrapped yaw (degrees) of an asset that faces its path, for frames 1..n at fps: path_heading per frame with
+    every step moved by whole turns to the nearest of the previous one (#111), so a path that circles past +-180
+    degrees never jumps 360 in one frame, and any --frames subset gets the same values. None without a path."""
+    out, prev = [], None
+    for f in range(1, n + 1):
+        y = path_heading(asset, frame_time(f, fps), 1.0 / fps)
+        if y is None:
+            if prev is None:
+                return None
+            y = prev
+        elif prev is not None:
+            y += 360.0 * round((prev - y) / 360.0)
+        out.append(y)
+        prev = y
+    return out
+
+
 def _point(shot, target, t):
     if isinstance(target, str):
         a = next(x for x in shot["assets"] if x["id"] == target)
@@ -920,6 +1108,113 @@ def camera_at(shot, t, fps=None):
     return {"pos": pos, "target": target, "lens": float(lens), "roll": float(cam.get("roll", 0.0))}
 
 
+# ------------------------------------------------------------------ focus (camera.dof, issue #79)
+def focus_point(shot, focus, t, resolve=None):
+    """World point of an asset focus at t: resolve(focus_text, t) when given (scene.py reads the bone/object inside
+    Blender), else the asset's position plus its default aim (half its nominal height)."""
+    kind = parse_focus(focus)
+    if kind[0] == "point":
+        return kind[1]
+    if resolve is not None:
+        return [float(x) for x in resolve(focus, t)]
+    a = next(x for x in shot["assets"] if x["id"] == kind[1])
+    return _add(asset_position(a, t), default_aim(shot, kind[1]))
+
+
+def focus_depth(cam, point):
+    """Distance of the focus plane through `point` from a camera {pos, target}: the depth along the view axis."""
+    f = _sub(cam["target"], cam["pos"])
+    n = math.sqrt(sum(x * x for x in f)) or 1.0
+    return sum(x * y for x, y in zip(_sub(point, cam["pos"]), f)) / n
+
+
+def _focus_distance(shot, focus, t, cam, resolve):
+    kind = parse_focus(focus)
+    if kind[0] == "distance":
+        return kind[1], False
+    d = focus_depth(cam, focus_point(shot, focus, t, resolve))
+    return (max(d, MIN_FOCUS), d < MIN_FOCUS)
+
+
+def _label(focus):
+    if _num(focus):
+        return f"{focus:g} m"
+    if isinstance(focus, str):
+        return focus
+    return "[" + ", ".join(f"{x:g}" for x in focus) + "]"
+
+
+def focus_at(shot, t, fps=None, resolve=None):
+    """Focus of a normalized shot at t seconds -> {"distance", "fstop", "target", "behind"} or None without
+    camera.dof. Every key's distance is measured at t (a moving subject stays in focus), so between keys the rack
+    eases from the subject's current distance to the other's; space diopter eases 1/d (an even pull on the lens
+    ring), distance eases metres. The f-stop eases in stops. Held before the first and after the last key."""
+    dof = shot["camera"].get("dof")
+    if not dof:
+        return None
+    cam = camera_at(shot, t, fps)
+    base_fstop = float(dof.get("fstop", DOF_DEFAULTS["fstop"]))
+    keys = dof.get("keys") or [{"t": 0.0, "focus": dof["focus"]}]
+    if t <= keys[0]["t"] or len(keys) == 1:
+        a = b = keys[0]
+        u = 0.0
+    elif t >= keys[-1]["t"]:
+        a = b = keys[-1]
+        u = 0.0
+    else:
+        i = max(j for j, k in enumerate(keys) if k["t"] <= t)
+        a, b = keys[i], keys[i + 1]
+        name = a.get("ease", dof.get("ease", "inout"))
+        u = 0.0 if name == "hold" else ease(name, (t - a["t"]) / (b["t"] - a["t"]))
+    da, ba = _focus_distance(shot, a["focus"], t, cam, resolve)
+    db, bb = _focus_distance(shot, b["focus"], t, cam, resolve) if b is not a else (da, ba)
+    if dof.get("space", "diopter") == "distance":
+        d = da + (db - da) * u
+    else:
+        d = 1.0 / ((1.0 - u) / da + u / db)
+    fa, fb = float(a.get("fstop", base_fstop)), float(b.get("fstop", base_fstop))
+    fstop = math.exp(math.log(fa) + (math.log(fb) - math.log(fa)) * u)
+    near = a if u < 0.5 else b
+    return {"distance": d, "fstop": fstop, "target": _label(near["focus"]), "behind": bool(ba if u < 0.5 else bb)}
+
+
+def dof_summary(shot):
+    """' · dof f/2 rack 2 keys' / ' · dof f/8 @ 12 m' / ' · dof off' / '' (no camera.dof)."""
+    dof = shot["camera"].get("dof")
+    if not dof:
+        return ""
+    if not dof.get("enabled", True):
+        return " · dof off"
+    keys = dof.get("keys")
+    what = f"rack {len(keys)} keys" if keys else f"@ {_label(dof['focus'])}"
+    srcs = {a["id"]: a.get("src", "") for a in shot["assets"]}
+    blend_parts = [f for f in [dof.get("focus")] + [k.get("focus") for k in keys or []]
+                   if isinstance(f, str) and "." in f and _src_kind(srcs.get(f.split(".")[0])) == "blend"]
+    note = " (.blend bone/object: checked by check --deep)" if blend_parts else ""
+    return f" · dof f/{dof.get('fstop', DOF_DEFAULTS['fstop']):g} {what}{note}"
+
+
+# ------------------------------------------------------------------ motion test camera (#86)
+MOTION_VIEWS = {"side": (1.0, 0.0), "front": (0.0, 1.0)}     # direction the camera looks along (x, y)
+
+
+def motion_camera(lo, hi, view, size, lens=50.0, fill=0.8):
+    """Static camera of a motion test clip: the bounding box [lo, hi] of the asset over the whole action fills
+    `fill` of the frame, seen level from the side (from -X, looking +X) or the front (from -Y, looking +Y: the
+    asset's front, the same convention as path_heading and the turntable). -> {"pos", "target", "lens", "roll",
+    "distance"}."""
+    dx, dy = MOTION_VIEWS[view]
+    tan_v = sensor_height(size) / (2.0 * lens)
+    tan_h = tan_v * size[0] / float(size[1])
+    c = [(a + b) / 2.0 for a, b in zip(lo, hi)]
+    ext = [max(b - a, 1e-3) for a, b in zip(lo, hi)]
+    wide = ext[1] if view == "side" else ext[0]
+    deep = ext[0] if view == "side" else ext[1]
+    d = max(ext[2] / (fill * 2.0 * tan_v), wide / (fill * 2.0 * tan_h)) + deep / 2.0
+    pos = [c[0] - dx * d, c[1] - dy * d, c[2]]
+    return {"pos": pos, "target": c, "lens": float(lens), "roll": 0.0, "distance": d}
+
+
 # ------------------------------------------------------------------ files
 def load(path):
     """(data, errors) of a shot3d.json file; errors already as 'path: reason'."""
@@ -938,4 +1233,5 @@ def summary(shot, preview=False):
     w, h, fps, n = timeline(shot, preview)
     assets = ", ".join(f"{a['id']}={a['src']}" for a in shot["assets"])
     return (f"{w}x{h} {fps} fps {n} frames ({shot['seconds']} s) · look {shot['look']} · engine {shot['engine']} · "
-            f"camera {shot['camera']['move']} · assets {assets} · passes {','.join(shot['passes']) or 'none'}")
+            f"camera {shot['camera']['move']}{dof_summary(shot)} · assets {assets} · passes "
+            f"{','.join(shot['passes']) or 'none'}")

@@ -3,6 +3,7 @@
   blender -b --factory-startup --python-exit-code 1 -P tools/blender/scene.py -- --spec S --out D
           [--frames A:B | --frames 1,120] [--preview] [--engine eevee|cycles] [--passes depth,normal,line,mask|none]
           [--look L] [--samples N] [--size WxH] [--mp4 PATH] [--no-dof] [--allow-rotation-jumps] [--pose-only]
+          [--preset NAME] [--lod-mode auto|path|camera|off] [--mist keep|cheap|final|compositor|hide]
 
 Writes into --out: beauty/0001.png ... (8-bit RGB), depth/ (16-bit grey, the fixed depth_range of the spec mapped
 near = white, far and sky = black; never normalized per frame), normal/ (16-bit RGB, camera space, 0.5 = 0; the sky is
@@ -21,6 +22,10 @@ Before the first frame every keyed rotation channel the assets play is scanned (
 unwrapped (spec.heading_series).
 --pose-only (blender.py check --deep): build and pose every frame (or --frames), set up no engine and render nothing,
 write <out>/pose.json v1 {version, frames: [{frame, focus}], checks: {rotation}, errors, objects, camera, world, scene}.
+--preset (tools/blender/render_presets.json, issue #108) sets the engine, samples, bounces, motion blur and the render
+size (render_height); --lod-mode freezes camera-distance LOD of geometry-nodes hosts (from .blend assets) along the
+whole camera move (#109); world.mist_volume builds a mist box over the camera frustum, --mist / the preset's mist
+picks its recipe (#110). render.json gets preset, render_size, preset_skipped, lod, mist.
 Progress lines on stdout start with "film-blender:". Exit code 1 (via --python-exit-code) on any error.
 """
 import argparse
@@ -51,6 +56,9 @@ looks = _load("looks")
 presets = _load("presets")
 motion = _load("motion")
 motion_bpy = _load("motion_bpy")
+render_presets = _load("render_presets")
+lodpath = _load("lodpath")
+mist = _load("mist")
 
 
 def say(msg):
@@ -74,6 +82,9 @@ def parse(argv):
     p.add_argument("--allow-rotation-jumps", action="store_true",
                    help="a 360-degree rotation step is a warning in render.json instead of an error")
     p.add_argument("--pose-only", action="store_true", help="build and pose the shot, write pose.json, render nothing")
+    p.add_argument("--preset", default=None)
+    p.add_argument("--lod-mode", default="auto", choices=("auto", "path", "camera", "off"))
+    p.add_argument("--mist", default=None, choices=mist.MODES)
     return p.parse_args(argv)
 
 
@@ -706,6 +717,49 @@ def pose_only(a, frames, fps, pose, rot, cam, sc, out, errors=()):
         json.dump(info, f, indent=2)
     say(f"done: pose only, {len(log)} frames, {len(rot)} rotation finding(s), {len(errors)} error(s) -> {out}")
 
+# ------------------------------------------------------------------ fast pipeline hooks (#108 #109 #110)
+def _shot_cams(shot, fps, n):
+    """Camera positions and forward vectors of the shot at every frame (spec.camera_at)."""
+    cams = []
+    for f in range(1, n + 1):
+        c = spec.camera_at(shot, spec.frame_time(f, fps), fps)
+        d = [c["target"][i] - c["pos"][i] for i in range(3)]
+        ln = math.sqrt(sum(x * x for x in d)) or 1.0
+        cams.append({"pos": [float(x) for x in c["pos"]], "forward": [x / ln for x in d], "lens": c["lens"]})
+    return cams
+
+
+def fast_setup(sc, shot, a, preset, fps, n, size):
+    """--preset, --lod-mode and the mist on the built shot. -> render.json fields preset_skipped, lod, mist."""
+    out = {"preset_skipped": render_presets.apply(sc, preset, say) if preset else []}
+    cams = _shot_cams(shot, fps, n)
+    out["lod"] = lodpath.apply_scene(sc, [c["pos"] for c in cams], a.lod_mode, say=say)
+    mode = a.mist or (preset or {}).get("mist", "keep")
+    mv = shot["world"].get("mist_volume")
+    if mv is not None and mode not in ("hide", "compositor"):
+        st = mist.spec_mist(mv)
+        if mode in ("cheap", "final"):
+            st["recipe"] = mode
+        W, H = size
+        lens = min(c["lens"] for c in cams)
+        fov_v = math.degrees(2 * math.atan(sensor_height(shot["size"]) / 2 / lens))
+        fov_h = math.degrees(2 * math.atan(math.tan(math.radians(fov_v) / 2) * W / H))
+        zs = [c["pos"][2] for c in cams]
+        box = mist.frustum_box(cams, float(st["far"]), fov_h, fov_v, min(0.0, min(zs)) - 10.0,
+                               max(zs + [0.0]) + 3 * float(st["height"]))
+        ob = mist.build_volume(sc, st, box)
+        out["mist"] = {"mode": "spec", "recipe": st["recipe"], "object": ob.name,
+                       "box_m": [round(box[1][i] - box[0][i], 1) for i in range(3)]}
+        say(f"mist volume {st['recipe']}: box {out['mist']['box_m']} m over the camera frustum")
+    else:
+        if mv is not None and mode == "compositor":
+            st = mist.spec_mist(mv)
+            out["mist"] = mist.compositor_mist(sc, color=st["color"], depth=float(st["far"]) * 0.4)
+            out["mist"]["mode"] = "compositor"
+        else:
+            out["mist"] = mist.apply(sc, mode, say=say)
+    return out
+
 
 # ------------------------------------------------------------------ main
 def main():
@@ -732,8 +786,14 @@ def main():
     if a.size:
         W, H = (int(x) for x in a.size.lower().split("x"))
     frames = spec.parse_frames(a.frames, n) if a.frames else list(range(1, n + 1))
+    preset = render_presets.get(a.preset) if a.preset else None
+    if preset and preset["engine"] in spec.ENGINES:
+        shot["engine"] = preset["engine"]
+    spec_size = (W, H)
+    if preset:
+        W, H = render_presets.render_size(preset, (W, H))
     engine = shot["engine"]
-    samples = a.samples or shot.get("samples") or cfg["samples"][engine][1 if a.preview else 0]
+    samples = (preset or {}).get("samples") or a.samples or shot.get("samples") or         cfg["samples"][engine][1 if a.preview else 0]
     seed = int(shot["seed"])
 
     for o in list(bpy.data.objects):
@@ -844,6 +904,7 @@ def main():
     if tstate and tstate["tt"]["studio"]:
         _studio(sc, keep_world=bool(ctx.hdri_path))
     outs = setup_compositor(sc, out, shot["passes"], masks, shot["depth_range"], float(cfg.get("grain", 0)), H)
+    fast = fast_setup(sc, shot, a, preset, fps, n, (W, H))
 
     os.makedirs(os.path.join(out, "beauty"), exist_ok=True)
     say(f"scene built: {W}x{H} {fps} fps, {len(frames)} of {n} frames, look {shot['look']}, engine {engine} "
@@ -911,6 +972,7 @@ def main():
     info["dof"] = ({"enabled": dof_on, "fstop": dof["fstop"], "blades": dof["blades"], "space": dof["space"],
                     "no_dof": bool(a.no_dof), "focus": focus_log} if dof else None)
     info["checks"] = {"rotation": rot, "rotation_jumps_allowed": bool(a.allow_rotation_jumps)}
+    info.update(preset=preset["name"] if preset else None, render_size=[W, H], spec_size=list(spec_size), **fast)
     if tstate:
         c = tstate["camera"]
         info["turntable"] = {"asset": tstate["asset"]["id"], "fill": tstate["tt"]["fill"], "front": tstate["tt"]["front"],

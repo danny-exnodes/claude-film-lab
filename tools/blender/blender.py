@@ -158,6 +158,39 @@ class Stopped(BaseException):
 CLAIM = ".film-claim"          # in an --out folder while a job owns it (from before the GPU wait to the end)
 
 
+class _Host:
+    """blender.py's globals as live attributes (tests patch them): the `bl` handed to the CLI modules."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def _cli_modules():
+    """The CLI modules of CLI_MODULES that exist in this checkout (loaded once)."""
+    global _CLI
+    if _CLI is None:
+        _CLI = []
+        for name in CLI_MODULES:
+            path = os.path.join(HERE, name + ".py")
+            if os.path.isfile(path):
+                sp_ = importlib.util.spec_from_file_location("film_blender_" + name, path)
+                mod = importlib.util.module_from_spec(sp_)
+                sp_.loader.exec_module(mod)
+                _CLI.append(mod)
+    return _CLI
+
+
+def scene_arg(text):
+    """`FILE.blend[#Camera]` -> (absolute .blend path, camera name or None); Refused unless it is an existing .blend."""
+    path, _, cam = str(text).partition("#")
+    if not path.lower().endswith(".blend") or not os.path.isfile(path):
+        raise Refused(f"--scene {text}: not an existing .blend file")
+    return os.path.abspath(path), (cam or None)
+
+
 # ------------------------------------------------------------------ finding Blender
 def _version_key(path):
     """(5, 3) from .../Blender 5.3/blender.exe, so 5.10 sorts after 5.9."""
@@ -315,9 +348,10 @@ def command(blender, spec_path, out, extra, scene=None):
             "--spec", os.path.abspath(spec_path), "--out", os.path.abspath(out)] + extra
 
 
-def run_blender(cmd, timeout=None, hook=None):
+def run_blender(cmd, timeout=None, hook=None, on_frame=None, cwd=None):
     """Run Blender, echo its film-blender: lines. -> (returncode, scene built?, tail of the output).
-    hook: a review JobHook told about each `frame F (i/n)` line (it throttles itself)."""
+    hook: a review JobHook told about each `frame F (i/n)` line (it throttles itself); on_frame(frame, i, n) is
+    called for the same lines (fastcli: the segment encoder)."""
     tail, built = [], False
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -332,10 +366,12 @@ def run_blender(cmd, timeout=None, hook=None):
                 msg = line[len("film-blender: "):]
                 built = built or msg.startswith("scene built")
                 print(f"blender: {msg}", flush=True)
-                m = FRAME_LINE.match(msg) if hook else None
-                if m:
+                m = FRAME_LINE.match(msg) if (hook or on_frame) else None
+                if m and hook:
                     i, n = int(m.group(2)), int(m.group(3))
                     hook.update(i / n if n else 0.0, f"frame {m.group(1)} · {i}/{n}")
+                if m and on_frame:
+                    on_frame(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         stop_process(proc)
@@ -596,6 +632,9 @@ def cmd_render(a):
             raise Refused(f"{a.cmd}: give a shot3d.json (rendering a .blend as is needs --scene and tools/blender/fastcli.py)")
         return mod.render_scene(a, _Host())
     shot = load_shot(a.spec)
+    fast = next((m for m in _cli_modules() if hasattr(m, "render_fast") and m.takes_render(a)), None)
+    if fast:                                # fastcli: --preset / --segment (verified, segmented, upscaled encode)
+        return fast.render_fast(a, shot, _Host())
     W, H, fps, n = spec.timeline(shot, a.preview)
     frames = list(range(1, n + 1))
     extra = _render_args(a, shot)

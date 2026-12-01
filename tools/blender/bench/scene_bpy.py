@@ -549,6 +549,13 @@ def build_hair(cfg, body, coll, groups):
         if k in hb.inputs:
             hb.inputs[k].default_value = v
     nt.links.new(hb.outputs[0], out.inputs["Surface"])
+    out.target = "CYCLES"                            # EEVEE renders the hair BSDF black: a Principled twin for it
+    oe = nt.nodes.new("ShaderNodeOutputMaterial")
+    oe.target = "EEVEE"
+    pb = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    pb.inputs["Base Color"].default_value = (*rgb("#4a3221"), 1.0)
+    pb.inputs["Roughness"].default_value = 0.45
+    nt.links.new(pb.outputs[0], oe.inputs["Surface"])
     data = bpy.data.hair_curves.new("bench_hair")
     data.surface = body
     data.surface_uv_map = "UVMap"

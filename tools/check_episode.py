@@ -1035,9 +1035,37 @@ def render3d_done(path):
         return False
 
 
+def motion_tests_index(media):
+    """{asset: [{"folder", "version", "ok", "actions": {name: ok}}]} of the motion tests under <media>/renders3d/
+    (motion-<asset>[_v<NN>]/ with a readable motion.json: tools/blender/blender.py motion-test), newest first."""
+    out = {}
+    d = os.path.join(media, "renders3d") if media else ""
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for n in names:
+        m = eid_mod.RE_MOTION_DIR.match(n)
+        if not m or not os.path.isdir(os.path.join(d, n)):
+            continue
+        try:
+            with open(os.path.join(d, n, "motion.json"), encoding="utf-8") as f:
+                info = json.load(f)
+            acts = {str(k): bool((v or {}).get("ok")) for k, v in (info.get("actions") or {}).items()}
+            ok = bool(info.get("ok"))
+        except (OSError, ValueError, AttributeError):
+            continue
+        out.setdefault(m.group(1), []).append({"folder": n, "version": int(m.group(2) or 1), "ok": ok,
+                                               "actions": acts})
+    for v in out.values():
+        v.sort(key=lambda x: -x["version"])
+    return out
+
+
 def renders3d_index(media):
     """{shot id: {"final": bool, "preview": bool}} and the turntable folder names under <media>/renders3d/ (only
-    folders that hold a render count; tools/blender/blender.py writes them, docs/CONVENTIONS.md §2)."""
+    folders that hold a render count; tools/blender/blender.py writes them, docs/CONVENTIONS.md §2). Motion tests
+    (motion-<asset>/) are not turntables: motion_tests_index lists them."""
     shots, turn = {}, []
     d = os.path.join(media, "renders3d") if media else ""
     try:
@@ -1050,7 +1078,8 @@ def renders3d_index(media):
         if not m or not os.path.isdir(p) or not render3d_done(p):
             continue
         if m.group(1) is None:
-            turn.append(n)
+            if n.startswith("turntable-"):
+                turn.append(n)
         elif m.group(2) != "keys":
             st = shots.setdefault(m.group(1), {"final": False, "preview": False})
             st["preview" if m.group(2) == "preview" else "final"] = True
@@ -1069,7 +1098,8 @@ def check_renders3d(media, meta, shots, rep):
             if not os.path.isdir(os.path.join(d, n)):
                 rep.warn(where, "renders3d/ holds one folder per render (blender.py --out), not files")
             elif not m:
-                rep.warn(where, "folder name is not s<NN>[_preview|_keys][_v<NN>] or turntable-<asset>[_v<NN>]")
+                rep.warn(where, "folder name is not s<NN>[_preview|_keys][_v<NN>], turntable-<asset>[_v<NN>] or "
+                                "motion-<asset>[_v<NN>]")
             elif m.group(1) and shots and m.group(1) not in shots:
                 rep.warn(where, f"{m.group(1)} is not a shot of shots.csv")
         if not blender:

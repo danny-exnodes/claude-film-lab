@@ -468,8 +468,53 @@ def shots_section(ep_dir, media, notes, method=None):
                         render="final" if r3.get("final") else "preview" if r3.get("preview") else "none")
         out.append(item)
     listed = {r.get("file") for r in prompts or []}
-    return {"present": {"shots.csv": shots is not None, "prompts.csv": prompts is not None},
-            "shots": out, "orphans": [n for n in plates if n not in listed], "turntables": turntables}
+    res = {"present": {"shots.csv": shots is not None, "prompts.csv": prompts is not None},
+           "shots": out, "orphans": [n for n in plates if n not in listed], "turntables": turntables}
+    if blender:
+        res["motion_tests"] = check_episode.motion_tests_index(media)
+        res["motion_needs"] = motion_needs(ep_dir)
+    return res
+
+
+def motion_needs(ep_dir):
+    """{asset id: [actions]} of the shots3d/*.json assets that play an action from a model file (.blend/.glb):
+    each needs a motion test before G2 (issue #86; presets and primitives are the lab's own, not checked)."""
+    out = {}
+    d = os.path.join(ep_dir, "shots3d")
+    for n in listdir_files(d):
+        if not check_episode.RE_SHOT3D_FILE.match(n):
+            continue
+        try:
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        for a in data.get("assets") or [] if isinstance(data, dict) else []:
+            if not isinstance(a, dict):
+                continue
+            anim = a.get("anim") if isinstance(a.get("anim"), dict) else {}
+            src, act = str(a.get("src") or ""), anim.get("action")
+            path = src.split("#")[0].lower()
+            if act and isinstance(a.get("id"), str) and path.endswith((".blend", ".glb", ".gltf")):
+                out.setdefault(a["id"], set()).add(str(act))
+    return {k: sorted(v) for k, v in sorted(out.items())}
+
+
+def motion_gaps(needs, tests):
+    """[(asset, actions, why or None)]: the newest motion test of each asset must hold every action, all OK."""
+    rows = []
+    for asset, acts in needs.items():
+        found = tests.get(asset) or []
+        if not found:
+            rows.append((asset, acts, "no renders3d/motion-<asset>/ with motion.json"))
+            continue
+        t = found[0]
+        miss = [x for x in acts if x not in t["actions"]]
+        bad = [x for x in acts if x in t["actions"] and not t["actions"][x]]
+        why = (f"{t['folder']} lacks {', '.join(miss)}" if miss else
+               f"{t['folder']}: motion-check FAIL on {', '.join(bad)} (fix the rig, not the clip)" if bad else None)
+        rows.append((asset, acts, why))
+    return rows
 
 
 # ----------------------------------------------------------------- forecast ---
@@ -931,6 +976,13 @@ def gate_section(gate, ep_dir, media, d, budget_state, ledger):
         sample = [s["shot"] for s in d["shots"]["shots"] if s.get("render") in ("final", "preview")]
         need(sample, "one sample shot rendered in renders3d/ (blender.py render, --preview is enough)" +
              (f" ({', '.join(sample[:4])})" if sample else " (none)"))
+        if not d["gates"].get("G2"):
+            # issue #86: every model that plays an action is seen moving before stage 5 (an episode past G2 keeps
+            # passing); motion-check numbers within the limits (blender-method.md "Chuẩn chuyển động")
+            for asset, acts, why in motion_gaps(d["shots"].get("motion_needs") or {},
+                                                d["shots"].get("motion_tests") or {}):
+                need(why is None, f"motion test {asset}: {', '.join(acts)} (renders3d/motion-{asset}/, motion-check "
+                                  f"ok; tools/blender/blender.py motion-test)" + (f" ({why})" if why else ""))
         fc = d["forecast"]
         need(fc and fc["fits"] and not fc["conflicts"] and not fc["skipped"],
              f"nothing over the budget ({forecast_brief(fc)})")
@@ -1047,6 +1099,9 @@ def episode_text(d, notes):
         out.append(f"  {s['shot']}  {' '.join(cells) or '(no layers)'}{clip}")
     if d["shots"].get("turntables"):
         out.append(f"  turntables (renders3d/): {', '.join(d['shots']['turntables'])}")
+    if d["shots"].get("motion_tests"):
+        out.append("  motion tests (renders3d/): " + ", ".join(
+            f"{t[0]['folder']} {'OK' if t[0]['ok'] else 'FAIL'}" for _a, t in sorted(d["shots"]["motion_tests"].items())))
     if d["shots"]["orphans"]:
         out.append(f"  orphans (in plates/, no prompts.csv row): {', '.join(d['shots']['orphans'])}")
     out += notes_text(notes["shots"])

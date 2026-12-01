@@ -251,8 +251,9 @@ kiểm tra, rồi báo người dùng mở phiên local. `tools/doctor.sh --quic
   `python3 tools/assets.py plan <id> ... --asset-root out/<project>/assets` (id từ `assets.py search` hoặc mục 5 của
   `LOCATION-REFS.md`), đưa người dùng danh sách và tổng dung lượng, chỉ chạy `assets.py fetch ... --yes` khi người dùng
   đồng ý (ổ đĩa máy chủ lab ít chỗ); asset nào dùng ở shot nào ghi vào `ASSETS.md`.
-- **Khâu 4 → G2:** `film-3d-artist` chạy turntable mỗi model chính và một shot mẫu `--preview`; `status.py --gate G2` kiểm
-  turntable, shot mẫu, không vượt trần.
+- **Khâu 4 → G2:** `film-3d-artist` chạy turntable mỗi model chính, `motion-test` (kèm số đo `motion-check`) mỗi model có
+  action và một shot mẫu `--preview`; `status.py --gate G2` kiểm turntable, dòng `motion test <asset>` (motion-check
+  không FAIL; FAIL = sửa rig, không che bằng clip H3), shot mẫu, không vượt trần.
 - **Khâu 5:** `film-3d-artist` render mọi shot không dùng lại (`renders3d/s<NN>/`). Không giao `film-plate-maker`.
   Render chỉ có trong máy: shot duyệt nào cũng gói (`bundle.py --shot s<NN>`, mục 7) và tải lên Drive.
 - **Khâu 6:** chỉ khi có `ai_motion` (theo `video_engine` dưới đây); không có thì Nhật ký `khâu 6 bỏ qua (method blender)`.

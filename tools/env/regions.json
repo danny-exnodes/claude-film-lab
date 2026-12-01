@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "note": "Region classes of a sa ban (region.npz cls ids, the owner's region_map.py order) and the flat colour of each class in a hand-painted or Qwen-made region map (env.py saban --regions: nearest colour wins).",
+  "classes": {
+    "forest": {"id": 0, "rgb": [34, 85, 34], "vi": "rừng"},
+    "rice": {"id": 1, "rgb": [170, 200, 80], "vi": "ruộng lúa"},
+    "village": {"id": 2, "rgb": [180, 120, 90], "vi": "làng"},
+    "river": {"id": 3, "rgb": [60, 110, 200], "vi": "sông"},
+    "sand": {"id": 4, "rgb": [225, 205, 150], "vi": "bãi cát"},
+    "rock": {"id": 5, "rgb": [130, 130, 130], "vi": "đá trần"},
+    "grass": {"id": 6, "rgb": [110, 170, 90], "vi": "cỏ"}
+  }
+}

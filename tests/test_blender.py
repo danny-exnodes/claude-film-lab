@@ -523,7 +523,7 @@ opt = {}
 i = 0
 while i < len(rest):
     k = rest[i][2:]
-    if k == "preview":
+    if k in ("preview", "scene-mode", "keep-engine"):
         opt[k] = True; i += 1
     else:
         opt[k] = rest[i + 1]; i += 2
@@ -573,6 +573,9 @@ info = {"engine": "CYCLES" if engine == "cycles" else "BLENDER_EEVEE", "device":
         "mean_seconds_per_frame": 0.01, "blender": "5.3.0", "passes": passes, "mp4": mp4,
         "env_gpu_held": os.environ.get("FILM_GPU_HELD"),
         "claim_seen": os.path.exists(os.path.join(out, ".film-claim"))}
+if "scene-mode" in opt:
+    info["scene"] = {"file": argv[argv.index("-P") - 3], "sha256": "0" * 64, "camera": opt.get("scene-camera")}
+    info["look"] = "scene"
 if "turntable" in shot and os.environ.get("FAKE_BLENDER_FAIL") != "stills":
     tt = shot["turntable"]
     for v in tt["stills"]:
@@ -1004,6 +1007,88 @@ class TestCli(FakeBlenderCase):
 
     def test_lookbook_default_spec_exists(self):
         self.assertTrue(Path(bl.LOOKBOOK_SPEC).is_file())
+
+
+class TestSceneOption(FakeBlenderCase):
+    """Issue #95: --scene FILE.blend[#Camera] with a spec opens that .blend and adds the shot (scene.py --scene-mode)."""
+
+    def setUp(self):
+        super().setUp()
+        self.blend = self.tmp / "sf02.blend"
+        self.blend.write_bytes(b"BLENDER-v503")
+
+    def test_command_opens_the_blend_before_the_script(self):
+        cmd = bl.command("blender", str(self.spec_path), str(self.tmp / "o"), ["--frames", "1"],
+                         scene=f"{self.blend}#CamA")
+        self.assertEqual(cmd[:4], ["blender", "-b", "--factory-startup", str(self.blend.resolve())])
+        self.assertEqual(cmd[cmd.index("-P") + 1], bl.SCENE)
+        rest = cmd[cmd.index("--") + 1:]
+        self.assertIn("--scene-mode", rest)
+        self.assertEqual(rest[rest.index("--scene-camera") + 1], "CamA")
+        self.assertEqual(rest[-2:], ["--frames", "1"])
+        cmd = bl.command("blender", str(self.spec_path), str(self.tmp / "o"), [], scene=str(self.blend))
+        self.assertNotIn("--scene-camera", cmd)
+        self.assertEqual(bl.command("b", str(self.spec_path), "o", [])[:3], ["b", "-b", "--factory-startup"])
+        for bad in (str(self.tmp / "nope.blend"), str(self.spec_path)):
+            with self.assertRaises(bl.Refused):
+                bl.scene_arg(bad)
+
+    def test_keyframes_and_still_with_a_scene(self):
+        out = self.tmp / "kf"
+        code, so, err = self.run_cli("keyframes", self.spec_path, "--out", out, "--scene", f"{self.blend}#CamA")
+        self.assertEqual(code, 0, err)
+        (call,) = self.calls()
+        self.assertEqual(call[2], str(self.blend.resolve()))
+        self.assertIn("--scene-mode", call)
+        self.assertIn("--keep-engine", call)                        # no --engine: the .blend's own
+        self.assertEqual(self.opt(call, "--scene-camera"), "CamA")
+        self.assertEqual(self.opt(call, "--frames"), "1,3")
+        kf = json.loads((out / "keyframes.json").read_text())
+        self.assertEqual((kf["scene"]["file"], kf["scene"]["camera"], kf["look"]), (str(self.blend.resolve()), "CamA",
+                                                                                    "scene"))
+        png = self.tmp / "s.png"
+        code, so, err = self.run_cli("still", self.spec_path, "--frame", "2", "--out", png, "--scene", self.blend,
+                                     "--engine", "cycles")
+        self.assertEqual(code, 0, err)
+        call = self.calls()[-1]
+        self.assertNotIn("--keep-engine", call)
+        self.assertEqual(self.opt(call, "--engine"), "cycles")
+        self.assertTrue(png.is_file())
+
+    def test_refusals(self):
+        for argv in (("keyframes", self.spec_path, "--out", self.tmp / "a", "--scene", self.tmp / "nope.blend"),
+                     ("keyframes", self.spec_path, "--out", self.tmp / "b", "--scene", self.blend, "--look", "realistic"),
+                     ("render", self.spec_path, "--out", self.tmp / "c", "--scene", self.spec_path),
+                     ("render", "--out", self.tmp / "d"),
+                     ("check",)):
+            code, so, err = self.run_cli(*argv)
+            self.assertEqual(code, 2, (argv, err))
+        self.assertEqual(self.calls(), [], "nothing reached Blender")
+
+    def test_scatter_dry_run_and_refusals(self):
+        src, kit, ter = self.tmp / "S_v01.npz", self.tmp / "kit.json", self.tmp / "terrain.npz"
+        src.write_bytes(b"npz")
+        ter.write_bytes(b"npz")
+        kit.write_text(json.dumps({"version": 1, "assets": []}), encoding="utf-8")
+        out = self.tmp / "saban_v01.blend"
+        code, so, err = self.run_cli("scatter", src, "--kit", kit, "--terrain", ter, "--out", out, "--water",
+                                     "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("scatter_bpy.py", so)
+        self.assertIn("--water", so)
+        self.assertEqual(self.calls(), [])
+        out.write_bytes(b"x")
+        code, so, err = self.run_cli("scatter", src, "--kit", kit, "--terrain", ter, "--out", out)
+        self.assertEqual(code, 2)
+        self.assertIn("exists", err)
+        code, so, err = self.run_cli("scatter", src, "--kit", kit, "--terrain", self.tmp / "no.npz", "--out",
+                                     self.tmp / "x.blend")
+        self.assertEqual(code, 2)
+
+    def test_gpu_label_names_the_scene_not_a_path(self):
+        import types
+        a = types.SimpleNamespace(cmd="render", spec=None, scene=f"{self.blend}#CamA")
+        self.assertEqual(bl.gpu_label(a), "blender render sf02")
 
 
 HOLD = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_run\n"

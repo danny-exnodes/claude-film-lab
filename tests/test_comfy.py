@@ -44,6 +44,7 @@ class FakeComfy:
         self.ws, self.ws_clients, self.ws_done = True, [], threading.Event()   # /ws: sampler progress of image jobs
         self.frees, self.history_status, self.queue_gone_after, self.queue_calls = [], None, None, 0
         self.on_view, self.owner = None, None      # on_view(): runs before /view answers; owner: a gpu.owner path
+        self.files = {}                            # /view: filename -> bytes (else the PNG / MP4 constants)
         self.modules = {}                          # class -> python_module reported by /object_info
         self.held = []                             # (method, path, the GPU lock's owner file existed?)
         fake = self
@@ -149,7 +150,7 @@ class FakeComfy:
                         fake.on_view()
                     q = parse_qs(u.query)
                     fake.view = q
-                    data = PNG if q["filename"][0].endswith(".png") else MP4
+                    data = fake.files.get(q["filename"][0]) or (PNG if q["filename"][0].endswith(".png") else MP4)
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
@@ -323,7 +324,8 @@ class TestPure(ComfyCase):
         classes = set()
         for wid in comfy.workflow_ids():
             classes |= comfy.graph_classes(comfy.load_workflow(wid)[0])
-        self.assertEqual(sorted(comfy.workflow_ids()), [I2V, R2V, "hunyuan3d", EDIT, QWEN])
+        self.assertEqual(sorted(comfy.workflow_ids()), ["da3", I2V, R2V, "hunyuan3d", "moge", "moge-pano", EDIT, QWEN,
+                                                        "trellis2"])
         self.assertEqual(comfy.ALLOWED_NODES, classes | {"LoadImage", "MiniMaxH3AddGuide"})
         for cls in PAID:
             self.assertNotIn(cls, comfy.ALLOWED_NODES)
@@ -396,7 +398,7 @@ class TestPure(ComfyCase):
         lock = comfy.load_lock()
         self.assertEqual(lock["custom_nodes"], [])
         self.assertEqual({m["set"] for m in lock["models"]},
-                         {"minimax-h3", "qwen-image", "qwen-image-edit-2511", "hunyuan3d-2.1"})
+                         {"minimax-h3", "qwen-image", "qwen-image-edit-2511", "hunyuan3d-2.1", "geometry", "trellis2"})
         self.assertFalse(any("wan" in m["file"].lower() for m in lock["models"]))
         sets = {m["set"] for m in lock["models"]}
         for wid in comfy.workflow_ids():
@@ -864,7 +866,8 @@ class TestOtherCommands(ComfyCase):
         self.desktop()
         code, out, _ = self.run_comfy("models")
         self.assertEqual(code, 0, out)
-        self.assertIn("15/15 ok", out)          # minimax-h3 7 + qwen-image 4 + qwen-image-edit-2511 3 + hunyuan3d-2.1 1
+        self.assertIn("21/21 ok", out)          # minimax-h3 7 + qwen-image 4 + qwen-image-edit-2511 3 + hunyuan3d-2.1 1
+        #                                         + geometry 2 + trellis2 4
         os.remove(self.tmp / "models" / "diffusion_models" / "minimax_h3_ref2va_pruned_int8_convrot.safetensors")
         code, out, _ = self.run_comfy("models", "--set", "minimax-h3")
         self.assertEqual(code, 1)

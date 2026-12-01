@@ -1,0 +1,117 @@
+{
+  "id": "trellis2",
+  "title": "TRELLIS.2 image-to-3D: a GLB with PBR texture (base colour, metallic, roughness) from a subject on white",
+  "source": "https://github.com/Comfy-Org/workflow_templates (MIT, Copyright (c) 2023-present Comfy Org; THIRD_PARTY.md): template 3d_pixal3d_trellis2_image_to_model.json (its TRELLIS.2 branch: Trellis2Conditioning, trellis_2_int8_convrot; no Pixal3D, no BiRefNet: the alpha mask is made locally from the white background; no remesh/AO/normal bake), flattened to API format; node classes, input names and wiring from the template and ComfyUI 0.43.1 core node sources, values ours",
+  "verified": false,
+  "kind": "mesh",
+  "module": "trellis2",
+  "model_set": "trellis2",
+  "ledger_model": "comfy:trellis2",
+  "licence": "TRELLIS.2 (Microsoft): MIT (code and weights); DINOv3 ViT-L image encoder: Meta DINOv3 licence",
+  "input": {
+    "size": 1024,
+    "white": 235,
+    "border": 0.02,
+    "border_white": 0.98
+  },
+  "defaults": {
+    "steps": 20,
+    "cfg": 7.5,
+    "voxel_res": 1536,
+    "faces": 200000,
+    "texture_size": 2048
+  },
+  "voxel_res": [
+    1024,
+    1536
+  ],
+  "texture_size": [
+    1024,
+    2048,
+    4096
+  ],
+  "estimate": {
+    "seconds": 240,
+    "note": "int8 on the owner's 16 GB card unmeasured (the fp16 original needs 24 GB): estimate; the first run also loads ~8.5 GB of weights"
+  },
+  "progress_node": "18",
+  "params": {
+    "image": [
+      [
+        "1",
+        "image"
+      ]
+    ],
+    "seed": [
+      [
+        "15",
+        "seed"
+      ],
+      [
+        "18",
+        "seed"
+      ],
+      [
+        "20",
+        "seed"
+      ],
+      [
+        "23",
+        "seed"
+      ]
+    ],
+    "steps": [
+      [
+        "18",
+        "steps"
+      ]
+    ],
+    "cfg": [
+      [
+        "15",
+        "cfg"
+      ],
+      [
+        "18",
+        "cfg"
+      ],
+      [
+        "20",
+        "cfg"
+      ]
+    ],
+    "voxel_res": [
+      [
+        "19",
+        "target_resolution"
+      ]
+    ],
+    "faces": [
+      [
+        "25",
+        "target_face_count"
+      ]
+    ],
+    "texture_size": [
+      [
+        "27",
+        "resolution"
+      ],
+      [
+        "28",
+        "texture_size"
+      ]
+    ],
+    "prefix": [
+      [
+        "30",
+        "filename_prefix"
+      ]
+    ]
+  },
+  "output": {
+    "node": "30",
+    "type": "mesh",
+    "ext": ".glb"
+  }
+}

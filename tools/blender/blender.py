@@ -158,39 +158,6 @@ class Stopped(BaseException):
 CLAIM = ".film-claim"          # in an --out folder while a job owns it (from before the GPU wait to the end)
 
 
-class _Host:
-    """blender.py's globals as live attributes (tests patch them): the `bl` handed to the CLI modules."""
-
-    def __getattr__(self, name):
-        try:
-            return globals()[name]
-        except KeyError:
-            raise AttributeError(name) from None
-
-
-def _cli_modules():
-    """The CLI modules of CLI_MODULES that exist in this checkout (loaded once)."""
-    global _CLI
-    if _CLI is None:
-        _CLI = []
-        for name in CLI_MODULES:
-            path = os.path.join(HERE, name + ".py")
-            if os.path.isfile(path):
-                sp_ = importlib.util.spec_from_file_location("film_blender_" + name, path)
-                mod = importlib.util.module_from_spec(sp_)
-                sp_.loader.exec_module(mod)
-                _CLI.append(mod)
-    return _CLI
-
-
-def scene_arg(text):
-    """`FILE.blend[#Camera]` -> (absolute .blend path, camera name or None); Refused unless it is an existing .blend."""
-    path, _, cam = str(text).partition("#")
-    if not path.lower().endswith(".blend") or not os.path.isfile(path):
-        raise Refused(f"--scene {text}: not an existing .blend file")
-    return os.path.abspath(path), (cam or None)
-
-
 # ------------------------------------------------------------------ finding Blender
 def _version_key(path):
     """(5, 3) from .../Blender 5.3/blender.exe, so 5.10 sorts after 5.9."""
@@ -745,6 +712,8 @@ def cmd_keyframes(a):
           "device": info["device"], "blender": info["blender"], "seconds_per_frame": info["seconds_per_frame"]}
     if info.get("fallback"):
         kf["fallback"] = info["fallback"]
+    if info.get("scene"):
+        kf["scene"] = info["scene"]
     write_json(os.path.join(a.out, "keyframes.json"), kf)
     print(f"keyframes {size[0]}x{size[1]} frames {frames[0]} and {frames[-1]} ({shot['seconds']} s) -> "
           f"{os.path.join(a.out, 'first.png')}, last.png, keyframes.json")
@@ -1204,6 +1173,8 @@ def main(argv=None):
     review_arg(q)
     q = sp.add_parser("keyframes", help="first.png + last.png + keyframes.json (for the local video model)")
     q.add_argument("spec")
+    q.add_argument("--scene", default=None, metavar="FILE.blend[#Camera]",
+                   help="open this .blend (its world, sun, mist, engine): alone it is rendered as is, with a spec the shot's assets are added")
     q.add_argument("--out", required=True)
     q.add_argument("--size", default=KEYFRAME_SIZE, help=f"WxH (default {KEYFRAME_SIZE}; draft 864x480)")
     q.add_argument("--samples", type=int, default=None)

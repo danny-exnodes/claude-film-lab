@@ -4,8 +4,10 @@ eye check -> MiniMax H3 in-betweens -> one clip. An orchestrator: it only calls 
 
   python tools/comfy/hybrid.py run <shot3d.json> --media out/<project>/<id> --ledger L
                      (--edit-prompt TEXT | --edit-prompt-file F.txt) (--motion-prompt TEXT | --motion-prompt-file F.json)
-                     [--keys 2|3] [--mid FRAME] [--size 1344x768] [--look L] [--lightning 0|4|8] [--denoise 1.0]
-                     [--edit-seed N] [--ref IMG] [--res 480p|768p] [--motion-seed N] [--turbo]
+                     [--keys 2|3] [--mid FRAME] [--size 1344x768] [--look L | --scene FILE.blend[#Camera]]
+                     [--lightning 0|4|8] [--denoise 1.0] [--edit-seed N] [--ref IMG] [--ref-mode full|vl]
+                     [--edit-prompt-k KEY=F.txt ...] [--edit-ref-k KEY=IMG[,IMG]|none ...]
+                     [--res 480p|768p] [--motion-seed N] [--turbo]
                      [--approved k1=k1_e01.png,k2=k2_e01.png] [--expect TEXT] [--root DIR] [--review BUILD] [--dry-run]
   python tools/comfy/hybrid.py keyframes|edit|animate|assemble <shot3d.json> --media ... [the same options]
   python tools/comfy/hybrid.py approve <shot3d.json> k1=k1_e01.png,k2=k2_e01.png[,k3=...] --media out/<project>/<id>
@@ -14,9 +16,17 @@ eye check -> MiniMax H3 in-betweens -> one clip. An orchestrator: it only calls 
 Steps (`run` = all of them, stopping at the eye check until the key frames are approved):
   keyframes  tools/blender/blender.py keyframes (k1 = frame 1, k<N> = the last frame) + blender.py still for a middle
              key (--keys 3: the middle frame, or --mid FRAME) -> <root>/render/; one ledger row per Blender call
-             (blender:keyframes count 2, blender:still count 1, cost 0) when --ledger is given
+             (blender:keyframes count 2, blender:still count 1, cost 0) when --ledger is given. --scene
+             FILE.blend[#Camera]: both render from that approved .blend (its sky, sun, volume mist, engine; the
+             shot's assets are added; camera = #Camera of the .blend, else the shot3d camera); --look is refused then
   edit       tools/comfy/comfy.py run qwen-edit on every key frame (Lightning 8, denoise 1.0, one seed for all keys;
              --lightning 0 = no LoRA: 40 steps, cfg 4) -> <root>/edit/<key>_e<NN>.png, a contact sheet
+             --ref-mode vl (default for a new root): the --ref images reach only the VL encoder (Qwen keeps the
+             Blender layout and takes the look); full = also reference latents (Qwen copies the ref's layout).
+             --edit-prompt-k k1=F.txt: the prompt of one key (an empty first frame: "the scene only, no creature");
+             --edit-ref-k k1=none | k1=a.png,b.png: that key's refs (none = no style-frame ref, nothing to copy).
+             Keys without them take --edit-prompt[-file] and --ref. Prompts, refs and the mode are kept in the
+             state, so a later call needs none of them again
              <root>/check_v<NN>.png (render | edit per key), then STOP: the checklist for the owner's eye check is
              printed, with the exact approve command
   approve    the owner's eye check, bound to the files the owner saw: every key is named with its edit
@@ -32,7 +42,9 @@ Steps (`run` = all of them, stopping at the eye check until the key frames are a
 --approved k1=e01,k3=e01 on run/animate/assemble = approve first, with the same binding; never an edit this call makes
 (run checks it before anything runs: no --redo of an approved key, no approval on a fresh root).
 <root> defaults to <media>/renders3d/<shot>_keys/ (a new round of key frames: --root .../<shot>_keys_v02).
-State: <root>/hybrid.json. A changed spec, or a changed file it loads (.glb/.blend/HDRI/textures), needs a new root.
+State: <root>/hybrid.json. A changed spec, or a changed file it loads (.glb/.blend/HDRI/textures), or another / a
+changed --scene .blend, needs a new root. A root made before --ref-mode existed keeps `full` (its old default) until
+--ref-mode is given: its approved keys are not flagged "made with other settings" because the default changed.
 
 Every step is resumable: an output that exists is never made again or overwritten (versions go up: _e<NN>, _v<NN>);
 a key that has an edit keeps it: `edit --redo k2` makes a new edit of k2 (with --edit-seed N for another result),
@@ -180,9 +192,13 @@ class Ctx:
         if self.state and self.state.get("spec_sha256") != self.spec_sha:
             raise Refused(f"{a.spec} changed since the key frames of {self.root} were made: render a new round "
                           f"with --root {self.root}_v02 (or the next free _v<NN>)")
+        self.scene = self.scene_record()
         self.assets_sha = self.asset_fingerprint(data)
+        if self.scene:                  # folded in only with a scene: a root without one keeps its old fingerprint
+            self.assets_sha = sha256_text(json.dumps([self.assets_sha, self.scene["sha256"], self.scene["camera"]]))
         if self.state.get("assets_sha256") not in (None, self.assets_sha):
-            raise Refused(f"a file {a.spec} loads (.glb/.blend, HDRI, textures) changed since the key frames of "
+            raise Refused(f"a file {a.spec} loads (.glb/.blend, HDRI, textures, the --scene .blend) changed since the "
+                          "key frames of "
                           f"{self.root} were made: render a new round with --root {self.root}_v02 (or the next "
                           "free _v<NN>)")
         self.fresh = set()          # keys whose edit was made by this call: nobody has checked them yet
@@ -190,7 +206,45 @@ class Ctx:
         self.state.setdefault("tool", "tools/comfy/hybrid.py")
         self.state.update({"spec": os.path.abspath(a.spec), "spec_sha256": self.spec_sha, "shot": self.shot,
                            "id": self.eid, "fps": self.fps, "frames": self.frames, "assets_sha256": self.assets_sha})
+        if self.scene:
+            self.state["scene"] = self.scene
         self.keys = self.choose_keys()
+
+    def scene_record(self):
+        """{path, camera, sha256} of --scene FILE.blend[#Camera] (or of the root's recorded scene), None without one.
+        Refused when the file is missing, when --look is given with it, or when it is not the root's scene."""
+        given = getattr(self.a, "scene", None)
+        old = self.state.get("scene")
+        if given:
+            path, _, cam = str(given).partition("#")
+            if not path.lower().endswith(".blend") or not os.path.isfile(path):
+                raise Refused(f"--scene {given}: not an existing .blend file")
+            rec = {"path": os.path.abspath(path), "camera": cam or None}
+        elif old:
+            rec = {"path": old["path"], "camera": old.get("camera")}
+            if not os.path.isfile(rec["path"]):
+                raise Refused(f"the scene of {self.root} ({rec['path']}) is missing")
+        else:
+            rec = None
+        if rec and getattr(self.a, "look", None):
+            raise Refused("--look with --scene: the look is the .blend's (its sky, sun, mist, materials); drop --look")
+        if self.state.get("keys") and self.state.get("assets_sha256"):
+            was = (old["path"], old.get("camera")) if old else None
+            now = (rec["path"], rec["camera"]) if rec else None
+            if was != now:
+                raise Refused(f"the key frames of {self.root} were rendered "
+                              + (f"from {was[0]}{'#' + was[1] if was[1] else ''}" if was else "without --scene")
+                              + f": another scene needs a new --root ({self.root}_v02)")
+        if rec:
+            st = os.stat(rec["path"])
+            same = old and old.get("path") == rec["path"] and (old.get("size"), old.get("mtime_ns")) == (
+                st.st_size, st.st_mtime_ns)
+            rec.update(size=st.st_size, mtime_ns=st.st_mtime_ns,
+                       sha256=old["sha256"] if same else sha256_file(rec["path"]))
+        return rec
+
+    def scene_arg(self):
+        return self.scene["path"] + ("#" + self.scene["camera"] if self.scene["camera"] else "") if self.scene else None
 
     def asset_fingerprint(self, data):
         """sha256 over the files the spec loads (asset .glb/.gltf/.blend, the HDRI, texture maps), each by its path
@@ -340,7 +394,9 @@ def step_keyframes(c):
             raise Refused(f"{render_dir} is not empty but has no first.png/last.png (a failed render?): move it "
                           f"away or use a new --root")
         argv = [sys.executable, BLENDER, "keyframes", os.path.abspath(a.spec), "--out", render_dir, "--size", size]
-        if a.look:
+        if c.scene:
+            argv += ["--scene", c.scene_arg()]
+        elif a.look:
             argv += ["--look", a.look]
         if a.review:
             argv += ["--review", a.review]
@@ -350,12 +406,16 @@ def step_keyframes(c):
         if not os.path.isfile(c.p(k["render"])):
             argv = [sys.executable, BLENDER, "still", os.path.abspath(a.spec), "--frame", str(k["frame"]),
                     "--out", c.p(k["render"]), "--size", size]
-            if a.look:
+            if c.scene:
+                argv += ["--scene", c.scene_arg()]
+            elif a.look:
                 argv += ["--look", a.look]
             jobs.append((f"blender still {k['name']} frame {k['frame']}", argv, None,
                          ledger_row("blender:still", 1, c.p(k["render"]), str(k["frame"]))))
     say(f"keyframes: {c.shot} {c.frames} frames at {c.fps} fps · keys "
-        + ", ".join(f"{k['name']} f{k['frame']}" for k in c.keys) + f" · {size} -> {render_dir}")
+        + ", ".join(f"{k['name']} f{k['frame']}" for k in c.keys) + f" · {size} -> {render_dir}"
+        + (f" · scene {os.path.basename(c.scene['path'])}" + (f"#{c.scene['camera']}" if c.scene["camera"] else "")
+           if c.scene else ""))
     if not jobs:
         say("  done (renders exist)")
         for k in c.keys:
@@ -392,34 +452,111 @@ def read_prompt(text, path, what):
     return text.strip() if text is not None else None
 
 
+def key_values(c, items, flag):
+    """['k1=VALUE', ...] -> {key: VALUE}; an unknown key or a key named twice is refused."""
+    out = {}
+    for item in items or []:
+        name, sep, val = (x.strip() for x in str(item).partition("="))
+        if not sep or not name or not val:
+            raise Refused(f"{flag} {item}: KEY=VALUE, e.g. {flag} k1=...")
+        c.key(name)
+        if name in out:
+            raise Refused(f"{flag}: {name} is named twice")
+        out[name] = val
+    return out
+
+
+def ref_paths(c, value, flag):
+    """'a.png,b.png' | 'none' -> [absolute paths] (none = []); a missing file is refused."""
+    if value.lower() == "none":
+        return []
+    paths = [os.path.abspath(x.strip()) for x in value.split(",") if x.strip()]
+    for r in paths:
+        if not os.path.isfile(r):
+            raise Refused(f"{flag} {r}: no such file")
+    return paths
+
+
+def ref_mode(c):
+    """--ref-mode, else the root's recorded mode; a root whose edit settings predate --ref-mode means `full` (its old
+    default), a new root `vl`."""
+    if getattr(c.a, "ref_mode", None):
+        return c.a.ref_mode
+    prev = c.state.get("edit_params")
+    if prev is None:
+        return "vl"
+    return prev.get("ref_mode", "full")
+
+
+def same_params(old, want):
+    """An edit record's params against the wanted ones; a record made before --ref-mode existed counts as `full`."""
+    if not old:
+        return False
+    old = dict(old)
+    if old.get("refs") and "ref_mode" not in old:
+        old["ref_mode"] = "full"
+    return old == want
+
+
 def edit_params(c):
+    """-> (prompt by key, params by key): every key's prompt (--edit-prompt-k, else the shot's --edit-prompt[-file]),
+    refs (--edit-ref-k, else --ref) and the shared settings. Prompts, refs and the mode come from the state when they
+    are not given; an old state's single prompt is every key's prompt."""
     a = c.a
     prompt = read_prompt(a.edit_prompt, a.edit_prompt_file, "edit-prompt")
     if prompt is None:
         prompt = c.state.get("edit_prompt")
-    if not prompt:
-        raise Refused("the edit step needs --edit-prompt TEXT or --edit-prompt-file F.txt (English: the design to "
-                      "paint onto the render, \"keep the exact pose, framing and camera\")")
+    by_key = dict(c.state.get("edit_prompts") or {})
+    for name, path in key_values(c, getattr(a, "edit_prompt_k", None), "--edit-prompt-k").items():
+        text = read_prompt(None, path, "edit-prompt-k")
+        if not text:
+            raise Refused(f"--edit-prompt-k {name}={path}: the file is empty")
+        by_key[name] = text
     if a.denoise is not None and not 0 < a.denoise <= 1:
         raise Refused("--denoise must be > 0 and <= 1")
     for r in a.ref or []:
         if not os.path.isfile(r):
             raise Refused(f"--ref {r}: no such file")
+    refs = [os.path.abspath(r) for r in a.ref] if a.ref else list(c.state.get("edit_refs") or [])
+    refs_k = {k: list(v) for k, v in (c.state.get("edit_refs_k") or {}).items()}
+    for name, val in key_values(c, getattr(a, "edit_ref_k", None), "--edit-ref-k").items():
+        refs_k[name] = ref_paths(c, val, "--edit-ref-k")
+    for r in refs + [x for v in refs_k.values() for x in v]:
+        if not os.path.isfile(r):
+            raise Refused(f"reference {r} (kept in {c.state_path}) is missing: give --ref / --edit-ref-k again")
+    missing = [k["name"] for k in c.keys if not (by_key.get(k["name"]) or prompt)]
+    if missing:
+        raise Refused("the edit step needs --edit-prompt TEXT or --edit-prompt-file F.txt (English: the design to "
+                      "paint onto the render, \"keep the exact pose, framing and camera\")"
+                      + (f"; or --edit-prompt-k for {', '.join(missing)}" if len(missing) < len(c.keys) else ""))
     prev = c.state.get("edit_params") or {}
-    params = {"prompt_sha256": sha256_text(prompt),
-              "lightning": a.lightning if a.lightning is not None else prev.get("lightning", 8),   # 0 = no LoRA
+    common = {"lightning": a.lightning if a.lightning is not None else prev.get("lightning", 8),   # 0 = no LoRA
               "denoise": a.denoise if a.denoise is not None else prev.get("denoise", 1.0),
               "seed": a.edit_seed if a.edit_seed is not None else prev.get("seed", DEFAULT_EDIT_SEED),
               "steps": a.edit_steps if a.edit_steps is not None else prev.get("steps"),
               "cfg": a.edit_cfg if a.edit_cfg is not None else prev.get("cfg"),
-              "refs": [sha256_file(r) for r in a.ref or []]}
-    return prompt, params
+              "ref_mode": ref_mode(c)}
+    prompts, params = {}, {}
+    for k in c.keys:
+        n = k["name"]
+        prompts[n] = by_key.get(n) or prompt
+        kr = refs_k[n] if n in refs_k else refs
+        p = {kk: vv for kk, vv in common.items() if kk != "ref_mode"}
+        p.update(prompt_sha256=sha256_text(prompts[n]), refs=[sha256_file(r) for r in kr], ref_files=kr)
+        if kr:                                  # the mode only matters when a reference reaches Qwen
+            p["ref_mode"] = common["ref_mode"]
+        params[n] = p
+    c.edit_inputs = {"prompt": prompt, "prompts_k": {n: t for n, t in by_key.items()}, "refs": refs,
+                     "refs_k": refs_k, "common": common}
+    return prompts, params
 
 
 def edit_argv(c, image, prompt, params, out):
     args = [sys.executable, COMFY, "run", "qwen-edit", "--image", image]
-    for r in c.a.ref or []:
+    for r in params.get("ref_files") or []:
         args += ["--ref", r]
+    if params.get("ref_files"):
+        args += ["--ref-mode", params["ref_mode"]]
     args += ["--prompt", prompt]
     if params["lightning"]:
         args += ["--lightning", str(params["lightning"])]
@@ -445,17 +582,18 @@ def redo_keys(c):
 
 def step_edit(c):
     c.need_ledger()
-    prompt, params = edit_params(c)
+    prompts, params = edit_params(c)
     redo = redo_keys(c)
     jobs = []
     for k in c.keys:
         render = c.p(k["render"])
         if not os.path.isfile(render) and not c.dry:
             raise Refused(f"{render} is missing: run the keyframes step first")
-        want = dict(params, render_sha256=sha256_file(render) if os.path.isfile(render) else None)
+        kp = {x: v for x, v in params[k["name"]].items() if x != "ref_files"}
+        want = dict(kp, render_sha256=sha256_file(render) if os.path.isfile(render) else None)
         cur = c.current_edit(k["name"])
         if cur and k["name"] not in redo:        # an existing edit is kept: only --redo makes another one
-            say(f"  {k['name']}: done ({cur['file']})" + ("" if cur.get("params") == want else
+            say(f"  {k['name']}: done ({cur['file']})" + ("" if same_params(cur.get("params"), want) else
                                                           f" · made with other settings: --redo {k['name']} "
                                                           "(or --redo all) to edit it again"))
             continue
@@ -468,16 +606,29 @@ def step_edit(c):
             c.fresh.add(k["name"])
             c.save()
 
-        jobs.append((f"qwen-edit {k['name']} (frame {k['frame']}) -> edit/{os.path.basename(out)}",
-                     edit_argv(c, render, prompt, params, out), done))
-    say(f"edit: Qwen-Image-Edit · " + (f"Lightning {params['lightning']}" if params["lightning"] else
+        kr = params[k["name"]].get("ref_files") or []
+        own = " · own prompt" if k["name"] in c.edit_inputs["prompts_k"] else ""
+        jobs.append((f"qwen-edit {k['name']} (frame {k['frame']}){own}"
+                     + (f" · {len(kr)} ref(s) {params[k['name']]['ref_mode']}" if kr else " · no ref")
+                     + f" -> edit/{os.path.basename(out)}",
+                     edit_argv(c, render, prompts[k["name"]], params[k["name"]], out), done))
+    common = c.edit_inputs["common"]
+    say(f"edit: Qwen-Image-Edit · " + (f"Lightning {common['lightning']}" if common["lightning"] else
                                        "no Lightning (40 steps, cfg 4)")
-        + f" · denoise {params['denoise']:g} · seed {params['seed']} · {len(jobs)} key frame(s) to edit")
+        + f" · denoise {common['denoise']:g} · seed {common['seed']} · ref mode {common['ref_mode']}"
+        + f" · {len(jobs)} key frame(s) to edit")
     if jobs and not c.dry:
         os.makedirs(c.p("edit"), exist_ok=True)
-        c.state["edit_prompt"] = prompt
+        inp = c.edit_inputs
+        if inp["prompt"]:
+            c.state["edit_prompt"] = inp["prompt"]
+        if inp["prompts_k"]:
+            c.state["edit_prompts"] = inp["prompts_k"]
+        c.state["edit_refs"] = inp["refs"]
+        if inp["refs_k"]:
+            c.state["edit_refs_k"] = inp["refs_k"]
         if not redo or redo == {k["name"] for k in c.keys}:     # a single redo (another seed) keeps the defaults
-            c.state["edit_params"] = {k: v for k, v in params.items() if k not in ("prompt_sha256", "refs")}
+            c.state["edit_params"] = dict(common)
         c.save()
     code = run_jobs(jobs, c.dry)
     if code or c.dry:
@@ -875,6 +1026,12 @@ def step_run(c):
 
 def step_status(c):
     say(f"hybrid {c.eid} {c.shot}: {c.frames} frames at {c.fps} fps · root {c.root}")
+    if c.scene:
+        say(f"  scene {c.scene_arg()}")
+    ep = c.state.get("edit_params")
+    if ep:
+        say(f"  edit settings: ref mode {ep.get('ref_mode', 'full (root made before --ref-mode)')}"
+            + (f" · own prompt for {', '.join(sorted(c.state['edit_prompts']))}" if c.state.get("edit_prompts") else ""))
     for k in c.keys:
         cur = c.current_edit(k["name"])
         say(f"  {k['name']} frame {k['frame']:>4}  render {'ok' if os.path.isfile(c.p(k['render'])) else '-'}"
@@ -909,7 +1066,10 @@ def parser():
         q.add_argument("--mid", type=int, action="append", default=None, metavar="FRAME",
                        help="frame of the middle key (default: the middle frame with --keys 3)")
         q.add_argument("--size", default=None, help=f"key frame size (default {KEY_SIZE}, H3's canvas)")
-        q.add_argument("--look", default=None, help="blender.py --look")
+        q.add_argument("--look", default=None, help="blender.py --look (not with --scene)")
+        q.add_argument("--scene", default=None, metavar="FILE.blend[#Camera]",
+                       help="render the key frames from this approved .blend (its sky, sun, mist, engine); camera = "
+                            "#Camera, else the shot3d camera")
         q.add_argument("--edit-prompt", default=None)
         q.add_argument("--edit-prompt-file", default=None)
         q.add_argument("--lightning", type=int, choices=(0, 4, 8), default=None,
@@ -920,6 +1080,13 @@ def parser():
         q.add_argument("--edit-steps", type=int, default=None)
         q.add_argument("--edit-cfg", type=float, default=None)
         q.add_argument("--ref", action="append", default=None, metavar="IMG", help="qwen-edit reference image")
+        q.add_argument("--ref-mode", choices=("full", "vl"), default=None,
+                       help="qwen-edit --ref-mode: vl (default for a new root: refs only seen by the VL encoder, the "
+                            "Blender layout stays) | full (refs also as latents: Qwen copies their layout)")
+        q.add_argument("--edit-prompt-k", action="append", default=None, metavar="KEY=F.txt",
+                       help="the edit prompt of one key (repeat), e.g. k1=empty.txt for an empty first frame")
+        q.add_argument("--edit-ref-k", action="append", default=None, metavar="KEY=IMG[,IMG]|none",
+                       help="the refs of one key (repeat); none = no reference for that key")
         q.add_argument("--redo", default=None, metavar="k2,...", help="edit these keys again (all = every key)")
         q.add_argument("--expect", action="append", default=None, metavar="TEXT",
                        help="an extra line of the eye checklist (e.g. \"5-6 tail ribbons\")")

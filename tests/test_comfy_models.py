@@ -411,6 +411,47 @@ class TestRealLock(ModelsCase):
         self.assertIn("to download: 3 file(s), 22.23 GB", out)
         self.assertIn("plan only: nothing downloaded", out)
 
+    def test_geometry_and_trellis2_sets(self):
+        # issues #96/#101: sizes from the files installed on the owner's PC (2026-11-27), sha256 never hashed on C:
+        lock = comfy.load_lock()
+        by = {m["file"]: m for m in lock["models"]}
+        want = {"moge_3_vitl_fp16.safetensors": ("geometry", "geometry_estimation", 740652334, "Comfy-Org/MoGe"),
+                "depth_anything_3_mono_large.safetensors": ("geometry", "geometry_estimation", 1336748056,
+                                                            "Comfy-Org/Depth-Anything-3"),
+                "trellis_2_int8_convrot.safetensors": ("trellis2", "diffusion_models", 5253048192, "Comfy-Org/TRELLIS.2"),
+                "trellis_2_shape_vae_bf16.safetensors": ("trellis2", "vae", 1095844024, "Comfy-Org/TRELLIS.2"),
+                "trellis_2_texture_vae_bf16.safetensors": ("trellis2", "vae", 948461364, "Comfy-Org/TRELLIS.2"),
+                "dino_v3_vit_l.safetensors": ("trellis2", "clip_vision", 1212559776, "Comfy-Org/TRELLIS.2")}
+        for f, (s, folder, size, repo) in want.items():
+            m = by[f]
+            self.assertEqual((m["set"], m["folder"], m["size"], m["hf"]["repo"]), (s, folder, size, repo), f)
+            self.assertIsNone(m["sha256"])
+            self.assertTrue(m["workflows"])
+        self.assertIn("MIT", lock["sets"]["trellis2"]["license"])
+        self.assertIn("MoGe", lock["sets"]["geometry"]["license"])
+        for fam, name in (("MoGe", "moge_3_vitl_fp16.safetensors"), ("Depth-Anything-3",
+                                                                    "depth_anything_3_mono_large.safetensors"),
+                          ("TRELLIS.2", "trellis_2_int8_convrot.safetensors"), ("TRELLIS.2", "dino_v3_vit_l.safetensors")):
+            self.assertEqual(comfy.model_family(name), fam, name)
+        self.assertNotEqual(comfy.model_family("dinov2_vitl14.safetensors"), "TRELLIS.2")
+
+    def test_fetch_geometry_and_trellis2_are_plan_only(self):
+        roomy = mock.Mock(free=500 * 10**9, total=1000 * 10**9, used=500 * 10**9)
+        with mock.patch.object(comfy.shutil, "disk_usage", return_value=roomy):
+            code, out, err = self.run_comfy("models", "--fetch", "geometry")
+            self.assertEqual(code, 0, err)
+            self.assertIn("to download: 2 file(s), 2.08 GB", out)
+            self.assertIn("plan only: nothing downloaded", out)
+            self.put("geometry_estimation/moge_3_vitl_fp16.safetensors", 740652334)   # installed: not fetched
+            code, out, err = self.run_comfy("models", "--fetch", "geometry")
+            self.assertIn("present  geometry_estimation/moge_3_vitl_fp16.safetensors", out)
+            self.assertIn("to download: 1 file(s), 1.34 GB", out)
+            code, out, err = self.run_comfy("models", "--fetch", "trellis2")
+        self.assertEqual(code, 0, err)
+        self.assertIn("to download: 4 file(s), 8.51 GB", out)
+        self.assertIn("plan only: nothing downloaded", out)
+        self.assertFalse((self.models / "diffusion_models" / "trellis_2_int8_convrot.safetensors.part").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

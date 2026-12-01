@@ -199,3 +199,19 @@ sau khi đổi shader mất thêm 1–2 phút để EEVEE biên dịch shader (c
   Blender thật trong test.
 - `tests/test_blender_render.py`: render thật 64x36, 3 khung; tự bỏ qua khi không có Blender. Chạy trên Windows:
   `cd tests && python -m unittest test_blender_render -v`.
+
+## Cảnh `.blend` có sẵn (`--scene`, issue #95)
+
+`render`, `still` và `keyframes` nhận `--scene FILE.blend[#Camera]`. Có spec: Blender mở đúng file đó (`blender -b
+--factory-startup FILE.blend -P scene.py -- ... --scene-mode`), `scene.py` không xoá gì, không áp look, world hay
+compositor; giữ trời, mặt trời, sương volume, quản lý màu và (khi không ghi `--engine`) engine và sample của cảnh; cỡ
+khung, fps, số khung lấy từ spec; asset của shot được thêm vào. Máy quay: camera `#Camera` của cảnh (theo animation của
+nó, khung shot f = khung cảnh `frame_start + f − 1`), không ghi thì camera của shot3d (`film_camera`). Không có pass
+depth/normal/line/mask (compositor của cảnh được giữ). `--look` cùng `--scene` bị từ chối (thoát 2). `render.json` và
+`keyframes.json` có `scene: {file, sha256, camera}`.
+
+```bash
+python tools/blender/blender.py keyframes <shot3d.json> --out <thư mục> --scene <cảnh>.blend#Camera
+python tools/blender/blender.py still <shot3d.json> --frame 60 --out <file>.png --scene <cảnh>.blend
+```
+

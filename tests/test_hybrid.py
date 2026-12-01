@@ -425,6 +425,171 @@ class TestReviewFixes(Case):
         self.assertIn(".glb", err)
 
 
+class TestRefModePerKeyScene(Case):
+    """Issue #95: --ref-mode (vl by default on a new root), per-key prompts and refs, key frames from a .blend."""
+
+    def setUp(self):
+        super().setUp()
+        self.sf = png(self.tmp / "styleframe.png", (5, 6, 7))
+        self.empty = self.tmp / "k1_empty.txt"
+        self.empty.write_text("The valley only, no creature. Keep the exact framing.", encoding="utf-8")
+        self.blend = self.tmp / "sf02_scene.blend"
+        self.blend.write_bytes(b"BLENDER-v503 fake scene")
+
+    def test_ref_mode_vl_by_default_and_per_key_prompt_and_refs(self):
+        code, out, err, fake = self.cli(*self.base("run", *self.edit_args(), "--ref", self.sf,
+                                                   "--edit-prompt-k", f"k1={self.empty}", "--edit-ref-k", "k1=none"))
+        self.assertEqual(code, 0, err)
+        k1, k2 = fake.of("qwen-edit")
+        self.assertNotIn("--ref", k1)                              # k1: no style-frame ref, nothing to copy
+        self.assertNotIn("--ref-mode", k1)
+        self.assertEqual(arg(k1, "--prompt"), self.empty.read_text(encoding="utf-8"))
+        self.assertEqual(arg(k2, "--ref"), str(self.sf.resolve()))
+        self.assertEqual(arg(k2, "--ref-mode"), "vl")
+        self.assertTrue(arg(k2, "--prompt").startswith("Repaint as a photorealistic mythic bird"))
+        st = self.state()
+        self.assertEqual(st["edit_params"]["ref_mode"], "vl")
+        self.assertEqual(st["edit_prompts"], {"k1": self.empty.read_text(encoding="utf-8")})
+        self.assertEqual(st["edit_refs_k"], {"k1": []})
+        self.assertNotIn("ref_mode", st["edits"]["k1"][0]["params"])
+        self.assertEqual(st["edits"]["k2"][0]["params"]["ref_mode"], "vl")
+        # a later call needs none of the flags: prompts, refs and the mode come from the state
+        code, out, err, fake = self.cli(*self.base("edit"))
+        self.assertEqual((code, fake.calls), (0, []), err)
+        self.assertNotIn("other settings", out)
+        # explicit full: both keys with refs are flagged; --redo all edits them in full mode
+        code, out, err, fake = self.cli(*self.base("edit", "--ref-mode", "full", "--edit-ref-k", f"k1={self.sf}"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("k1: done (edit/k1_e01.png) · made with other settings", out)
+        self.assertIn("k2: done (edit/k2_e01.png) · made with other settings", out)
+        code, out, err, fake = self.cli(*self.base("edit", "--ref-mode", "full", "--edit-ref-k", f"k1={self.sf}",
+                                                   "--redo", "all"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([arg(c, "--ref-mode") for c in fake.of("qwen-edit")], ["full", "full"])
+
+    def test_a_new_prompt_for_k1_flags_only_k1(self):
+        code, _, err, _ = self.cli(*self.base("run", *self.edit_args()))
+        self.assertEqual(code, 0, err)
+        other = self.tmp / "k1_b.txt"
+        other.write_text("Only the misty valley.", encoding="utf-8")
+        code, out, err, fake = self.cli(*self.base("edit", "--edit-prompt-k", f"k1={other}"))
+        self.assertEqual((code, fake.calls), (0, []), err)
+        self.assertIn("k1: done (edit/k1_e01.png) · made with other settings: --redo k1", out)
+        self.assertIn("k2: done (edit/k2_e01.png)\n", out)
+        code, out, err, fake = self.cli(*self.base("edit", "--edit-prompt-k", f"k1={other}", "--redo", "k1"))
+        self.assertEqual(code, 0, err)
+        c, = fake.of("qwen-edit")
+        self.assertEqual((arg(c, "--prompt"), Path(arg(c, "--out")).name), ("Only the misty valley.", "k1_e02.png"))
+
+    def test_bad_key_flags_are_refused_before_blender(self):
+        for extra in (("--edit-prompt-k", f"k9={self.empty}"), ("--edit-prompt-k", f"k1={self.tmp / 'nope.txt'}"),
+                      ("--edit-ref-k", f"k2={self.tmp / 'nope.png'}"), ("--edit-ref-k", "k1"),
+                      ("--edit-prompt-k", f"k1={self.empty}", "--edit-prompt-k", f"k1={self.empty}")):
+            code, _, err, fake = self.cli(*self.base("run", *self.edit_args(), *extra))
+            self.assertEqual((code, fake.calls), (2, []), (extra, err))
+        self.assertFalse((self.root / hybrid.STATE).exists())
+
+    def test_scene_goes_to_keyframes_and_still_and_into_the_fingerprint(self):
+        code, out, err, fake = self.cli(*self.base("keyframes", "--keys", "3", "--scene", f"{self.blend}#CamA"))
+        self.assertEqual(code, 0, err)
+        kf, = fake.of("blender keyframes")
+        st, = fake.of("blender still")
+        for c in (kf, st):
+            self.assertEqual(arg(c, "--scene"), f"{self.blend.resolve()}#CamA")
+            self.assertNotIn("--look", c)
+        self.assertIn("scene sf02_scene.blend#CamA", out)
+        state = self.state()
+        self.assertEqual((state["scene"]["path"], state["scene"]["camera"]), (str(self.blend.resolve()), "CamA"))
+        # the scene is remembered: edit without --scene is fine; another scene or camera needs a new root
+        code, _, err, _ = self.cli(*self.base("edit", *self.edit_args()))
+        self.assertEqual(code, 0, err)
+        (self.tmp / "other.blend").write_bytes(b"other")
+        for extra in (("--scene", str(self.blend)), ("--scene", str(self.tmp / "other.blend")),
+                      ("--scene", f"{self.blend}#CamA", "--look", "realistic")):
+            code, _, err, fake = self.cli(*self.base("keyframes", *extra))
+            self.assertEqual((code, fake.calls), (2, []), extra)
+        self.blend.write_bytes(b"BLENDER-v503 the scene was changed")
+        code, _, err, _ = self.cli(*self.base("keyframes"))
+        self.assertEqual(code, 2)
+        self.assertIn("changed", err)
+
+    def test_scene_refusals_on_a_fresh_root(self):
+        code, _, err, fake = self.cli(*self.base("keyframes", "--scene", self.tmp / "missing.blend"))
+        self.assertEqual((code, fake.calls), (2, []))
+        code, _, err, fake = self.cli(*self.base("keyframes", "--scene", self.blend, "--look", "realistic"))
+        self.assertEqual((code, fake.calls), (2, []))
+        self.assertIn("--look", err)
+        code, _, err, fake = self.cli(*self.base("keyframes"))         # a root rendered without a scene ...
+        self.assertEqual(code, 0, err)
+        code, _, err, fake = self.cli(*self.base("keyframes", "--scene", self.blend))   # ... keeps having none
+        self.assertEqual((code, fake.calls), (2, []))
+        self.assertIn("without --scene", err)
+
+    def test_dry_run_of_the_s21_chain(self):
+        code, out, err, fake = self.cli(*self.base("run", *self.edit_args(), "--ref", self.sf, "--ref-mode", "vl",
+                                                   "--edit-prompt-k", f"k1={self.empty}", "--edit-ref-k", "k1=none",
+                                                   "--scene", f"{self.blend}#Camera", "--dry-run"))
+        self.assertEqual((code, fake.calls), (0, []), err)
+        self.assertIn(f"keyframes {self.spec.resolve()}", out)
+        self.assertIn("--scene", out)
+        self.assertIn("qwen-edit k1 (frame 1) · own prompt · no ref", out)
+        self.assertIn("qwen-edit k2 (frame 120) · 1 ref(s) vl", out)
+        self.assertIn("--ref-mode vl", out)
+        self.assertFalse(self.root.exists())
+
+    def old_root(self, with_ref=True):
+        """A root exactly as hybrid.py of v1.6.0 left it (renders, edits, state, approval; no ref_mode anywhere)."""
+        r = self.root
+        first, last = png(r / "render" / "first.png", (10, 10, 10)), png(r / "render" / "last.png", (20, 20, 20))
+        e1, e2 = png(r / "edit" / "k1_e01.png", (1, 100, 50)), png(r / "edit" / "k2_e01.png", (2, 100, 50))
+        prompt = "Repaint as a photorealistic mythic bird; keep the exact pose and framing"
+        refs = [hybrid.sha256_file(self.sf)] if with_ref else []
+
+        def rec(edit, render):
+            return {"file": f"edit/{edit.name}", "sha256": hybrid.sha256_file(edit), "date": "2026-11-27",
+                    "params": {"prompt_sha256": hybrid.sha256_text(prompt), "lightning": 8, "denoise": 1.0,
+                               "seed": 1717, "steps": None, "cfg": None, "refs": refs,
+                               "render_sha256": hybrid.sha256_file(render)}}
+        state = {"asset_files": {}, "version": 1, "tool": "tools/comfy/hybrid.py", "spec": str(self.spec.resolve()),
+                 "spec_sha256": hybrid.sha256_file(self.spec), "shot": "s03", "id": "ep01", "fps": 24, "frames": 120,
+                 "assets_sha256": hybrid.sha256_text(json.dumps([])),
+                 "keys": [{"name": "k1", "frame": 1, "render": "render/first.png",
+                           "render_sha256": hybrid.sha256_file(first)},
+                          {"name": "k2", "frame": 120, "render": "render/last.png",
+                           "render_sha256": hybrid.sha256_file(last)}],
+                 "size": "1344x768", "edit_prompt": prompt,
+                 "edit_params": {"lightning": 8, "denoise": 1.0, "seed": 1717, "steps": None, "cfg": None},
+                 "edits": {"k1": [rec(e1, first)], "k2": [rec(e2, last)]}}
+        (r / hybrid.STATE).write_text(json.dumps(state, indent=1), encoding="utf-8")
+        (r / hybrid.APPROVED).write_text(json.dumps({"date": "2026-11-27", "rejected": [], "keys": {
+            "k1": {"file": "edit/k1_e01.png", "sha256": hybrid.sha256_file(e1)},
+            "k2": {"file": "edit/k2_e01.png", "sha256": hybrid.sha256_file(e2)}}}), encoding="utf-8")
+
+    def test_a_root_of_v160_keeps_full_and_its_approved_keys(self):
+        self.old_root()
+        code, out, err, fake = self.cli(*self.base("run", "--ref", self.sf, "--motion-prompt-file", self.motion))
+        self.assertEqual(code, 0, err)
+        self.assertIn("k1: done (edit/k1_e01.png)\n", out)
+        self.assertIn("k2: done (edit/k2_e01.png)\n", out)
+        self.assertNotIn("other settings", out)
+        self.assertIn("ref mode full", out)
+        self.assertEqual(fake.of("qwen-edit"), [])
+        h3, = fake.of("h3-i2v")                                     # the approval still holds: H3 runs
+        self.assertEqual(arg(h3, "--image"), str(self.root / "edit" / "k1_e01.png"))
+        # a redo on that root stays in full mode (the recorded one) until --ref-mode is given
+        code, out, err, fake = self.cli(*self.base("edit", "--ref", self.sf, "--redo", "k2"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(arg(fake.of("qwen-edit")[0], "--ref-mode"), "full")
+        code, out, err, fake = self.cli("status", self.spec, "--media", self.media)
+        self.assertIn("ref mode full", out)
+
+    def test_a_root_of_v160_without_refs_is_not_flagged(self):
+        self.old_root(with_ref=False)
+        code, out, err, fake = self.cli(*self.base("edit"))
+        self.assertEqual((code, fake.calls), (0, []), err)
+        self.assertNotIn("other settings", out)
+
+
 @unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg/ffprobe not installed")
 class TestAssembleWithFfmpeg(Case):
     def test_concat_without_reencode(self):

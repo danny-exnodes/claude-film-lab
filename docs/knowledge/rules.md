@@ -90,7 +90,7 @@ Mỗi luật: **mã** · luật · *Khi áp dụng* · *Bằng chứng* · *Ngu�
 - **R-SV-02** Kiểm sinh vật đặt trong cảnh: tính số giây trong cửa sổ lời bình mà sinh vật nằm trong khung (/ndx/,/ndy/ < 0,85), không bị địa hình/tán che, cao khung ≥ 2 %/≥ 5 %; chân so đất ±0,06 m; Workbench 960×540 ~1 s/khung qua gpu_run --light.
   *Khi:* Neo sinh vật dọc đường bay dài · *Bằng chứng:* Bảng p4_table: đa số đạt ≥ 5 %; vài con ≤ 3 % được đạo diễn chấp nhận · *Nguồn:* FB/saban-map/NOTES.md §P4 Kiem khung + Bang xuat hien
 - **R-SV-03** Ảnh vào TRELLIS.2 cho sinh vật thân dài phải nhìn NGANG toàn thân (Qwen-Edit đổi góc trước) để giữ tỉ lệ thân/đầu; nếu mặt bản mới kém thì ghép đầu từ phôi cũ.
-  *Khi:* Phôi 3D sinh vật dạng rồng/rắn · *Bằng chứng:* t2 (ảnh 3/4) thân ngắn co cụm, đầu to; t3 ảnh ngang: thân/đầu 1,22 → 3,27, đuôi duỗi dài – nhưng mặt t3 kém t2. · *Nguồn:* EP §Nhật ký 2026-11-30 (Thần t3)
+  *Khi:* Phôi 3D sinh vật dạng rồng/rắn · *Bằng chứng:* t2 (ảnh 3/4) thân ngắn co cụm, đầu to; t3 ảnh ngang: thân/đầu 1,22 → 3,27, đuôi duỗi dài – nhưng mặt t3 kém t2. · *Nguồn:* EP §Nhật ký 2026-11-30 (sinh vật thân rắn t3)
 - **R-SV-04** Phôi 3D xấu thường do ảnh vào (concept) xấu: sửa concept/ảnh nền trắng trước, không sửa phôi.
   *Khi:* Phôi TRELLIS/Hunyuan không đạt · *Bằng chứng:* Một con thú có phôi xấu: nguyên nhân xác định là ảnh concept đầu vào không đạt; concept mới được duyệt cho phôi tốt. · *Nguồn:* EP §Nhật ký 2026-11-30
 - **R-SV-05** Mặt người trên thân thú dễ 'rùng rợn': giữ xa/ngược sáng, chỉ cận khi turntable đạt; tranh cổ hiếm khi vẽ đủ chi tiết đếm được → theo chữ kinh văn.
@@ -115,9 +115,9 @@ Mỗi luật: **mã** · luật · *Khi áp dụng* · *Bằng chứng* · *Ngu�
 ## R-RG · Rig, chuyển động, lông, FX sinh vật
 
 - **R-RG-01** Rig thẳng lên phôi Hunyuan hi (không remesh): tách vùng tóc/râu/túm đuôi theo khoảng cách tới lõi (không đổi hình), xương sống B-spline, chân IK, xương tóc lò xo; kiểm trượt chân và góc gập sống.
-  *Khi:* Sinh vật thân dài có phôi AI chi tiết tốt · *Bằng chứng:* Phôi 737 k tam giác, rig 140 xương (29 sống B-spline, 4 chân IK, 57 xương tóc), 4 action, trượt chân 0 mm, gập sống ≤ 6,7°, không rách; ~12 phút GPU. · *Nguồn:* EP §Nhật ký 2026-11-27 (Thần p1)
+  *Khi:* Sinh vật thân dài có phôi AI chi tiết tốt · *Bằng chứng:* Phôi 737 k tam giác, rig 140 xương (29 sống B-spline, 4 chân IK, 57 xương tóc), 4 action, trượt chân 0 mm, gập sống ≤ 6,7°, không rách; ~12 phút GPU. · *Nguồn:* EP §Nhật ký 2026-11-27 (sinh vật thân rắn p1)
 - **R-RG-02** Cánh gập bằng xương (không shape key) để giảm méo texture chiếu.
-  *Khi:* Chim có texture chiếu/bake nhiều góc · *Bằng chứng:* Gập hẳn: vùng giãn > 1,6× giảm từ 25 % xuống 6,7 %. · *Nguồn:* EP §Nhật ký 2026-11-27 (Phượng hoàng p2)
+  *Khi:* Chim có texture chiếu/bake nhiều góc · *Bằng chứng:* Gập hẳn: vùng giãn > 1,6× giảm từ 25 % xuống 6,7 %. · *Nguồn:* EP §Nhật ký 2026-11-27 (sinh vật chim p2)
 - **R-RG-03** Duyệt chuyển động sinh vật bằng một file .blend xem riêng: nhiều bản sao model xếp hàng, mỗi bản một action (lặp cho chu kỳ), viewport Material Preview; mỗi cảnh xem một file riêng (không gộp nhiều cảnh xem vào một file).
   *Khi:* Trình người duyệt duyệt rig/action · *Bằng chứng:* Cảnh xem 5 action chim được duyệt 'quá tuyệt vời'; gộp 2 cảnh xem cùng file gây nhầm. · *Nguồn:* EP §Nhật ký 2026-11-30 (GUI xem)
 - **R-RG-04** Lửa/khói gần máy phải là thể tích trong renderer 3D; hiệu ứng 2D phủ ở compose chỉ cho tàn lửa và khói xa (2D phủ lên render Cycles trông dẹt ở cận). Thở, chớp mắt, lá lay, nước làm trong Blender (rig/mô phỏng), không bằng hiệu ứng compose.

@@ -2,10 +2,18 @@
 // background and lighting presets, stats, and the GLB's own animations (AnimationMixer).
 import { THREE, OrbitControls, loadGLB, makeStage, frameBox, sceneStats } from './three-util.js';
 import { h, api, mediaUrl, fmtNum, store } from './lib.js';
+import { safeMediaPath } from './mesh-util.js';
 
 const BACKGROUNDS = [['blueprint', 'Bản vẽ'], ['plain', 'Tối'], ['grey', 'Xám'], ['white', 'Trắng']];
 const MODES = [['solid', 'Đặc'], ['wire', 'Khung dây'], ['normals', 'Pháp tuyến'], ['clay', 'Đất sét']];
 const LIGHTS = [['studio', 'Studio'], ['soft', 'Mềm'], ['drama', 'Kịch tính']];
+
+// stats.full_glb of a step (glbstep.publish_glb with a preview) when it is a safe media path in the step's folder.
+function fullGlb(step) {
+  const glb = typeof step.glb === 'string' ? step.glb : '';
+  const folder = glb.includes('/') ? glb.slice(0, glb.indexOf('/')) : '';
+  return folder ? safeMediaPath(folder, step.stats && step.stats.full_glb, ['.glb']) : null;
+}
 
 export default async function mount(root, [id], live, alive = () => true) {
   if (!id) { location.hash = '#/'; return {}; }
@@ -136,8 +144,13 @@ export default async function mount(root, [id], live, alive = () => true) {
     const my = ++loadToken;
     let gltf;
     try { gltf = await loadGLB(mediaUrl(s.glb)); } catch (e) {
-      if (!destroyed && my === loadToken) stage.querySelector('.hint').textContent = `Không đọc được ${s.glb}`;
-      return;
+      // a compressed preview the browser cannot decode (decoder not vendored): open the full GLB of the step instead
+      const full = fullGlb(s);
+      if (full) { try { gltf = await loadGLB(mediaUrl(full)); } catch (e2) { gltf = null; } }
+      if (!gltf) {
+        if (!destroyed && my === loadToken) stage.querySelector('.hint').textContent = `Không đọc được ${s.glb}`;
+        return;
+      }
     }
     // A newer pick or a closed view: drop the result (loadGLB's parse is cached and shared; nothing was cloned yet).
     if (destroyed || !alive() || my !== loadToken) return;

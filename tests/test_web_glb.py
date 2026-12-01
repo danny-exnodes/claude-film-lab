@@ -353,7 +353,8 @@ class TestExportCli(TmpDirCase, unittest.TestCase):
         (self.tmp / "bin").mkdir()
         self.exe = make_exe(self.tmp / "bin", "blender", FAKE_BLENDER)
         self.log = self.tmp / "argv.log"
-        self.env = mock.patch.dict(os.environ, {"FAKE_WEBGLB_LOG": str(self.log)})
+        # the temp folder is a lab root (pathsafe, #99): on Windows it is on C:
+        self.env = mock.patch.dict(os.environ, {"FAKE_WEBGLB_LOG": str(self.log), "FILM_OUT_ROOTS": str(self.tmp)})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.blend = self.tmp / "work" / "huy_v3.blend"
@@ -385,6 +386,23 @@ class TestExportCli(TmpDirCase, unittest.TestCase):
         code, _, err = self.export("--out", self.out / "huy_preview.glb", "--preview")
         self.assertEqual(code, 2)
         self.assertIn("never overwritten", err)
+
+    def test_relative_out_outside_the_lab_is_refused(self):
+        # #99: a relative --out from a folder outside the lab (C:\ on the lab PC) would land there: refused, no Blender
+        import tempfile, shutil
+        elsewhere = tempfile.mkdtemp(prefix="film-test-outside-")
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        cwd = os.getcwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, cwd)
+        code, _, err = self.export("--out", "rel_preview.glb", "--preview")
+        self.assertEqual(code, 2, err)
+        self.assertIn("relative path", err)
+        code, _, err = self.export("--out", self.out / "abs_preview.glb", "--preview", "--full-out", "rel.glb")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--full-out", err)
+        self.assertEqual(self.calls(), [], "refused before Blender")
+        self.assertEqual(os.listdir(elsewhere), [])
 
     def test_dry_run_lod_sibling_motion_and_skip(self):
         (self.blend.parent / "huy_lod1.blend").write_bytes(b"B")

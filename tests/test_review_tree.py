@@ -611,6 +611,15 @@ class TestWebWiring(unittest.TestCase):
         self.assertIn("?step=", asset, "the A/B deep link of the model viewer")
         self.assertIn("&ab=", asset)
 
+    def test_a_superseded_paint_destroys_what_it_mounted(self):
+        # #122 review: an SSE refresh while paint() awaited an embedded view started a second paint; both mounted
+        # videos.js and the first one's live handler was never removed
+        tree = (WEB / "tree.js").read_text(encoding="utf-8")
+        self.assertIn("const gen = ++paintGen;", tree)
+        self.assertIn("if (gen !== paintGen) { try { m && m.destroy && m.destroy(); }", tree)
+        self.assertEqual(tree.count("], gen)"), 3, "every embed() call passes the paint generation")
+        self.assertIn("if (!kids || !alive() || gen !== paintGen) return;", tree)
+
     @unittest.skipIf(NODE is None, "node is missing")
     def test_every_web_module_parses(self):
         for js in sorted(WEB.glob("*.js")):           # as an ES module (a plain --check misses module errors)

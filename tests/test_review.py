@@ -904,6 +904,20 @@ class TestScrub(unittest.TestCase):
         self.assertEqual(len(server.scrub("x" * 900, 500)), 500)
         self.assertEqual(server.scrub_obj({"file": WIN, "n": 3, "l": ["/home/a/b.glb"]}),
                          {"file": "clip.mp4", "n": 3, "l": ["b.glb"]})
+        deep = WIN
+        for _ in range(10):
+            deep = {"k": deep}
+        self.assertNotIn("Projects", json.dumps(server.scrub_obj(deep)), "a value nested past the depth limit is dropped")
+        self.assertNotIn("Projects", json.dumps(server.scrub_obj([[[[[[[[[[WIN]]]]]]]]]])))
+
+    def test_ids_refuse_a_trailing_newline(self):
+        # re.match with `$` accepts "evil\n": a build id with a newline would become a media folder name
+        for mod in (server, client):
+            self.assertTrue(mod.BUILD_ID.match("b1"))
+            self.assertIsNone(mod.BUILD_ID.match("evil\n"), mod.__name__)
+            self.assertIsNone(mod.TAG_VALUE.match("model\n"), mod.__name__)
+        with self.assertRaises(server.BadEvent):
+            server.validate({"type": "build", "build": "evil\n"})
 
     def test_client_and_server_share_the_pattern(self):
         self.assertEqual(client.PATHLIKE.pattern, server.PATHLIKE.pattern)

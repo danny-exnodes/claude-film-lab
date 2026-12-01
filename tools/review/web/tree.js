@@ -224,15 +224,21 @@ export default async function mount(root, args, live, alive = () => true) {
     return [head, tagbar, list.length ? grid : h('p', { class: 'empty', text: 'Chưa có build nào ở đây.' })];
   }
 
-  async function embed(modName, fnArgs) {
+  // A paint superseded while it awaited (an SSE refresh 2 s later) gives up: the view it mounted is destroyed, never
+  // left running with its live handler (overlapping paints leaked embedded videos.js/asset.js views).
+  let paintGen = 0;
+  async function embed(modName, fnArgs, gen) {
     const mod = await import(modName);
     const box = h('div', { class: 'embed' });
-    sub = await mod.default(box, fnArgs, live, alive, { embedded: true });
+    const m = await mod.default(box, fnArgs, live, alive, { embedded: true });
+    if (gen !== paintGen) { try { m && m.destroy && m.destroy(); } catch (e) { console.error(e); } return null; }
+    sub = m;
     return [box];
   }
 
   const cleanup = [];
   async function paint() {
+    const gen = ++paintGen;
     for (const f of cleanup.splice(0)) f();
     try { sub && sub.destroy && sub.destroy(); } catch (e) { console.error(e); }
     sub = null;
@@ -249,21 +255,24 @@ export default async function mount(root, args, live, alive = () => true) {
     } else if (!place.section) {
       const e = findNode(tree, place);
       kids = e ? await episodePage(p, e) : [h('p', { class: 'empty', text: 'Tập này chưa có build.' })];
+      if (gen !== paintGen) return;
     } else if (place.section === 'video') {
       kids = await embed('./videos.js', [{ project: p.id, episode: place.episode === SHARED ? '' : place.episode,
-                                           shot: place.item || '' }]);
+                                           shot: place.item || '' }], gen);
     } else if (place.item && ASSET_SECTIONS.has(place.section)) {
-      kids = await embed('./asset.js', [p.id, place.item]);
+      kids = await embed('./asset.js', [p.id, place.item], gen);
     } else {
       const list = scopeBuilds(builds, place);
       const node = findNode(tree, place);
       kids = cardsPage(list, (node && node.label) || place.item || place.section);
       if (place.section === 'shot' && place.item) {
-        kids.push(h('h2', { text: 'Video của shot' }), ...(await embed('./videos.js', [{ project: p.id,
-          episode: place.episode === SHARED ? '' : place.episode, shot: place.item }])));
+        const vids = await embed('./videos.js', [{ project: p.id,
+          episode: place.episode === SHARED ? '' : place.episode, shot: place.item }], gen);
+        if (!vids) return;
+        kids.push(h('h2', { text: 'Video của shot' }), ...vids);
       }
     }
-    if (!alive()) return;
+    if (!kids || !alive() || gen !== paintGen) return;
     main.replaceChildren(...kids.filter(Boolean));
   }
 

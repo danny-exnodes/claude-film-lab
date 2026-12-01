@@ -13,9 +13,17 @@ let decoders = null;
 // Optional decoders (tools/review/vendor_three.py OPTIONAL): Draco (WebAssembly when the page may compile it, else the
 // JS build), meshopt and KTX2 (WebAssembly only). A missing file leaves that decoder out: a compressed GLB then fails
 // to load and the viewer opens the uncompressed full GLB instead. -> Promise {draco, meshopt, ktx2, wasm}.
+// KTX2 needs a renderer (detectSupport): loadGLB sets the decoders up without one, so a later call with a renderer
+// still adds KTX2 (each step runs once).
+let ktx2Setup = null;
 export function setupDecoders(renderer = null) {
-  if (decoders) return decoders;
-  decoders = (async () => {
+  if (!decoders) decoders = baseDecoders();
+  if (renderer && !ktx2Setup) ktx2Setup = decoders.then((out) => addKTX2(out, renderer));
+  return ktx2Setup || decoders;
+}
+
+function baseDecoders() {
+  return (async () => {
     const out = { draco: false, meshopt: false, ktx2: false, wasm: false };
     try { await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); out.wasm = true; } catch (e) { /* CSP without 'wasm-unsafe-eval' */ }
     try {
@@ -32,17 +40,19 @@ export function setupDecoders(renderer = null) {
         loader.setMeshoptDecoder(MeshoptDecoder);
         out.meshopt = true;
       } catch (e) { /* not vendored */ }
-      if (renderer) {
-        try {
-          const { KTX2Loader } = await import('three/addons/loaders/KTX2Loader.js');
-          loader.setKTX2Loader(new KTX2Loader().setTranscoderPath(`${VENDOR}libs/basis/`).detectSupport(renderer));
-          out.ktx2 = true;
-        } catch (e) { /* not vendored */ }
-      }
     }
     return out;
   })();
-  return decoders;
+}
+
+async function addKTX2(out, renderer) {
+  if (!out.wasm || out.ktx2) return out;
+  try {
+    const { KTX2Loader } = await import('three/addons/loaders/KTX2Loader.js');
+    loader.setKTX2Loader(new KTX2Loader().setTranscoderPath(`${VENDOR}libs/basis/`).detectSupport(renderer));
+    out.ktx2 = true;
+  } catch (e) { /* not vendored */ }
+  return out;
 }
 
 // The parsed glTF of a URL (cached: steps are replayed many times). Callers clone gltf.scene before changing it.

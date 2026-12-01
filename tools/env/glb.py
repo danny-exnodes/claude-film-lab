@@ -37,6 +37,19 @@ class GlbError(Exception):
     pass
 
 
+# glTF "normalized" integer accessors (COLOR_0 as uint8/uint16, TEXCOORD_0 as uint16 ...) mean value / max: 0..1
+_NORM = {5121: 255.0, 5123: 65535.0, 5120: 127.0, 5122: 32767.0}
+
+
+def _floats(mc, gltf, binary, idx):
+    """An accessor as float64, normalized integers mapped to 0..1 (-1..1 when signed) like a glTF viewer does.
+    Without this a uint8 vertex colour of 0.5 reads as 128 (a white splat, a white sa ban texture)."""
+    a = np.asarray(mc.accessor(gltf, binary, idx), float)
+    acc = gltf["accessors"][idx]
+    div = _NORM.get(acc.get("componentType")) if acc.get("normalized") else None
+    return np.maximum(a / div, -1.0) if div else a
+
+
 def _image_bytes(gltf, binary, tex_index):
     try:
         img = gltf["images"][gltf["textures"][tex_index]["source"]]
@@ -72,15 +85,13 @@ def read(path):
                 F = np.asarray(mc.accessor(gltf, binary, prim["indices"]), np.int64).reshape(-1, 3)
             else:
                 F = np.arange(len(V), dtype=np.int64).reshape(-1, 3)
-            uv = np.asarray(mc.accessor(gltf, binary, at["TEXCOORD_0"]), float).reshape(-1, 2) \
-                if "TEXCOORD_0" in at else None
+            uv = _floats(mc, gltf, binary, at["TEXCOORD_0"]).reshape(-1, 2) if "TEXCOORD_0" in at else None
             N = None
             if "NORMAL" in at:
                 N = np.asarray(mc.accessor(gltf, binary, at["NORMAL"]), float).reshape(-1, 3) @ M[:3, :3].T
             col = None
             if "COLOR_0" in at:
-                col = np.asarray(mc.accessor(gltf, binary, at["COLOR_0"]), float)
-                col = col.reshape(len(V), -1)
+                col = _floats(mc, gltf, binary, at["COLOR_0"]).reshape(len(V), -1)
             tex, mime = None, None
             mat = prim.get("material")
             if mat is not None:

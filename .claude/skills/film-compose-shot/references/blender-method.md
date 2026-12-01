@@ -45,6 +45,7 @@ Dữ liệu dự án (chữ, đẩy Drive như `shots.csv`). Schema phiên bản
 | `asset_root`, `materials` | look `realistic`: thư mục asset CC0 (`out/<project>/assets/`: `hdri/`, `textures/<id>/`, `models/`) và bộ texture PBR theo vai trò preset (`mountain`, `rock`, `ground`, `water`, `trunk`, `foliage`, `prim`) |
 | `assets[]` | `id` (= mã lớp `A-<id>`), `src` (`preset:<id>`, `prim:<cube\|sphere\|...>`, đường dẫn `.glb/.gltf` hoặc `<file>.blend[#Collection]` tính từ file spec; `.blend` giữ hair curves và geometry nodes), `at`, `rot`, `scale`, `anim` (`action`, `path` `[[giây, [x, y, z]], ...]`) |
 | `camera` | `move` (**bằng cột `camera` của `shots.csv`**, lệch → WARN), `from`, `to`, `target` (id asset), `lens`, `ease` |
+| `camera.dof` | lấy nét: `fstop`, `focus` (id asset, `<asset>.<xương\|object>`, mét hoặc `[x, y, z]`), `blades`, `space` (`diopter` mặc định \| `distance`), `keys` `[{t, focus, fstop?, ease?}]` cho rack focus (`ease` thêm `hold`), `enabled`; mục "Lấy nét và rack focus" |
 | `passes`, `depth_range` | `depth`, `normal`, `line`, `mask`; khoảng độ sâu cố định cho cả shot (gần = trắng, không chuẩn hoá từng khung) |
 
 Asset CC0 của `asset_root` (HDRI, bộ texture PBR, model scan Poly Haven/ambientCG) lấy bằng `tools/assets.py`:
@@ -65,6 +66,7 @@ giấy phép trong `ASSETS.md`; file GLB là media: `out/<project>/characters/<c
 | `s<NN>_preview/` (`_preview_v02/`…) | `render ... --preview` – shot mẫu, thử bố cục |
 | `s<NN>_keys/` | `keyframes` – khung đầu/cuối cho clip H3 |
 | `turntable-<asset>/` | `turntable` – duyệt model ở G2 |
+| `motion-<asset>/` (`_v02/`…) | `motion-test` – clip thử mỗi action (ngang + trước), `motion_check.json`, `motion.json`; G2 |
 
 Phôi sinh vật (§8) nằm cạnh model, không trong `renders3d/`: `out/<project>/characters/<c>/<c>_raw_v<NN>.glb` (+ `.json`)
 và `out/<project>/characters/<c>/prep_v<NN>/` (`mesh-prep`).
@@ -91,7 +93,7 @@ nén ngay trong `out/<project>/<id>/` → file về đúng `renders3d/<thư mụ
 | 2 | `film-writer` viết `shots.csv` theo §5 |
 | 3a | sinh vật chính: cổng thiết kế (`film-pipeline` mục 2.2): ảnh sách của chủ dự án → `film-iconographer` (`ICONOGRAPHY.md`, `DESIGN-OPTIONS.md`; bối cảnh `LOCATION-REFS.md`) → 2–3 concept Qwen-Image local (sửa chi tiết bằng `qwen-edit`) → **người dùng chọn** → `CHARACTER.md` `## Concept đã duyệt`. Chưa duyệt thì không dựng model của sinh vật đó |
 | 3 | `film-3d-artist`: model (preset, GLB có giấy phép, hoặc `.blend` tự dựng theo concept đã duyệt; sinh vật: phôi Hunyuan3D theo §8) + `ASSETS.md` + bản nháp `shots3d/s<NN>.json` (`blender.py check` sạch); nhiều nhóm sinh vật: đội song song theo `templates/episode/TEAM-3d.md` |
-| 4 | `film-3d-artist`: `turntable` mỗi model chính + một shot mẫu `render --preview` → **G2** (`status.py --gate G2`: turntable, shot mẫu, không vượt trần); duyệt xong: `bundle.py … --shot <shot mẫu> --with-turntables` (§3) |
+| 4 | `film-3d-artist`: `turntable` mỗi model chính + `motion-test` mỗi model có action (motion-check không FAIL, mục "Chuẩn chuyển động") + một shot mẫu `render --preview` → **G2** (`status.py --gate G2`: turntable, `motion test <asset>`, shot mẫu, không vượt trần); duyệt xong: `bundle.py … --shot <shot mẫu> --with-turntables` (§3, gói cả `motion-<asset>/`) |
 | 5 | `film-3d-artist`: `render` mọi shot không dùng lại (`renders3d/s<NN>/`); Nhật ký ghi phút GPU; mỗi shot duyệt: `bundle.py … --shot s<NN>` (§3) |
 | 6 | chỉ khi có `ai_motion`: `video_engine: comfy` → `film-animator` chạy `comfy.py run h3-i2v` với khung `keyframes` (`local-video.md`); `seedance` → như tập `seedance`; không có thì bỏ qua (Nhật ký: `khâu 6 bỏ qua`) |
 | 7–10 | `film-compositor`: style có khối `grade:` (vd. `chan-thuc-blender`) thì grade mỗi render trước (§7), rồi dùng chuỗi đã grade (hoặc `beauty/`, `beauty.mp4`) như một clip; sương, nắng, chữ bằng compose kit; âm thanh như mọi tập |
@@ -114,6 +116,8 @@ nén ngay trong `out/<project>/<id>/` → file về đúng `renders3d/<thư mụ
       phút GPU local (ước lượng).
 - [ ] Model trong turntable đúng `ASSETS.md` (nguồn, giấy phép); tỉ lệ giữa các model hợp lý (linh vật `giot` cao 1.0).
 - [ ] Không vật nào xuyên đất, không trượt (model có chân đi bằng `anim.action`; preset không chân chỉ trôi/bay/đứng).
+- [ ] Mỗi model có action: `renders3d/motion-<asset>/` mới nhất có đủ action, motion-check không FAIL; `blender.py check
+      <shot> --deep` sạch (điểm lấy nét tồn tại, không kênh quay nào nhảy 360°).
 - [ ] Mọi shot có render bản dùng; cùng look, cùng engine, cùng `seed` như shot mẫu đã duyệt.
 - [ ] Style có `grade:`: mọi shot grade cùng tham số như shot mẫu đã duyệt (cùng `--params`), chủ thể có mask.
 

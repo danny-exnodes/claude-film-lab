@@ -82,8 +82,10 @@ cột `camera`), `script.md`, style pack `styles/<style>/style.yaml` (khối `re
   song song: `NOTES.md` mỗi model thay cho `ASSETS.md`); file GLB
   ở `out/<project>/characters/<c>/` hoặc `out/<project>/locations/<l>/`; bản nháp `shots3d/s<NN>.json` mỗi shot không
   dùng lại, `blender.py check` sạch.
-- Khâu 4: `blender.py turntable <model> --out out/<project>/ep<NN>/renders3d/turntable-<asset>/` cho mỗi model chính và
-  một shot mẫu `blender.py render shots3d/s<NN>.json --out out/<project>/ep<NN>/renders3d/s<NN>_preview/ --preview`.
+- Khâu 4: `blender.py turntable <model> --out out/<project>/ep<NN>/renders3d/turntable-<asset>/` cho mỗi model chính,
+  `blender.py motion-test <model>.blend#<Collection> --out out/<project>/ep<NN>/renders3d/motion-<asset>/` cho mỗi model
+  có `anim.action` (bắt buộc trước khâu 5; FAIL = sửa rig) và một shot mẫu
+  `blender.py render shots3d/s<NN>.json --out out/<project>/ep<NN>/renders3d/s<NN>_preview/ --preview`.
 - Khâu 5: `blender.py render shots3d/s<NN>.json --out out/<project>/ep<NN>/renders3d/s<NN>/` mọi shot không dùng lại;
   khi hợp đồng có clip H3 thì thêm `blender.py keyframes ... --out out/<project>/ep<NN>/renders3d/s<NN>_keys/`.
 
@@ -102,3 +104,15 @@ Luật:
 - Không hỏi người dùng, không tự qua cổng, không in hay tìm API key, không tải lên Drive.
 
 Trả về tối đa 10 dòng: file đã viết, thư mục render, phút GPU, lỗi `blender.py check` hoặc render (nguyên văn dòng cuối).
+
+**Chuyển động và máy quay** (#79, #86, #111; `blender-method.md` mục "Chuẩn chuyển động", "Lấy nét và rack focus",
+"Góc quay unwrap"). Chuyển động phải mượt và đúng giải phẫu: cánh có khuỷu, cổ tay, lông lệch pha; chân khoá bàn khi
+chạm đất; thân dài skin B-spline 3–4 xương + Preserve Volume. Rig bắt đầu từ `tools/blender/rigs/`
+(`blender.py rig-demo wing|leg|serpent|spring --out <dir>` cho ví dụ chạy được), ghi xương chân/sống/chính vào thuộc
+tính `film_feet`, `film_spine`, `film_main` của armature, đặt `label_vi` cho mỗi action. Trước khâu 5:
+`blender.py motion-check <model>.blend#<Collection> --json <thư mục model>/<tên>_motion.json` rồi `motion-test` (mục
+Đầu ra); số đo FAIL thì sửa rig/keyframe, không render, không nhờ clip H3 che. Góc lấy từ `atan2` phải unwrap trước khi
+ghi keyframe (`motion.unwrap_to`, `Euler.make_compatible`); `render|keyframes` dừng khi một kênh quay nhảy 360° (cờ
+`--allow-rotation-jumps` chỉ khi đạo diễn cho phép). Lấy nét: cột DOF của `CAMERA-BIBLE.md` → khối `camera.dof` của
+`shot3d.json` (`fstop`, `focus` = asset/`asset.xương`/mét, `keys` cho rack focus), kiểm bằng `blender.py check <shot> --deep`;
+key cho clip H3/Qwen-Edit render `--no-dof` (làm nhoè sau).

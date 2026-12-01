@@ -4,7 +4,7 @@ tools/blender/blender.py (CLI_MODULES), which hands it its live globals as `bl` 
 New subcommands (add_parsers):
   playblast (<shot3d.json> | --scene F.blend[#Cam]) --out D [--eevee] [--size 960x540] [--frames A:B]
         motion review in minutes instead of a Cycles animatic: preset playblast-wb (Workbench) or playblast-eevee
-  bench (<shot3d.json> | --scene F.blend[#Cam]) --out D [--presets cycles-fast,eevee-fast] [--reference final]
+  bench (<shot3d.json> | --scene F.blend[#Cam]) --out D [--presets cycles-fast,cycles-fast2,eevee-fast] [--reference final]
         once per new scene: ~24 spread + 4 consecutive frames per preset, s/frame, projected minutes, SSIM vs the
         reference, flicker, VRAM -> bench.json/bench.txt/sheet.png and the fastest preset that passes
   flicker <frames dir | clip.mp4> [--start N --count M] [--json F]   the flicker index alone (CPU)
@@ -711,6 +711,7 @@ def _bench_run(a, bl, bm, presets, frames, spread, run, total, size, spec_path, 
 
 
 VRAM_QUERY = None       # tests: a function -> MiB; None = nvidia-smi
+BENCH_PRESETS = "cycles-fast,cycles-fast2,eevee-fast"
 
 
 # ------------------------------------------------------------------ flicker, lod-check, lod-fix
@@ -955,7 +956,7 @@ def add_parsers(sp, common, review_arg, bl):
     q = sp.add_parser("bench", help="once per new scene: time + SSIM + flicker of render presets, pick the fastest that passes")
     source(q)
     q.add_argument("--out", required=True)
-    q.add_argument("--presets", default="cycles-fast,eevee-fast", help="candidates (comma list, default cycles-fast,eevee-fast)")
+    q.add_argument("--presets", default=BENCH_PRESETS, help=f"candidates (comma list, default {BENCH_PRESETS})")
     q.add_argument("--reference", default="final", help="the reference preset (default final)")
     q.add_argument("--spread", type=int, default=24, help="frames spread over the shot (default 24)")
     q.add_argument("--run", type=int, default=4, help="consecutive frames for the flicker index (default 4)")

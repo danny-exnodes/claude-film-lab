@@ -29,6 +29,11 @@ class TestPresets(unittest.TestCase):
         self.assertEqual(f4["cycles"]["transparent_max_bounces"], 6)
         self.assertFalse(f4["cycles"]["use_light_tree"])
         self.assertEqual(f4["mist"], "cheap")
+        f2 = rp.get("cycles-fast2")              # bench-v2 (#130): light tree on, 16 spp, OIDN on the GPU (#159)
+        self.assertEqual((f2["samples"], f2["render_height"], f2["cycles"]["use_light_tree"],
+                          f2["cycles"]["denoising_use_gpu"]), (16, 720, True, True))
+        self.assertTrue(f2["measured"]["M"]["passed"] and f2["measured"]["L"]["passed"])
+        self.assertFalse(rp.load()["presets"]["cycles-fast"]["measured"]["M"]["passed"], "cycles-fast stays frozen")
         cm = rp.get("cycles-fast-cmist")
         self.assertEqual((cm["mist"], cm["requires_bench"], cm["samples"]), ("compositor", True, 8), "base merged")
         self.assertNotIn("base", cm)
@@ -581,7 +586,7 @@ class TestPlayblastBench(FastCase):
         out = self.tmp / "bench"
         with mock.patch.object(self.bl.gpu, "gpu_lock", spy), mock.patch.object(fc, "VRAM_QUERY", lambda: 9000):
             code, so, err = self.run_cli("bench", self.spec_path, "--out", out, "--spread", "6", "--run", "3",
-                                         "--budget-min", "1")
+                                         "--budget-min", "1", "--presets", "cycles-fast,eevee-fast")
         self.assertEqual(code, 0, err + so)
         self.assertEqual(len(locks), 1, "one GPU turn for every preset")
         calls = self.calls()
@@ -608,7 +613,7 @@ class TestPlayblastBench(FastCase):
     def test_bench_dry_run_and_refusals(self):
         code, so, err = self.run_cli("bench", self.spec_path, "--out", self.tmp / "b", "--dry-run")
         self.assertEqual(code, 0, err)
-        self.assertIn("bench 3 presets (final, cycles-fast, eevee-fast)", so)
+        self.assertIn("bench 4 presets (final, cycles-fast, cycles-fast2, eevee-fast)", so)
         self.assertEqual(self.calls(), [])
         code, so, err = self.run_cli("bench", self.spec_path, "--out", self.tmp / "b", "--presets", "nope")
         self.assertEqual(code, 2)
@@ -628,7 +633,7 @@ class TestPlayblastBench(FastCase):
         out = self.tmp / "bench"
         with mock.patch.object(fastcli(self.bl), "VRAM_QUERY", lambda: 1):
             code, so, err = self.run_cli("bench", "--scene", blend, "--out", out, "--spread", "6", "--run", "3",
-                                         "--budget-min", "5", "--ssim-min", "0.5")
+                                         "--budget-min", "5", "--ssim-min", "0.5", "--presets", "cycles-fast,eevee-fast")
         self.assertEqual(code, 0, err + so)
         calls = self.calls()[1:]                       # [0] = scenetools info
         self.assertEqual(self.opt(calls[0], "--subject-mask"), "auto", "the reference renders the mask")
@@ -646,7 +651,8 @@ class TestPlayblastBench(FastCase):
         os.environ["FAKE_SUBJECT"] = "0"
         with mock.patch.object(fastcli(self.bl), "VRAM_QUERY", lambda: 1):
             code, so, err = self.run_cli("bench", "--scene", blend, "--out", self.tmp / "bench2", "--spread", "6",
-                                         "--run", "3", "--budget-min", "5", "--ssim-min", "0.5")
+                                         "--run", "3", "--budget-min", "5", "--ssim-min", "0.5", "--presets",
+                                         "cycles-fast,eevee-fast")
         self.assertEqual(code, 0, err + so)
         data = json.loads((self.tmp / "bench2" / "bench.json").read_text())
         self.assertFalse(data["subject"]["mask"])

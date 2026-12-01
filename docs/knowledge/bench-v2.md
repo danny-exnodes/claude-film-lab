@@ -63,7 +63,7 @@ animation; vật liệu không nằm trong digest (đổi shader không đổi d
 
 ```bash
 set FILM_BLENDER_DEVICE=OPTIX
-python tools/blender/blender.py bench --scene <dir>/bench-v2_M_lab_s7.blend --presets cycles-fast,eevee-fast --out <bench dir>
+python tools/blender/blender.py bench --scene <dir>/bench-v2_M_lab_s7.blend --presets cycles-fast,cycles-fast2,eevee-fast --out <bench dir>
 python tools/blender/blender.py render --scene <dir>/bench-v2_M_lab_s7.blend --preset cycles-fast --out <render dir>
 ```
 
@@ -124,3 +124,113 @@ nước phản chiếu, DOF. Từ nay so V1 ↔ V2 chỉ trên bench-v2 với c�
 Dữ liệu thô (không commit): `out/_v2-lab/bench/` – `bench_M_v01`, `bench_M_v02`, `bench_L_v02` (`bench.json`, `bench.txt`,
 `sheet.png`), `bench_L_v01` (hỏng, tranh chấp VRAM), `render_M_cf_v01`, `playblast_M_v01`, `run_rest_v01.log`,
 `PROGRESS.md`.
+
+## Preset V2 trên bench-v2 (agent profiles: #130, #155, #159, #164 – 2026-12-01)
+
+### Hợp đồng preset (#130)
+- Mỗi preset của `tools/blender/render_presets.json` có `device` (`optix` | `cuda`, **không có giá trị CPU**;
+  `FILM_BLENDER_DEVICE` nếu đặt vẫn thắng để chẩn đoán, `gpudevice.py` vẫn từ chối CPU) và `outputs`
+  (`{"beauty": "png8" | "png16"}`; `exr16`/`exr32` để dành cho EXR opt-in sau, `validate` từ chối khi chưa làm).
+- `render.json` (blendscene.py và scene.py, cả `--scene-mode`) ghi `profile` + `profile_sha256` (sha256 của preset đã
+  gộp `base`, bỏ `note`/`measured`: cùng hash = cùng thiết lập render) và `denoising_use_gpu`.
+- `measured` = số `blender.py bench` trên bench-v2 (`{date, machine, scene, "M": {...}, "L": {...}}`); số flycam
+  2026-11-30 giữ dưới `measured_v1_flycam`.
+- `bench --presets-file F.json` / `blendscene.py --presets-file`: thử preset ngoài file của repo (ablation);
+  `render.json` ghi `profile_file`.
+
+### Vì sao `cycles-fast` nhấp nháy trên bench-v2: ablation (M, 28 khung bench, so `final` của `bench_M_v02`)
+Mỗi dòng đổi **một** thứ so với `cycles-fast` (dữ liệu: `out/_v2-lab/profiles/abl_M/metrics.json`).
+
+| Biến thể | s/khung | SSIM | SSIM chủ thể | flicker × | flicker chủ thể × |
+|---|---|---|---|---|---|
+| `cycles-fast` (đối chứng) | 2,13 | 0,950 | 0,903 | **1,389** | 1,36 |
+| `use_light_tree: true` | 2,15 | 0,965 | 0,944 | **1,239** | 1,14 |
+| 16 spp | 2,35 | 0,963 | 0,909 | 1,303 | 1,37 |
+| 32 spp | 2,60 | 0,973 | 0,925 | 1,190 | 1,31 |
+| 1080p, không upscale | 4,20 | 0,968 | 0,920 | 1,303 | 1,51 |
+| mist `keep` (volume final của file) | 2,16 | 0,954 | 0,904 | 1,356 | 1,47 |
+| seed động (`use_animated_seed`) | 2,14 | 0,950 | 0,901 | 1,464 | 1,44 |
+| không motion blur | 1,92 | 0,944 | 0,901 | 1,524 | 1,66 |
+| bounces mặc định / volume step 1 / adaptive 0,01 / `auto_scrambling_distance` tắt | 2,10–2,26 | 0,950 | 0,903 | 1,389–1,390 | ≈ 1,36 |
+| OIDN trên GPU (`denoising_use_gpu`) | **0,96** | 0,950 | 0,903 | 1,385 | 1,37 |
+| light tree + 12 spp | 2,23 | 0,971 | 0,954 | 1,194 | 1,02 |
+| light tree + 16 spp | 2,33 | 0,975 | 0,961 | 1,168 | 1,03 |
+| light tree + OIDN GPU | 0,92 | 0,965 | 0,944 | 1,235 | 1,13 |
+
+- **Nguyên nhân chính: light tree tắt.** Cảnh có mặt trời, đèn fill, area rim 8 kW, quả cầu phát sáng và HDRI: không
+  có light tree, 8 spp chọn đèn kém, nhiễu thấp tần OIDN không xoá hết và đổi từng khung trên cỏ/lông. Bật light tree
+  không tốn thời gian (2,13 → 2,15 s) mà flicker 1,39 → 1,24, SSIM chủ thể 0,90 → 0,94.
+- Thêm mẫu chỉ giúp từng phần (16 spp 1,30; 32 spp 1,19 nhưng +22 % thời gian); 1080p gấp đôi thời gian mà không hơn 16 spp.
+- Không phải nguyên nhân: prefilter OIDN (file đã `RGB_ALBEDO_NORMAL` + `ACCURATE`), bounces, bước volume, adaptive,
+  scrambling distance (OptiX cho ảnh giống hệt). Seed động và tắt motion blur làm **tệ hơn** (tham chiếu có motion blur,
+  seed cố định của file).
+- **Khử nhiễu chiếm hơn nửa thời gian khung của `cycles-fast`**: OIDN chạy CPU (`denoising_use_gpu` False trong file
+  bench và trong `scene.py`) mất ~1,2 s/khung 720p; trên GPU 2,13 → 0,96 s/khung, số đo ảnh trùng tới 3 chữ số.
+
+### OIDN GPU và tính lặp lại (#159)
+Render lại cùng 28 khung hai lần (cùng file, cùng preset, OptiX):
+
+| Khử nhiễu | s/khung | khung trùng byte | pixel khác | sai khác trung bình / tối đa (0–255) |
+|---|---|---|---|---|
+| OIDN CPU (`cycles-fast`) | 2,13 | 0/28 | 0,08 % | 0,0003 / 9 |
+| OIDN GPU | 0,96 | 0/28 | 4,7 % | 0,016 / 14 |
+| OIDN GPU + light tree | 0,92 | 0/28 | 4,4 % | 0,015 / 5 |
+
+- Không cách nào lặp lại **byte**: cả OIDN CPU cũng không (render GPU của Cycles có sai khác nhỏ giữa hai lần chạy).
+  OIDN GPU khác nhiều pixel hơn nhưng mức sai khác dưới 1/50 mức xám trung bình, SSIM/flicker trùng tới 3 chữ số.
+- Kết luận: bật OIDN GPU trong preset mới `cycles-fast2` (opt-in theo preset, `cycles.denoising_use_gpu`); `cycles-fast`
+  (đóng băng) và mặc định `scene.py` (`DENOISE_ON_GPU = False`) giữ nguyên. So khớp render dựa trên SSIM/flicker hoặc
+  `digest` cảnh, không dựa trên sha256 của PNG.
+
+### Cổng chủ thể của bench (#164)
+- `bench --scene` (mặc định `--subject auto`): render tham chiếu thêm một lượt Workbench `mask/NNNN.png` (chủ thể trắng,
+  mọi thứ khác – kể cả instance – đen, che khuất giữ nguyên, sương ẩn, không blur; ~6 s cho 28 khung 1080p). `auto` =
+  collection `film_subject` / `bench_creature` hoặc object có thuộc tính `film_subject`; không có chủ thể → không cổng.
+- Số đo: SSIM trung bình trong mask (nới 2 px ở 640×360) và flicker của các khối 8 px mà mask phủ ≥ 25 %
+  (`subject_ssim`, `subject_flicker_ratio`; chủ thể của bench-v2 chỉ ~0,4 % khung ở khung 59–62).
+- Cổng mặc định: `--subject-ssim-min 0.80`, `--subject-flicker-max 1.50` (cùng với SSIM ≥ 0,85, flicker ≤ 1,35×).
+  shot3d.json: chưa hỗ trợ (`--subject` tên cụ thể bị từ chối; `auto` = không mask).
+- Bằng chứng: `eevee-fast` SSIM toàn khung 0,893 (đạt) nhưng **SSIM chủ thể 0,569** – lông vẫn gần đen so với nâu ấm
+  của Cycles dù đã có bản EEVEE riêng (`out/_v2-lab/profiles/subject_crops_f104.png`); với vật liệu lông cũ (đen hẳn,
+  `scenes/M_blackhair.blend`) 0,891 / 0,493. Các biến thể Cycles: 0,90–0,96.
+
+### Số đo `measured` mới (bench M và L, 2026-12-01, OptiX, cổng chủ thể bật)
+`blender.py bench --scene … --presets …` (24 khung rải + 4 liên tiếp 59–62, so `final`); số đã chép vào
+`render_presets.json` `measured`. Dữ liệu: `out/_v2-lab/profiles/bench_M_v01`, `bench_L_v01`.
+
+| Tải | Preset | Khung render | s/khung | phút / 120 khung | SSIM | flicker × | SSIM chủ thể | flicker chủ thể × | kết luận |
+|---|---|---|---|---|---|---|---|---|---|
+| M | `final` | 1920×1080 | 6,98 | 14,0 | 1 | 1 | 1 | 1 | tham chiếu |
+| M | `cycles-fast` | 1280×720 | 2,14 | 4,3 | 0,950 | 1,388 | 0,903 | 1,36 | trượt (flicker) |
+| M | **`cycles-fast2`** | 1280×720 | **1,08** | **2,2** | 0,975 | 1,165 | 0,961 | 1,04 | **đạt → `picked`** |
+| M | `eevee-fast` | 1920×1080 | 0,40 | 0,8 | 0,893 | 1,056 | **0,569** | 0,99 | trượt (chủ thể) |
+| M | `playblast-wb` | 1920×1080 | 0,50 | 1,0 | 0,227 | 0,83 | 0,14 | 0,54 | (xem chuyển động, không phải bản cuối) |
+| M | `playblast-eevee` | 1920×1080 | 0,36 | 0,7 | 0,826 | 1,363 | 0,537 | 1,04 | (xem chuyển động) |
+| M | `cycles-fast-cmist` | 1280×720 | 1,91 | 3,8 | 0,940 | 1,40 | 0,902 | 1,71 | trượt (sương compositor không lên, xem dưới) |
+| L | `final` | 1920×1080 | 8,12 | 16,2 | 1 | 1 | 1 | 1 | tham chiếu |
+| L | `cycles-fast` | 1280×720 | 3,12 | 6,2 | 0,940 | 1,364 | 0,892 | 1,64 | trượt |
+| L | **`cycles-fast2`** | 1280×720 | **2,17** | **4,3** | 0,972 | 1,144 | 0,955 | 1,07 | **đạt → `picked`** |
+| L | `eevee-fast` | 1920×1080 | 0,90 | 1,8 | 0,843 | 1,195 | 0,597 | 1,24 | trượt (SSIM, chủ thể) |
+
+- `cycles-fast` lặp lại số của bench `#127` (M 2,05–2,14 s, flicker 1,39; L 3,12–3,21 s, 1,36): đo ổn định.
+- So với mốc flycam lịch sử trong `measured_v1_flycam` (`cycles-fast` 2,56 s/khung, SSIM 0,887, ×1,28): bench-v2 khó hơn
+  ở flicker (lông, nước, DOF) nhưng SSIM cao hơn – hai cảnh không so trực tiếp.
+- **Khuyến nghị preset mặc định cho shot dài: `cycles-fast2`** – nhanh gấp 2 (M) / 1,4 (L) lần `cycles-fast`, đạt mọi
+  cổng ở cả M và L; shot 1008 khung cỡ L ≈ 36 phút (2,17 s × 1008) thay vì ~52 phút.
+- `cycles-fast` giữ nguyên (đóng băng), vẫn chọn được; `bench` mặc định nay thử `cycles-fast,cycles-fast2,eevee-fast`.
+
+### #155 (preset với --scene / still / LOD)
+- `scene.py --scene-mode` (spec + `--scene`) áp `--preset`: cỡ khung (`render_height`), engine, mẫu, mục `cycles`, sương,
+  LOD; `render.json` có `preset`, `render_size`, `spec_size`, `preset_skipped`, `lod`, `mist`, `profile*`.
+- `still --preset cycles-fast --size 1920x1080` render 1280×720 rồi kéo lên 1920×1080 như mp4 của `render` (ffmpeg
+  Lanczos + unsharp, không có ffmpeg thì Pillow Lanczos + UnsharpMask); `render.json` cạnh ảnh có `output_size`, `upscale`.
+- `--lod-mode` mặc định: `auto` khi có `--preset`, `off` khi không (render thường không bị viết lại LOD).
+
+### Danh sách kiểm REVIEW-R4 (mục 1, 4, 5, 6, 7) trên máy chủ lab
+| Mục | Kết quả |
+|---|---|
+| 1 LOD đường bay | `lod-check --lod-mode path` trên bench M (`--lod camera`) và bản dời +100 m: số instance LOD0/LOD1 từng khung **trùng hệt**, 0 swap; render khung 60 hai bản: sai khác trung bình 0,14 mức (nhiễu) → đạt |
+| 4 Preset | `still s.json --size 1920x1080 --preset cycles-fast` → PNG 1920×1080; `render s.json --scene M#bench_camera --preset cycles-fast` → `render.json` preset `cycles-fast`, 1280×720, 8 spp → đạt |
+| 5 Bench | `bench` M/L ở trên; `flicker` trên mp4 25/30 fps: trước đây tua theo 24 fps lấy sai khung (25 fps: 21..26, 30 fps: 25..30 thay vì 20..25), nay chọn theo số khung → đúng ở mọi fps |
+| 6 Mist compositor | đồ thị đúng trên 5.3 (`ShaderNodeMix`/`ShaderNodeMath`, input 6/7 = `A_Color`/`B_Color`, output 2 = `Result_Color`; nay nối theo identifier); **nhưng ảnh render không có sương**: xem dưới |
+| 7 Preset trong Blender | `TestPresetsInBlender` (Windows) 3/3 OK, không `preset_skipped` |

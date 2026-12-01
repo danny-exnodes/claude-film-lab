@@ -44,13 +44,19 @@ class Failed(Exception):
     """Exit 1."""
 
 
-def server_command(arg=None, env=None, which=shutil.which):
+def server_command(arg=None, env=None, which=shutil.which, nt=None):
     env = os.environ if env is None else env
+    nt = os.name == "nt" if nt is None else nt
     text = arg or env.get("FILM_BLENDER_MCP_CMD") or ""
     if text:
         if os.path.isfile(text):
             return [text]
-        return shlex.split(text, posix=os.name != "nt")
+        if not nt:
+            return shlex.split(text)
+        # Windows: posix=False keeps the backslashes but also the quotes (a quoted "C:\Program Files\x.exe" stayed
+        # quoted and Popen could not start it): one pair of surrounding quotes is dropped per token
+        return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
+                for t in shlex.split(text, posix=False)]
     w = which("blender-mcp")
     if w:
         return [w]

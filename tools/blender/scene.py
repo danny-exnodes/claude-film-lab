@@ -31,6 +31,9 @@ look, world or compositor is applied; the .blend's world, sun, volumes, colour m
 --keep-engine) engine and samples are kept; size, fps and the frame range come from the spec; the shot's assets are
 added; the camera is --scene-camera (its own animation: shot frame f = scene frame frame_start + f - 1) or film_camera
 from the shot3d camera. No passes (the scene's compositor stays); render.json gets "scene": {file, sha256, camera}.
+Cycles renders on the GPU only (tools/blender/gpudevice.py, #115): OptiX set explicitly, CUDA by
+FILM_BLENDER_DEVICE=CUDA; no such GPU (or FILM_BLENDER_DEVICE=CPU) -> "film-blender: no GPU: ..." and exit 4 before
+any frame (never a CPU render). render.json "device" is the device used ("OPTIX: <gpu>", "GPU: <renderer>" for EEVEE).
 Progress lines on stdout start with "film-blender:". Exit code 1 (via --python-exit-code) on any error.
 """
 import argparse
@@ -64,6 +67,7 @@ motion_bpy = _load("motion_bpy")
 render_presets = _load("render_presets")
 lodpath = _load("lodpath")
 mist = _load("mist")
+gpudevice = _load("gpudevice")
 
 
 def say(msg):
@@ -455,24 +459,7 @@ def setup_engine(sc, engine, samples, seed):
     sc.cycles.denoiser = "OPENIMAGEDENOISE"
     if hasattr(sc.cycles, "denoising_use_gpu"):
         sc.cycles.denoising_use_gpu = False
-    want = os.environ.get("FILM_BLENDER_DEVICE", "auto").upper()
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    if want in ("AUTO", "GPU", "OPTIX", "CUDA"):
-        for kind in (("OPTIX", "CUDA") if want in ("AUTO", "GPU") else (want,)):
-            try:
-                prefs.compute_device_type = kind
-            except TypeError:
-                continue
-            prefs.get_devices()
-            gpus = [d for d in prefs.devices if d.type == kind]
-            if gpus:
-                for d in prefs.devices:
-                    d.use = d.type == kind
-                sc.cycles.device = "GPU"
-                return f"{kind}: {gpus[0].name}"
-    prefs.compute_device_type = "NONE"
-    sc.cycles.device = "CPU"
-    return "CPU"
+    return gpudevice.use_gpu(sc, say=say)            # OptiX explicitly (CUDA by FILM_BLENDER_DEVICE); no GPU: exit
 
 
 def sensor_height(size):
@@ -785,26 +772,10 @@ def write_pose(out, objects, camera, world, scene_info, frames=(1,)):
 
 
 def _cycles_device(sc):
-    """Cycles on the GPU (OptiX, CUDA) when there is one, else CPU: --factory-startup resets the preferences, so a
-    kept Cycles scene would otherwise render on the CPU. -> device label."""
-    want = os.environ.get("FILM_BLENDER_DEVICE", "auto").upper()
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    if want in ("AUTO", "GPU", "OPTIX", "CUDA"):
-        for kind in (("OPTIX", "CUDA") if want in ("AUTO", "GPU") else (want,)):
-            try:
-                prefs.compute_device_type = kind
-            except TypeError:
-                continue
-            prefs.get_devices()
-            gpus = [d for d in prefs.devices if d.type == kind]
-            if gpus:
-                for d in prefs.devices:
-                    d.use = d.type == kind
-                sc.cycles.device = "GPU"
-                return f"{kind}: {gpus[0].name}"
-    prefs.compute_device_type = "NONE"
-    sc.cycles.device = "CPU"
-    return "CPU"
+    """A kept Cycles scene on the GPU: --factory-startup resets the preferences (no compute device), so the device is
+    always set explicitly (tools/blender/gpudevice.py: OptiX, CUDA by FILM_BLENDER_DEVICE; no GPU -> exit, never the
+    CPU, #115). -> device label."""
+    return gpudevice.use_gpu(sc, say=say)
 
 
 def scene_mode(a, shot):
@@ -954,6 +925,11 @@ def scene_mode(a, shot):
 
 def main():
     a = parse(sys.argv)
+    if not a.pose_only:                   # FILM_BLENDER_DEVICE=CPU (or junk) stops here, before the scene is built
+        try:
+            gpudevice.wanted()
+        except gpudevice.DeviceError as e:
+            gpudevice.no_gpu(str(e))
     data, errors = spec.load(a.spec)
     if errors:
         for e in errors:

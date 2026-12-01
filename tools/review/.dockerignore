@@ -1,6 +1,7 @@
 # Only server.py and web/ go into the image.
 *
 !server.py
+!tags.json
 !web
 !web/**
 web/**/*.tmp

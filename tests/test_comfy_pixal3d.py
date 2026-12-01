@@ -238,8 +238,13 @@ class TestLock(test_comfy.ComfyCase):
     def test_tools_schema(self):
         lock = comfy.load_lock()
         names = [t["name"] for t in lock["tools"]]
-        self.assertEqual(sorted(names), ["autoremesher", "ftetwild", "instant-meshes", "quadwild"])
-        self.assertTrue(all(t["url"] is None for t in lock["tools"]))          # schema only: nothing to download
+        self.assertEqual(sorted(names), ["autoremesher", "ftetwild", "instant-meshes", "quadwild-bimdf"])
+        installed = {t["name"]: t for t in lock["tools"] if t["url"]}          # #202: owner approved 2026-12-01
+        self.assertEqual(sorted(installed), ["autoremesher", "instant-meshes", "quadwild-bimdf"])
+        for t in installed.values():                                         # pinned: comfy.py never downloads them
+            self.assertTrue(t["version"] and t["license"] and t["sha256"] and t["size"] > 0, t["name"])
+            self.assertEqual(comfy.tool_dir_name(t), f"{t['name']}-{t['version']}")
+        self.assertIsNone(next(t for t in lock["tools"] if t["name"] == "ftetwild")["url"])
         base = json.loads(Path(comfy.LOCK_FILE).read_text(encoding="utf-8"))
         bad_cases = (
             ({"name": "Bad Name"}, "tools[0].name"),

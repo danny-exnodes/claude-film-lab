@@ -7,6 +7,7 @@ from unittest import mock
 
 import numpy as np
 
+import helpers
 from helpers import TmpDirCase, load, run_main
 
 glb = load("env/glb.py", "film_env_glb_test")
@@ -64,7 +65,7 @@ class TestEnvGlb(TmpDirCase, unittest.TestCase):
 class TestEnvOutputs(TmpDirCase, unittest.TestCase):
     def test_relative_out_outside_the_lab_is_refused(self):
         env = load("env/env.py", "film_env_cli_test")
-        elsewhere = tempfile.mkdtemp(prefix="film-test-outside-")
+        elsewhere = tempfile.mkdtemp(prefix="film-test-outside-", dir=helpers.SYSTEM_TMP)  # outside the lab
         self.addCleanup(shutil.rmtree, elsewhere, True)
         cwd = os.getcwd()
         os.chdir(elsewhere)

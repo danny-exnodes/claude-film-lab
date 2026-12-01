@@ -70,14 +70,22 @@ high-priority tickets and tickets older than PRIORITY_CAP first, then by arrival
 Windows paths (#99, #107): `bash`/`sh` as the command run Git Bash (WSL's System32\\bash.exe cannot see D:/; FILM_GIT_BASH
 overrides), and an explicit WSL bash/wsl.exe is refused. A Blender command started from a folder on the system drive
 with relative path arguments is refused (it would write C:\\out\\...); otherwise it runs in --cwd or, from C:, in
-tools/pathsafe.py's blender_cwd(), and a background Blender gets `-P tools/blender/pathguard.py` (render output and
-temp files never at the root of C:; FILM_BLENDER_GUARD=0 turns that off). Other commands only get a warning.
+tools/pathsafe.py's blender_cwd(), and a background Blender gets `-P tools/blender/pathguard.py` (render output, .blend
+saves, Python writes and temp files never on C: outside the lab: Blender exits 5 with "film-pathguard: refused" before
+writing; FILM_BLENDER_GUARD=0 turns that off). Other commands only get a warning.
+
+VRAM RECLAIM (#162, bench L ran 6.5x slower while an idle ComfyUI kept 10.8 GB): a heavy job that got the GPU checks
+free VRAM (nvidia-smi); under FILM_GPU_HEAVY_FREE_GB (default 8) it asks the local ComfyUI (FILM_COMFY_URL, localhost
+only) GET /queue and, when nothing runs or waits, POST /free {unload_models, free_memory}, waits up to RECLAIM_WAIT s,
+prints one line and appends a JSON line to vram.log next to the lock; still short (ComfyUI busy outside the lock,
+another program) -> "gpu: WARNING only N GB VRAM free" (the job runs anyway). comfy.py's own jobs (label "comfy ...")
+and light jobs never do it; gpu_lock(reclaim=False) or FILM_GPU_RECLAIM=0 turn it off.
 
 Env: FILM_GPU_LOCK (another lock file; gpu.owner and queue/ go next to it), FILM_GPU_QUEUE=0 (no lock at all: gpu_run
 runs the command at once, gpu_lock() does nothing), FILM_GPU_WAIT (default seconds to wait in blender.py/comfy.py),
 FILM_GPU_PRIORITY (high|normal for in-process callers), FILM_GPU_PRIORITY_CAP (seconds, default 1200),
 FILM_GPU_LIGHT=<GB> (in-process callers are light jobs), FILM_GPU_IDLE_WARN (seconds, 0 = off), FILM_GPU_HELD (set by the holder for its children; never
-set it by hand), FILM_GIT_BASH, FILM_BLENDER_GUARD.
+set it by hand), FILM_GIT_BASH, FILM_BLENDER_GUARD, FILM_GPU_RECLAIM, FILM_GPU_HEAVY_FREE_GB, FILM_COMFY_URL.
 Exit codes: the command's own; 75 the wait ran out (nothing was run); 2 bad arguments or a refused command (nothing
 was run, no ticket, no lock); 128+N stopped by signal N.
 Stopping gpu_run (SIGTERM/SIGHUP on POSIX, Ctrl+Break on Windows) stops the command first (terminate, then kill after
@@ -100,6 +108,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -126,6 +136,11 @@ IDLE_UTIL = 5.0                 # % GPU utilisation under which the holder count
 IDLE_WARN = 60.0                # seconds idle before the warning (FILM_GPU_IDLE_WARN; 0 = off)
 IDLE_SAMPLE = 10.0              # seconds between utilisation samples (shorter when the warning window is short)
 GPU_LINE = re.compile(r"^GPU \d+: ([^(\n]+)", re.M)
+HEAVY_FREE_GB = 8.0             # a heavy job wants at least this much free VRAM (FILM_GPU_HEAVY_FREE_GB, #162)
+RECLAIM_WAIT = 10.0             # seconds to wait for VRAM to come back after ComfyUI's POST /free
+COMFY_URL = "http://127.0.0.1:8188"
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+COMFY_LABEL = re.compile(r"(^|: )comfy\b")     # comfy.py's own jobs ("comfy run <wid>", "comfy free") need its models
 
 if os.name == "nt":
     import msvcrt
@@ -311,6 +326,101 @@ class IdleWatch:
                     print(f"gpu: the GPU works again ({util:.0f} %) for '{self.label}'", file=sys.stderr, flush=True)
                     self._owner()
                 low_since, self.warned = None, False
+
+
+# --- VRAM held by an idle ComfyUI (#162) --------------------------------------------------------------------------
+def heavy_free_gb():
+    try:
+        return float(os.environ.get("FILM_GPU_HEAVY_FREE_GB") or HEAVY_FREE_GB)
+    except ValueError:
+        return HEAVY_FREE_GB
+
+
+def reclaim_enabled():
+    return (os.environ.get("FILM_GPU_RECLAIM") or "1").strip().lower() not in ("0", "off", "no", "false")
+
+
+def comfy_url(env=None):
+    """FILM_COMFY_URL (default 127.0.0.1:8188) when it names this machine, else None (never a remote server)."""
+    env = os.environ if env is None else env
+    url = (env.get("FILM_COMFY_URL") or COMFY_URL).strip().rstrip("/")
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        return None
+    return url if host in LOCAL_HOSTS else None
+
+
+def _http(method, url, body=None, timeout=3.0):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:          # noqa: S310 - local ComfyUI only
+        raw = r.read(1 << 20)
+    return json.loads(raw.decode("utf-8")) if raw.strip() else {}
+
+
+def comfy_idle(url, timeout=3.0):
+    """True: ComfyUI answers GET /queue with nothing running or pending · False: it has a job · None: no answer."""
+    try:
+        q = _http("GET", url + "/queue", timeout=timeout)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(q, dict):
+        return None
+    return not (q.get("queue_running") or q.get("queue_pending"))
+
+
+def reclaim_vram(label, lock=None, *, query=None, need_gb=None, wait=None, say=None):
+    """A heavy job that just got the GPU (#162: an idle ComfyUI kept 10.8 GB and made a bench 6.5x slower): when free
+    VRAM is under need_gb (FILM_GPU_HEAVY_FREE_GB, default 8) and the local ComfyUI (FILM_COMFY_URL) answers GET
+    /queue with no job, POST /free {unload_models, free_memory} and wait up to RECLAIM_WAIT s for the VRAM. One line
+    on stderr and one JSON line in <lock folder>/vram.log either way; still short -> a WARNING (nothing is stopped).
+    Plain HTTP (tools/comfy/comfy.py is not imported). -> the log record, or None when nothing had to be done."""
+    query = query or gpu_query
+    say = say or (lambda m: print(m, file=sys.stderr, flush=True))
+    need = heavy_free_gb() if need_gb is None else float(need_gb)
+    q = query()
+    if q is None:
+        return None                     # no nvidia-smi: cannot tell
+    free0 = q[0]
+    if free0 >= need:
+        return None
+    rec = {"time": _now_iso(), "label": clean_label(label), "free_gb": round(free0, 2), "need_gb": need,
+           "comfy": None, "action": "none"}
+    url = comfy_url()
+    idle = comfy_idle(url) if url else None
+    rec["comfy"] = {True: "idle", False: "busy", None: "absent"}[idle]
+    free = free0
+    if idle:
+        try:
+            _http("POST", url + "/free", {"unload_models": True, "free_memory": True}, timeout=10.0)
+            rec["action"] = "free"
+        except (OSError, ValueError) as e:
+            rec["action"] = f"free failed ({type(e).__name__})"
+        if rec["action"] == "free":
+            end = time.monotonic() + (RECLAIM_WAIT if wait is None else wait)
+            while True:
+                q = query()
+                free = q[0] if q else free
+                if free >= need or time.monotonic() >= end:
+                    break
+                time.sleep(0.5)
+            say(f"gpu: ComfyUI was idle and held VRAM ({free0:.1f} GB free < {need:g} GB): POST /free -> "
+                f"{free:.1f} GB free ({rec['label']})")
+    rec["free_after_gb"] = round(free, 2)
+    if free < need:
+        why = {"busy": "ComfyUI has a job running outside the GPU lock",
+               "absent": "no local ComfyUI answers: another program holds it",
+               "idle": "even after ComfyUI's /free"}[rec["comfy"]]
+        say(f"gpu: WARNING only {free:.1f} GB VRAM free (< {need:g} GB) for '{rec['label']}': {why} "
+            "(nvidia-smi shows who; the job runs anyway, maybe slower)")
+    try:
+        with open(os.path.join(os.path.dirname(lock or lock_path()), "vram.log"), "a", encoding="utf-8",
+                  newline="\n") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+    return rec
 
 
 def light_gate(vram, lock=None):
@@ -648,12 +758,15 @@ def queue_list(lock=None):
 
 
 @contextlib.contextmanager
-def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=None, eta=None, light=None, vram=None):
+def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=None, eta=None, light=None, vram=None,
+             reclaim=None):
     """Hold the lab's GPU for the block. wait: seconds before GpuBusy is raised, queue time included (None = no
     limit). on_wait(owner dict or None): called when the wait starts and when the holder changes (for a progress line).
     priority: 'high' | 'normal' (None: FILM_GPU_PRIORITY). eta: the job's estimate in seconds (shown by `status`).
     light=True (or FILM_GPU_LIGHT=<GB>): a small job that may share the GPU with another light job (slot 2, gated:
     see the module doc); vram: GB it needs (default LIGHT_VRAM_DEFAULT). Heavy jobs (default) hold both slots.
+    reclaim: once a heavy job holds the GPU it checks free VRAM and frees an idle ComfyUI's models (reclaim_vram,
+    #162); None = yes unless the label is comfy.py's own ("comfy run ...": it needs its models) or FILM_GPU_RECLAIM=0.
     Yields the owner dict written for this job (slot 2: with "slot": 2), or None when no lock was taken
     (FILM_GPU_QUEUE=0, or the lock is already held by this process or by the parent job that started us)."""
     global _depth
@@ -752,6 +865,11 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=
                     _remove_owner(lock)
                     raise
                 held.append(f2)
+                if reclaim is None:
+                    reclaim = reclaim_enabled() and not COMFY_LABEL.search(label)
+                if reclaim:
+                    with contextlib.suppress(Exception):        # advisory: never stops the job
+                        reclaim_vram(label, lock)
         else:
             owner = _write_owner(lock, label, light, vram, eta, path=owner2_path(lock))
             ticket.close()

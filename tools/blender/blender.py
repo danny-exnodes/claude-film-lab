@@ -80,11 +80,12 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCENE = os.path.join(HERE, "scene.py")
 BLENDSCENE = os.path.join(HERE, "blendscene.py")   # renders an existing .blend as is (`--scene` without a spec)
-CLI_MODULES = ("motioncli", "fastcli", "scenecli", "creature")   # tools/blender/<name>.py, skipped when missing
+CLI_MODULES = ("motioncli", "fastcli", "scenecli", "creature", "benchcli")   # tools/blender/<name>.py, skipped when missing
 # cli-ext: tools/blender/motioncli.py
 # cli-ext: tools/blender/fastcli.py
 # cli-ext: tools/blender/scenecli.py
 # cli-ext: tools/blender/creature.py
+# cli-ext: tools/blender/benchcli.py
 _CLI = None
 
 

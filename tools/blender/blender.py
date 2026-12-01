@@ -5,6 +5,9 @@
   python tools/blender/blender.py check <shot3d.json> [--preview]        # validate the spec only, no Blender
   python tools/blender/blender.py render <shot3d.json> --out <dir> [--frames A:B] [--preview] [--engine eevee|cycles]
                                          [--passes depth normal line mask | none] [--look L] [--samples N] [--no-mp4]
+  python tools/blender/blender.py render <shot3d.json> --out <dir of an interrupted render> --resume [same flags]
+        renders only the frames its journal.jsonl does not show complete (same spec sha256, preset, flags); a cut
+        frame's files are renamed *.partial, nothing is deleted; render.json gets `resumed`
   python tools/blender/blender.py still <shot3d.json> --frame N --out <png> [--size WxH] [--preview] [--look L]
   python tools/blender/blender.py turntable <asset.glb|file.blend[#Collection]|preset:id> --out <dir> [--look L]
                                          [--frames 72 | --seconds 4] [--samples N] [--fill 0.7] [--front DEG]
@@ -59,8 +62,19 @@ GPU queue: render, still, turntable, keyframes and lookbook hold the lab's GPU l
 runs, waiting while another job holds it (never for --dry-run, check, find). FILM_GPU_WAIT=S gives up after S seconds
 (exit 2, nothing rendered); FILM_GPU_QUEUE=0 turns the queue off.
 
+Paths (#99, #151): every --out/--json/--sheet passes tools/pathsafe.py check_output (no relative path from a folder
+outside the lab, no drive-relative path, nothing on the system drive outside the lab: exit 2). Blender runs in
+pathsafe.blender_cwd() (<lab>/out/_blender/cwd) and, on Windows, with -P tools/blender/pathguard.py first (render output,
+.blend saves and Python writes outside the lab are stopped; FILM_BLENDER_GUARD=0 turns it off).
+Storage (#129): render, still, keyframes, turntable, lookbook and every job that takes the GPU lock (bench, render
+--preset/--scene, ...) run tools/storage.py preflight BEFORE the lock: estimated MB/frame of the preset x frames x passes
+must leave the disk's margin (FILM_STORAGE_MARGIN_GB, default 5; system drive 40 GB), and a long output never goes to the
+system drive (exit 2, nothing rendered).
+--timeout S is a wall-clock deadline (#154): Blender and its child processes are killed even when it prints nothing.
+
 Exit codes: 0 ok · 1 Blender not found or the render failed · 2 refused before rendering (bad spec, arguments, --out,
-the GPU stayed busy) · 3 (find only) a Blender was found but `blender --version` failed or printed no version.
+the GPU stayed busy, not enough disk, the path guard) · 3 (find only) a Blender was found but `blender --version` failed
+or printed no version · 124 --timeout ran out (Blender killed with its children).
 """
 import argparse
 import contextlib
@@ -76,6 +90,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCENE = os.path.join(HERE, "scene.py")
@@ -163,12 +179,35 @@ gpudevice = _load_gpudevice()
 _GPUS_SEEN = None               # nvidia-smi's GPU list, read once per process (None = not read / cannot tell)
 
 
+def _load_tool(name):
+    """tools/<name>.py by path (pathsafe, storage), or None when this checkout lacks it."""
+    path = os.path.join(os.path.dirname(HERE), name + ".py")
+    if not os.path.isfile(path):
+        return None
+    sp_ = importlib.util.spec_from_file_location("film_blender_" + name, path)
+    mod = importlib.util.module_from_spec(sp_)
+    sp_.loader.exec_module(mod)
+    return mod
+
+
+pathsafe = _load_tool("pathsafe")
+_storage = None
+PATHGUARD = os.path.join(HERE, "pathguard.py")
+PATHGUARD_MARK = "film-pathguard: refused"
+TIMEOUT_EXIT = 124              # --timeout ran out: Blender (and its children) were killed (#154)
+OUT_ARGS = ("out", "json", "sheet")     # argparse dests that name a file/folder a command writes (#99, #151)
+
+
 class Refused(Exception):
     """Exit 2: nothing was rendered."""
 
 
 class Failed(Exception):
     """Exit 1."""
+
+
+class TimedOut(Failed):
+    """--timeout ran out: Blender's process tree was killed (exit TIMEOUT_EXIT, #154)."""
 
 
 class Stopped(BaseException):
@@ -339,22 +378,91 @@ def command(blender, spec_path, out, extra, scene=None):
             "--spec", os.path.abspath(spec_path), "--out", os.path.abspath(out)] + extra
 
 
+def guarded(cmd, nt=None):
+    """#99/#151: a background Blender on Windows gets `-P tools/blender/pathguard.py` before the lab's script
+    (gpu_run.blender_guard: after -b and a .blend right behind it; FILM_BLENDER_GUARD=0 turns it off). Only a real
+    Blender executable (blender[.exe]); fakes and other programs run as given. POSIX: unchanged."""
+    nt = os.name == "nt" if nt is None else nt
+    if not nt or not cmd or pathsafe is None or not pathsafe.is_blender(cmd[0]):
+        return list(cmd)
+    return gpu.blender_guard(cmd, say=lambda m: print(m.replace("gpu_run:", "blender:"), file=sys.stderr))
+
+
+def popen_group():
+    """Popen kwargs that let kill_tree reach Blender's children: a new session on POSIX (os.killpg); Windows uses
+    taskkill /T on the pid (the console group is kept, so Ctrl+C still reaches Blender)."""
+    return {} if os.name == "nt" else {"start_new_session": True}
+
+
+def kill_tree(proc):
+    """Kill Blender and every process it started (#154): taskkill /F /T on Windows, the process group on POSIX;
+    proc.kill() as the last resort. Never raises."""
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+    else:
+        with contextlib.suppress(OSError):          # ProcessLookupError / PermissionError: gone or not ours
+            if os.getpgid(proc.pid) == proc.pid:
+                os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
+class Watchdog:
+    """#154: a wall-clock deadline for Blender that does not depend on its output: after `timeout` s the whole
+    process tree is killed (the stdout loop then ends at EOF) and `fired` is set."""
+
+    def __init__(self, proc, timeout):
+        self.proc, self.timeout, self.fired, self.timer = proc, timeout, False, None
+
+    def start(self):
+        if self.timeout is not None and self.timeout > 0:
+            self.timer = threading.Timer(float(self.timeout), self._fire)
+            self.timer.daemon = True
+            self.timer.start()
+        elif self.timeout is not None:
+            self._fire()
+        return self
+
+    def _fire(self):
+        if self.proc.poll() is None:
+            self.fired = True
+            print(f"blender: --timeout {self.timeout:g} s ran out: killing Blender and its children",
+                  file=sys.stderr, flush=True)
+            kill_tree(self.proc)
+
+    def cancel(self):
+        if self.timer is not None:
+            self.timer.cancel()
+
+
 def run_blender(cmd, timeout=None, hook=None, on_frame=None, cwd=None):
     """Run Blender, echo its film-blender: lines. -> (returncode, scene built?, tail of the output).
     hook: a review JobHook told about each `frame F (i/n)` line (it throttles itself); on_frame(frame, i, n) is
-    called for the same lines (fastcli: the segment encoder)."""
-    tail, built, no_gpu = [], False, None
+    called for the same lines (fastcli: the segment encoder).
+    cwd: Blender's working folder, default tools/pathsafe.py blender_cwd() (<lab>/out/_blender/cwd: a relative path
+    inside Blender never lands on C:, #99). timeout: wall-clock seconds, killed even when Blender prints nothing
+    (TimedOut, exit TIMEOUT_EXIT, #154). A "film-pathguard: refused" line (pathguard.py stopped a write outside the
+    lab) -> Refused."""
+    tail, built, no_gpu, guard = [], False, None, None
+    cmd = guarded(cmd)
+    if cwd is None and pathsafe is not None:
+        with contextlib.suppress(OSError):
+            cwd = pathsafe.blender_cwd()
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                encoding="utf-8", errors="replace")
+                                encoding="utf-8", errors="replace", cwd=cwd, **popen_group())
     except OSError as e:
         raise Failed(f"cannot start Blender: {e}")
+    dog = Watchdog(proc, timeout).start()
     try:
         for line in proc.stdout:
             line = line.rstrip("\n")
             tail = (tail + [line])[-40:]
             if line.startswith(gpudevice.MARK):
                 no_gpu = line[len(gpudevice.MARK):].strip()
+            if line.startswith(PATHGUARD_MARK):
+                guard = line[len(PATHGUARD_MARK):].lstrip(": ").strip()
             if line.startswith("film-blender: "):
                 msg = line[len("film-blender: "):]
                 built = built or msg.startswith("scene built")
@@ -365,22 +473,27 @@ def run_blender(cmd, timeout=None, hook=None, on_frame=None, cwd=None):
                     hook.update(i / n if n else 0.0, f"frame {m.group(1)} · {i}/{n}")
                 if m and on_frame:
                     on_frame(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        stop_process(proc)
-        raise Failed(f"Blender did not finish in {timeout} s (killed)")
+        rc = proc.wait()
     except BaseException:           # Ctrl+C, SIGTERM (Interrupted), a hook error: Blender never outlives the GPU lock
+        dog.cancel()
         stop_process(proc)
         raise
+    dog.cancel()
+    with contextlib.suppress(OSError):
+        proc.stdout.close()
+    if dog.fired:
+        stop_process(proc)
+        raise TimedOut(f"Blender did not finish in {timeout:g} s (killed with its children, --timeout)")
+    if guard is not None:
+        raise Refused(f"Blender stopped by the path guard: {guard} (exit {rc}; nothing written there)")
     if no_gpu is not None:
         raise Refused(f"Blender found no GPU: {no_gpu} (exit {rc}; renders never fall back to the CPU, #115)")
     return rc, built, tail
 
 
 def stop_process(proc):
-    """Kill Blender and wait until it is gone (before the GPU lock is released)."""
-    with contextlib.suppress(OSError):
-        proc.kill()
+    """Kill Blender and its children (kill_tree) and wait until it is gone (before the GPU lock is released)."""
+    kill_tree(proc)
     while True:
         try:
             proc.wait()
@@ -442,12 +555,69 @@ def check_device(info, where="render"):
     return info
 
 
+def check_outputs(a):
+    """#99/#151: every output path of a command (--out, --json, --sheet) must pass tools/pathsafe.py check_output:
+    no relative path from a folder outside the lab (C:\\Users\\...), no drive-relative path, nothing on the system
+    drive outside the lab roots. Refused (exit 2) before anything runs."""
+    if pathsafe is None:
+        return
+    for dest in OUT_ARGS:
+        val = getattr(a, dest, None)
+        if isinstance(val, str) and val:
+            why = pathsafe.check_output(val, what="--" + dest.replace("_", "-"))
+            if why:
+                raise Refused(why)
+
+
+def _storage_mod():
+    global _storage
+    if _storage is None:
+        _storage = _load_tool("storage") or False
+    return _storage or None
+
+
+def storage_check(a, frames, size, *, passes=(), masks=0, mp4=True, preset=None):
+    """#129, before the GPU lock: tools/storage.py preflight of what this job writes into a.out (MB/frame of the
+    preset x frames x passes + mp4). Refused (exit 2, nothing rendered) when the disk would keep less than its margin
+    (system drive: 40 GB) or a long output would land on the system drive. --dry-run only prints."""
+    st = _storage_mod()
+    out = getattr(a, "out", None)
+    if st is None or not isinstance(out, str):
+        return None
+    r = st.preflight(out, int(frames), tuple(int(x) for x in size), passes=[p for p in passes if p],
+                     masks=masks, mp4=mp4, preset=preset or getattr(a, "preset", None))
+    if getattr(a, "dry_run", False):
+        print(f"blender: storage: {r['line']}" + ("" if r["ok"] else f" -> would be refused: {r['why']}"))
+        return r
+    if not r["ok"]:
+        raise Refused(r["why"] + "; nothing rendered")
+    print(f"blender: storage: {r['line']}", flush=True)
+    a._storage_ok = True
+    return r
+
+
+def storage_floor(a):
+    """The storage gate of a job that did not run storage_check (CLI modules: bench, render --preset/--scene, motion
+    tests): bench estimates its frames (spread + run per preset at 1080p); others need 0 bytes, so only the disk's
+    margin and the no-long-output-on-C: rule apply (fastcli's own --min-free-gb check stays)."""
+    if getattr(a, "_storage_ok", False):
+        return None
+    if a.cmd == "bench":
+        names = {x.strip() for x in str(getattr(a, "presets", "") or "").split(",") if x.strip()}
+        names.add(getattr(a, "reference", None) or "final")
+        n = (int(getattr(a, "spread", 24) or 24) + int(getattr(a, "run", 4) or 4)) * len(names)
+        return storage_check(a, n, (1920, 1080), mp4=False)
+    return storage_check(a, 2, (16, 16), mp4=False)
+
+
 @contextlib.contextmanager
 def gpu_turn(a, hook=None):
     """Hold the lab's GPU lock (tools/gpu_run.py) for a Blender run; Refused (exit 2, nothing rendered) when it stays
-    busy for FILM_GPU_WAIT seconds, or before any wait when gpu_preflight() finds no GPU or a CPU device asked for.
+    busy for FILM_GPU_WAIT seconds, or before any wait when gpu_preflight() finds no GPU or a CPU device asked for,
+    or the storage gate (storage_check / storage_floor, #129) refuses.
     Re-entrant: lookbook holds it across its looks, a gpu_run.py parent is honoured."""
     gpu_preflight()
+    storage_floor(a)
     def waiting(owner):
         who = gpu.clean_label((owner or {}).get("label") or "another job")
         print(f"blender: waiting for the GPU (held by {who})", flush=True)
@@ -460,8 +630,9 @@ def gpu_turn(a, hook=None):
         raise Refused(f"{e} (FILM_GPU_WAIT); nothing rendered")
 
 
-def render_into(spec_path, out, extra, engine, a, keep=(), hook=None):
-    """Render into an (empty) folder with the EEVEE -> Cycles (GPU) fallback, holding the GPU lock. -> render.json."""
+def render_into(spec_path, out, extra, engine, a, keep=(), hook=None, on_frame=None):
+    """Render into an (empty) folder with the EEVEE -> Cycles (GPU) fallback, holding the GPU lock. -> render.json.
+    on_frame(frame, i, n): after each frame Blender reports (the render journal)."""
     blender = blender_or_fail(a.dry_run)
     cmd = command(blender, spec_path, out, extra + ["--engine", engine], scene=getattr(a, "scene", None))
     if a.dry_run:
@@ -469,11 +640,11 @@ def render_into(spec_path, out, extra, engine, a, keep=(), hook=None):
         return None
     os.makedirs(out, exist_ok=True)
     with gpu_turn(a, hook):
-        return _render_locked(blender, spec_path, out, extra, engine, a, keep, hook, cmd)
+        return _render_locked(blender, spec_path, out, extra, engine, a, keep, hook, cmd, on_frame)
 
 
-def _render_locked(blender, spec_path, out, extra, engine, a, keep, hook, cmd):
-    rc, built, tail = run_blender(cmd, a.timeout, hook)
+def _render_locked(blender, spec_path, out, extra, engine, a, keep, hook, cmd, on_frame=None):
+    rc, built, tail = run_blender(cmd, a.timeout, hook, on_frame=on_frame)
     fallback = None
     if rc != 0 and engine == "eevee" and built and not glob.glob(os.path.join(out, "beauty", "*.png")):
         last = next((l for l in reversed(tail) if l.strip()), "")
@@ -486,7 +657,7 @@ def _render_locked(blender, spec_path, out, extra, engine, a, keep, hook, cmd):
                 p = os.path.join(out, name)
                 shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
         cmd = command(blender, spec_path, out, extra + ["--engine", "cycles"], scene=getattr(a, "scene", None))
-        rc, built, tail = run_blender(cmd, a.timeout, hook)
+        rc, built, tail = run_blender(cmd, a.timeout, hook, on_frame=on_frame)
     if rc != 0:
         raise Failed(f"Blender exited with {rc}:\n" + "\n".join(tail[-15:]))
     info_path = os.path.join(out, "render.json")
@@ -652,7 +823,176 @@ def _render_args(a, shot):
     return extra
 
 
+JOURNAL = "journal.jsonl"
+PNG_SIG, PNG_END = b"\x89PNG\r\n\x1a\n", b"IEND\xaeB`\x82"
+
+
+def png_complete(path):
+    """True when path is a PNG that was written to the end (signature + IEND chunk): a frame cut by a kill is not."""
+    try:
+        if os.path.getsize(path) < 20:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(8)
+            f.seek(-8, os.SEEK_END)
+            return head == PNG_SIG and f.read(8) == PNG_END
+    except OSError:
+        return False
+
+
+def frame_files(out, f, passes, masks):
+    """The PNGs one frame of a shot3d render writes: beauty + every pass (mask: one per masked asset)."""
+    files = [os.path.join(out, "beauty", f"{f:04d}.png")]
+    for p in passes:
+        subs = [os.path.join("mask", m) for m in masks] if p == "mask" else [p]
+        files += [os.path.join(out, s, f"{f:04d}.png") for s in subs]
+    return files
+
+
+def _journal_sig(extra):
+    """The render flags that must match for --resume: extra without --frames/--mp4 (their values too)."""
+    out, skip = [], False
+    for x in extra:
+        if skip:
+            skip = False
+            continue
+        if x in ("--frames", "--mp4"):
+            skip = True
+            continue
+        out.append(x)
+    return out
+
+
+class Journal:
+    """<out>/journal.jsonl of a shot3d render: one header line (spec sha256, preset, flags, frames), then one line per
+    frame Blender reported done. `render --resume` reads it back; nothing in it is ever rewritten."""
+
+    def __init__(self, out, header=None):
+        self.path = os.path.join(out, JOURNAL)
+        if header is not None:
+            with open(self.path, "x", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(dict(header, journal=1)) + "\n")
+
+    def frame(self, frame, i=None, n=None):
+        with open(self.path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"frame": int(frame), "t": round(time.time(), 3)}) + "\n")
+
+    def resumed(self, info):
+        with open(self.path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(dict(info, resume=round(time.time(), 3))) + "\n")
+
+
+def read_journal(out):
+    """-> (header dict or None, set of frames reported done). A torn last line (kill mid-write) is ignored."""
+    header, done = None, set()
+    try:
+        with open(os.path.join(out, JOURNAL), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("journal") == 1 and header is None:
+                    header = rec
+                elif isinstance(rec.get("frame"), int):
+                    done.add(rec["frame"])
+    except OSError:
+        return None, set()
+    return header, done
+
+
+def _pid_alive(pid):
+    if not pid or pid == os.getpid():
+        return bool(pid)
+    if os.name == "nt":
+        try:
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, timeout=20)
+            return str(pid) in (r.stdout or "")
+        except (OSError, subprocess.SubprocessError):
+            return True                 # cannot tell: treat as alive (never steal a live job's folder)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _keep_aside(path):
+    """Rename a file out of the way (never delete): <path>.partial, .partial2, ... -> the new name."""
+    k, dst = 1, path + ".partial"
+    while os.path.exists(dst):
+        k += 1
+        dst = f"{path}.partial{k}"
+    os.rename(path, dst)
+    return dst
+
+
+@contextlib.contextmanager
+def resume_claim(out, dry_run=False):
+    """claim_out for --resume: the folder must exist; a .film-claim left by a job killed hard is set aside
+    (.film-claim.partial) when its pid is gone, refused while that job still runs."""
+    if not os.path.isdir(out):
+        raise Refused(f"--resume: {out} is not a folder of an earlier render")
+    claim = os.path.join(out, CLAIM)
+    if os.path.exists(claim):
+        try:
+            with open(claim, encoding="utf-8") as f:
+                pid = int((f.read().split() or ["0"])[0])
+        except (OSError, ValueError):
+            pid = 0
+        if _pid_alive(pid):
+            raise Refused(f"--resume: {out} is still taken by a running job (pid {pid}, {CLAIM})")
+        if not dry_run:
+            _keep_aside(claim)
+    if dry_run:
+        yield
+        return
+    try:
+        fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise Refused(f"--out {out} is taken by another job ({CLAIM})") from None
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{os.getpid()}\n")
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(claim)
+
+
+def resume_plan(a, frames, extra, passes, masks):
+    """--resume: check the journal against this command and split the frames. -> (header, reused, todo, partial).
+    Refused unless <out>/journal.jsonl was written by a render of the same spec (sha256), preset and flags, and the
+    render did not finish (no render.json). A frame counts as done only when the journal names it AND every PNG of it
+    is complete; the rest (the frame cut by the kill included) is rendered again."""
+    header, done = read_journal(a.out)
+    if header is None:
+        raise Refused(f"--resume: {os.path.join(a.out, JOURNAL)} missing or unreadable (only renders started by this "
+                      "blender.py can be resumed)")
+    if os.path.isfile(os.path.join(a.out, "render.json")):
+        raise Refused(f"--resume: {a.out} has a render.json: that render finished, nothing to resume")
+    if header.get("spec_sha256") != sha256(a.spec):
+        raise Refused(f"--resume: {a.spec} changed since the render started (spec_sha256 differs): render anew")
+    if header.get("preset") != (getattr(a, "preset", None) or None):
+        raise Refused(f"--resume: preset {header.get('preset')!r} in the journal, {getattr(a, 'preset', None)!r} now")
+    if header.get("args") != _journal_sig(extra) or header.get("frames") != frames:
+        raise Refused("--resume: the flags or frames differ from the interrupted render "
+                      f"(journal: {' '.join(header.get('args') or [])} · {len(header.get('frames') or [])} frames)")
+    reused = [f for f in frames if f in done and all(png_complete(p) for p in frame_files(a.out, f, passes, masks))]
+    todo = [f for f in frames if f not in set(reused)]
+    partial = [p for f in todo for p in frame_files(a.out, f, passes, masks) if os.path.exists(p)]
+    return header, reused, todo, partial
+
+
 def cmd_render(a):
+    if getattr(a, "resume", False) and (not a.spec or getattr(a, "scene", None) or any(
+            hasattr(m, "takes_render") and m.takes_render(a) for m in _cli_modules())):
+        raise Refused("--resume: shot3d.json renders without --scene/--preset/--segment only (blender.py); .blend and "
+                      "preset renders: re-render the missing frames with --frames")
     if not a.spec:
         mod = next((m for m in _cli_modules() if hasattr(m, "render_scene")), None)
         if not getattr(a, "scene", None) or mod is None:
@@ -671,10 +1011,17 @@ def cmd_render(a):
         except ValueError as e:
             raise Refused(str(e))
         extra += ["--frames", a.frames]
+    passes = shot["passes"]
     if a.passes:
-        extra += ["--passes", passes_arg(a.passes)]
-    check_out_dir(a.out)                    # early refusal; claim_out checks again and claims the folder
+        pa = passes_arg(a.passes)
+        extra += ["--passes", pa]
+        passes = [] if pa == "none" else pa.split(",")
+    masks = [x["id"] for x in shot["assets"] if x.get("mask", True)]
     engine = a.engine or shot["engine"]
+    if getattr(a, "resume", False):
+        return _render_resume(a, shot, frames, extra, passes, masks, engine, (W, H))
+    check_out_dir(a.out)                    # early refusal; claim_out checks again and claims the folder
+    storage_check(a, len(frames), (W, H), passes=passes, masks=len(masks), mp4=not a.no_mp4)
     ff = None if a.no_mp4 else ffmpeg_path()
     mp4 = os.path.join(os.path.abspath(a.out), "beauty.mp4")
     if not a.no_mp4 and not ff and _contiguous(frames) and len(frames) > 1:
@@ -682,7 +1029,12 @@ def cmd_render(a):
     hook = review_hook(a)
 
     def work():
-        info = render_into(a.spec, a.out, extra, engine, a, hook=hook)
+        journal = None if a.dry_run else Journal(a.out, {
+            "tool": "tools/blender/blender.py render", "spec": os.path.abspath(a.spec), "spec_sha256": sha256(a.spec),
+            "preset": getattr(a, "preset", None) or None, "engine": engine, "args": _journal_sig(extra),
+            "frames": frames, "size": [W, H], "fps": fps, "started": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        info = render_into(a.spec, a.out, extra, engine, a, keep=(JOURNAL,), hook=hook,
+                           on_frame=journal.frame if journal else None)
         if info is None:
             return None, []
         if ff and _contiguous(frames) and len(frames) > 1:
@@ -703,6 +1055,62 @@ def cmd_render(a):
     return 0
 
 
+def _render_resume(a, shot, frames, extra, passes, masks, engine, size):
+    """render <spec> --out <earlier folder> --resume: render only the frames the journal does not show as complete,
+    into the same folder. Nothing is deleted or overwritten: a cut frame's files are renamed <name>.partial first.
+    render.json then lists every frame and a `resumed` entry; beauty.mp4 is encoded over all frames (ffmpeg)."""
+    header, reused, todo, partial = resume_plan(a, frames, extra, passes, masks)
+    print(f"blender: resume {a.out}: {len(reused)} frame(s) kept, {len(todo)} to render"
+          + (f" ({todo[0]}..{todo[-1]})" if todo else "") + (f", {len(partial)} cut file(s) set aside" if partial else ""),
+          flush=True)
+    sig = _journal_sig(extra)
+    hook = review_hook(a)
+    W, H = size
+    with resume_claim(a.out, a.dry_run):
+        if todo:
+            storage_check(a, len(todo), size, passes=passes, masks=len(masks), mp4=not a.no_mp4)
+        if a.dry_run:
+            if todo:
+                render_into(a.spec, a.out, sig + ["--frames", ",".join(map(str, todo))], engine, a)
+            return 0
+        for p in partial:
+            print(f"blender: cut frame set aside -> {_keep_aside(p)}", flush=True)
+
+        def work():
+            journal = Journal(a.out)
+            journal.resumed({"reused": len(reused), "todo": todo, "set_aside": len(partial)})
+            info = {}
+            if todo:
+                keep = tuple(os.listdir(a.out)) + (JOURNAL,)        # the EEVEE fallback never clears earlier files
+                info = render_into(a.spec, a.out, sig + ["--frames", ",".join(map(str, todo))], engine, a,
+                                   keep=keep, hook=hook, on_frame=journal.frame)
+            missing = [f for f in frames if not all(png_complete(p) for p in frame_files(a.out, f, passes, masks))]
+            if missing:
+                raise Failed(f"--resume: frames still incomplete after the render: {missing[:10]}")
+            info = dict(info, frames=frames, frames_rendered=todo,
+                        resumed={"reused": reused if len(reused) <= 50 else [reused[0], reused[-1]],
+                                 "rendered": len(todo), "set_aside": [os.path.relpath(p, a.out) for p in partial],
+                                 "journal": JOURNAL})
+            info.setdefault("size", [W, H])
+            info.setdefault("fps", header.get("fps"))
+            info.setdefault("engine", (header.get("engine") or "").upper())
+            ff = None if a.no_mp4 else ffmpeg_path()
+            info["mp4"] = None
+            if ff and _contiguous(frames) and len(frames) > 1:
+                encode_ffmpeg(ff, os.path.join(a.out, "beauty"), frames[0], info["fps"], os.path.join(a.out, "beauty.mp4"))
+                info["mp4"] = {"file": "beauty.mp4", "encoder": "ffmpeg"}
+            write_json(os.path.join(a.out, "render.json"), info)
+            return info, [render_entry(a.out, info, os.path.splitext(os.path.basename(a.spec))[0])]
+
+        info = with_review(hook, f"render {os.path.basename(a.spec)} · resume {len(todo)} of {len(frames)} frames", work)
+    if not info.get("mp4"):
+        print("blender: no beauty.mp4 (" + ("--no-mp4" if a.no_mp4 else "ffmpeg not found: a resumed render is encoded "
+                                            "with ffmpeg only") + ")")
+    print(f"resumed {a.out}: {len(reused)} frames kept, {len(todo)} rendered"
+          + (f" on {info.get('device')}" if info.get("device") else ""))
+    return 0
+
+
 def cmd_still(a):
     if not a.spec:
         mod = next((m for m in _cli_modules() if hasattr(m, "render_scene")), None)
@@ -718,6 +1126,7 @@ def cmd_still(a):
     extra = _render_args(a, shot) + ["--frames", str(a.frame), "--passes", "none"]
     if a.size:
         extra += ["--size", "%dx%d" % size_of(a.size)]
+    storage_check(a, 1, size_of(a.size) if a.size else (W, H), mp4=False)
     parent = os.path.dirname(os.path.abspath(a.out))
     os.makedirs(parent, exist_ok=True)
     work = tempfile.mkdtemp(prefix=".blender-still-", dir=parent)
@@ -742,6 +1151,7 @@ def cmd_keyframes(a):
     size = size_of(a.size)
     check_out_dir(a.out)
     frames = [1, n] if n > 1 else [1]
+    storage_check(a, len(frames), size, mp4=False)
     extra = _render_args(a, shot) + ["--frames", ",".join(map(str, frames)), "--passes", "none",
                                      "--size", "%dx%d" % size]
     work = os.path.join(a.out, ".work")
@@ -834,6 +1244,8 @@ def cmd_turntable(a):
         raise Refused(f"--hdri {a.hdri}: no such file")
     stills = stills_arg(a.stills)
     check_out_dir(a.out)
+    tt_size = size_of(a.size) if a.size else ((960, 540) if a.preview else (1920, 1080))
+    storage_check(a, round(seconds * TURNTABLE_FPS) + len(stills), tt_size)
     data = turntable_spec(a.asset, look, seconds, fill=a.fill, stills=stills, front=a.front, backdrop=a.backdrop,
                           head_bone=a.head_bone, lens=a.lens, fit=a.fit, hdri=a.hdri, engine=a.engine)
     errors = spec.validate(data, os.getcwd())
@@ -902,6 +1314,7 @@ def cmd_lookbook(a):
     frame = a.frame or (n + 1) // 2
     if not 1 <= frame <= n:
         raise Refused(f"--frame {frame} is outside 1..{n}")
+    storage_check(a, len(spec.look_ids()), size, mp4=False)
     book = {"tool": "tools/blender/blender.py lookbook", "spec": os.path.abspath(spec_path),
             "spec_sha256": sha256(spec_path), "frame": frame, "size": list(size), "looks": {}}
     with claim_out(a.out, a.dry_run), (contextlib.nullcontext() if a.dry_run else gpu_turn(a)):   # one GPU turn
@@ -1230,6 +1643,9 @@ def main(argv=None):
     q.add_argument("--passes", nargs="+", default=None, help="depth normal line mask | none (default: the spec's)")
     q.add_argument("--samples", type=int, default=None)
     q.add_argument("--no-mp4", action="store_true")
+    q.add_argument("--resume", action="store_true",
+                   help="go on with an interrupted render in --out (its journal.jsonl: same spec sha256, preset, flags); "
+                        "renders only the missing frames, deletes nothing")
     common(q)
     review_arg(q)
     q = sp.add_parser("still", help="one beauty frame as a png")
@@ -1333,10 +1749,14 @@ def main(argv=None):
             with contextlib.suppress(ValueError, OSError):      # ValueError: not the main thread
                 prev[getattr(signal, name)] = signal.signal(getattr(signal, name), on_stop)
     try:
+        check_outputs(a)
         return fn(a)
     except Refused as e:
         print(f"blender: refused: {e}", file=sys.stderr)
         return 2
+    except TimedOut as e:
+        print(f"blender: {e}", file=sys.stderr)
+        return TIMEOUT_EXIT
     except Failed as e:
         print(f"blender: {e}", file=sys.stderr)
         return 1

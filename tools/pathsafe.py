@@ -108,6 +108,27 @@ def drive_relative(path, nt=None):
     return len(drive) == 2 and drive[1] == ":" and rest[:1] not in ("\\", "/")
 
 
+_LOCAL_SHARE = re.compile(r"^[\\/]{2}(localhost|127\.0\.0\.1|\[?::1\]?|\.)[\\/]([A-Za-z])\$(?=[\\/]|$)", re.I)
+
+
+def plain_nt(path):
+    """Windows: the same path without the device/UNC disguises that hide its drive (REVIEW-R4 N11):
+    \\\\?\\C:\\x and \\\\.\\C:\\x -> C:\\x, \\\\?\\UNC\\localhost\\c$\\x and \\\\localhost\\c$\\x (also 127.0.0.1, ::1) -> C:\\x."""
+    p = str(path)
+    for pre in ("\\\\?\\", "\\\\.\\", "//?/", "//./"):
+        if p.startswith(pre):
+            rest = p[len(pre):]
+            if rest[:4].upper() in ("UNC\\", "UNC/"):
+                p = "\\\\" + rest[4:]
+            else:
+                p = rest
+            break
+    m = _LOCAL_SHARE.match(p)
+    if m:
+        p = m.group(2).upper() + ":" + (p[m.end():] or "\\")
+    return p
+
+
 def check_output(path, cwd=None, what="--out", *, nt=None, env=None, roots=None):
     """None when a tool may write to path, else the reason it is refused (one line, names the fix)."""
     if path is None or str(path) == "":
@@ -115,7 +136,7 @@ def check_output(path, cwd=None, what="--out", *, nt=None, env=None, roots=None)
     nt = _is_nt(nt)
     m = _mod(nt)
     env = os.environ if env is None else env
-    p = str(path)
+    p = plain_nt(path) if nt else str(path)
     roots = lab_roots(env) if roots is None else list(roots)
     if drive_relative(p, nt):
         return (f"{what} {p}: a drive-relative path lands at the root of the current drive (C:\\out\\...): "

@@ -11,6 +11,18 @@ STYLE_FIX = FIX / "styles" / "test-style"
 # Safety net: nothing in the tests may reach the real Ark API. ark.call is always mocked, and the
 # base URL points at a closed local port in case a mock is ever missing.
 os.environ["ARK_BASE"] = "http://127.0.0.1:9/never-call-the-real-api"
+# Nor may a test free the models of a real local ComfyUI (tools/gpu_run.py reclaim_vram, #162): tests that check it
+# turn it back on against their own fake server.
+os.environ.setdefault("FILM_GPU_RECLAIM", "0")
+# Windows (the lab PC): the tests' temporary files live on the lab's data drive, never on the small C: (#99, #129;
+# blender.py refuses outputs on C: outside the lab, and so do the storage guard and tools/blender/pathguard.py).
+SYSTEM_TMP = tempfile.gettempdir()      # the system temp folder: "a folder outside the lab" for path-rule tests
+if os.name == "nt" and not os.environ.get("FILM_TEST_TMP_ON_C"):
+    _tmp = os.path.join(str(REPO), "out", "_tests", "tmp")
+    os.makedirs(_tmp, exist_ok=True)
+    tempfile.tempdir = _tmp
+    for _k in ("TEMP", "TMP"):
+        os.environ[_k] = _tmp
 
 
 def exists(path, kind="exists"):

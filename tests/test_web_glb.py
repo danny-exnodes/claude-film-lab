@@ -390,7 +390,7 @@ class TestExportCli(TmpDirCase, unittest.TestCase):
     def test_relative_out_outside_the_lab_is_refused(self):
         # #99: a relative --out from a folder outside the lab (C:\ on the lab PC) would land there: refused, no Blender
         import tempfile, shutil
-        elsewhere = tempfile.mkdtemp(prefix="film-test-outside-")
+        elsewhere = tempfile.mkdtemp(prefix="film-test-outside-", dir=helpers.SYSTEM_TMP)  # outside the lab
         self.addCleanup(shutil.rmtree, elsewhere, True)
         cwd = os.getcwd()
         os.chdir(elsewhere)

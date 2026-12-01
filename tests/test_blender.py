@@ -797,8 +797,10 @@ class TestCli(FakeBlenderCase):
         procs, real = [], subprocess.Popen
 
         def spy(*a, **kw):
-            procs.append(real(*a, **kw))
-            return procs[-1]
+            p = real(*a, **kw)
+            if "taskkill" not in str((a[0] if a else kw.get("args"))[0]).lower():     # kill_tree's taskkill (#154)
+                procs.append(p)
+            return p
         hook = mock.MagicMock()
         hook.update.side_effect = KeyboardInterrupt
         cmd = bl.command("blender", str(self.spec_path), str(self.tmp / "o"), [])

@@ -240,3 +240,53 @@ class TestStop(GpuCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLightSlot(GpuCase):
+    """Second slot for light jobs (2026-11-30): gated by holder kind, free VRAM, temperature and declared size."""
+
+    def test_light_shares_with_light_when_gates_pass(self):
+        with mock.patch.dict(os.environ, {"FILM_GPU_FAKE_SMI": "12000,16303,40"}):
+            with gr.gpu_lock("clip a", light=True, vram=4) as a:
+                self.assertTrue(gr.read_owner()["light"])
+                ok, why = gr.light_gate(4)
+                self.assertTrue(ok, why)
+                r = self.cli("--label", "clip b", "--light", "--vram", "4", "--wait", "5", "--",
+                             *self.py("print('ran')"), env=self.child_env(FILM_GPU_FAKE_SMI="12000,16303,40"))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("ran", r.stdout)
+                self.assertIn("slot 2", r.stderr)
+
+    def test_heavy_holder_blocks_light(self):
+        with mock.patch.dict(os.environ, {"FILM_GPU_FAKE_SMI": "12000,16303,40"}):
+            with gr.gpu_lock("cycles film"):
+                ok, why = gr.light_gate(4)
+                self.assertFalse(ok)
+                self.assertIn("heavy", why)
+                r = self.cli("--light", "--vram", "4", "--wait", "1", "--", *self.py("print('ran')"),
+                             env=self.child_env(FILM_GPU_FAKE_SMI="12000,16303,40"))
+                self.assertEqual(r.returncode, gr.BUSY_EXIT)
+
+    def test_gates_vram_temp_size(self):
+        with gr.gpu_lock("clip a", light=True, vram=4):
+            with mock.patch.dict(os.environ, {"FILM_GPU_FAKE_SMI": "6000,16303,40"}):
+                self.assertIn("free VRAM", gr.light_gate(4)[1])          # 5.9 GB < 4 + 3
+            with mock.patch.dict(os.environ, {"FILM_GPU_FAKE_SMI": "12000,16303,85"}):
+                self.assertIn("C >=", gr.light_gate(4)[1])
+            self.assertIn("not a light job", gr.light_gate(12)[1])
+            with mock.patch.dict(os.environ, {"FILM_GPU_FAKE_SMI": "garbage"}):
+                self.assertIn("unreadable", gr.light_gate(4)[1])
+
+    def test_heavy_waits_for_slot2(self):
+        with mock.patch.dict(os.environ, {"FILM_GPU_FAKE_SMI": "12000,16303,40"}):
+            with gr.gpu_lock("clip a", light=True, vram=4):
+                env = self.child_env(FILM_GPU_FAKE_SMI="12000,16303,40")
+                code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_run\n"
+                        "with gpu_run.gpu_lock('clip b', light=True, vram=4) as o: print('slot', o.get('slot')); time.sleep(3)")
+                p = subprocess.Popen([sys.executable, "-c", code, str(helpers.TOOLS)], stdout=subprocess.PIPE, text=True, env=env)
+                time.sleep(1.5)
+            # slot 1 is free now but slot 2 is busy: a heavy job must wait for it
+            r = self.cli("--wait", "0.8", "--", *self.py("print('heavy ran')"), env=self.child_env())
+            self.assertEqual(r.returncode, gr.BUSY_EXIT, r.stdout + r.stderr)
+            out, _ = p.communicate(timeout=30)
+            self.assertIn("slot 2", out)

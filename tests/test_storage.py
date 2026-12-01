@@ -93,7 +93,7 @@ class TestStatusAndDoctor(unittest.TestCase):
             self.assertTrue(rows)
             self.assertFalse(any(r["ok"] for r in rows))
             lines = st.doctor_lines()
-            self.assertTrue(all(s == "WARN" and n.startswith("disk ") for s, n, _m in lines), lines)
+            self.assertTrue(all(s == "WARN" and n.startswith("storage-") and " " not in n for s, n, _m in lines), lines)
             code, so, _ = helpers.run_main(st.main, ["status"])
             self.assertEqual(code, 1)
             code, so, _ = helpers.run_main(st.main, ["doctor"])

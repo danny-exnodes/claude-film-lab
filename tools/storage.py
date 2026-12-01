@@ -5,7 +5,7 @@
         free space of the system drive (keep >= FILM_STORAGE_SYSTEM_KEEP_GB, default 40 GB) and of the lab's data
         drive (margin FILM_STORAGE_MARGIN_GB, default 5 GB). Exit 0 ok · 1 under a limit (tools/doctor.sh: WARN).
   python tools/storage.py doctor
-        the same as tab-separated "OK|WARN<TAB>disk <drive><TAB>message" lines (tools/doctor.sh; never FAIL).
+        the same as tab-separated "OK|WARN<TAB>storage-<drive><TAB>message" lines (tools/doctor.sh; never FAIL).
   python tools/storage.py preflight --out DIR --frames N|A:B --size WxH [--preset P] [--passes depth,normal]
                                     [--masks M] [--exr-mb MB] [--no-mp4] [--margin-gb G] [--json]
         estimate what a render writes (MB/frame of the preset, measured on bench-v2, x frames x passes, + mp4,
@@ -453,13 +453,13 @@ def cmd_status(a):
 
 
 def doctor_lines():
-    """[(OK|WARN, "disk <drive>", message)] for tools/doctor.sh."""
+    """[(OK|WARN, "storage-<drive letter>", message)] for tools/doctor.sh (its own `disk` line checks out/ only)."""
     out = []
     for r in status():
         msg = f"{r['free_gb']} GB free ({r['what']}), keep >= {r['keep_gb']:g} GB"
         if not r["ok"]:
             msg += ": renders are refused; python tools/storage.py plan-clean (prints a plan, deletes nothing)"
-        out.append(("OK" if r["ok"] else "WARN", f"disk {r['drive']}", msg))
+        out.append(("OK" if r["ok"] else "WARN", f"storage-{r['drive'].rstrip(':/') or 'root'}", msg))
     return out
 
 

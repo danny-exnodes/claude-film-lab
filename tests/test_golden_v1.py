@@ -16,19 +16,23 @@ GPU is not the one of the golden (FILM_GOLDEN_FORCE=1 compares anyway):
   Cycles realistic with motion blur; the lookbook at 480x270) into out/_golden_tmp/ (never C:) and compares each
   output with v1.json: the same relative paths; per PNG the size, bit depth, colour type and PIL mode; then the
   file's `compare` rule, measured by --measure (several renders on the same PC) and written by --update:
-    bytes   the sha256 of the file is the golden one -- "same spec + same machine -> same bytes"
-            (tools/blender/README.md) holds for this pass: every frame of it was bit-exact in every run
-            (measured 2026-12-01: beauty of EEVEE, depth and mask of EEVEE and Cycles, the lookbook);
-    stats   the pass is not bit-exact run to run: Cycles on OptiX beauty (1 step of 8 bits on ~0.02 % of the
-            pixels), normal and line of both engines (EEVEE: a few edge pixels flip in some runs, ALWAYS_STATS).
+    bytes   the sha256 of the file is the golden one: every frame of the pass was bit-exact in every run
+            (tools/blender/README.md determinism table, #181; measured 2026-12-01: beauty of EEVEE, depth and mask of
+            EEVEE and Cycles, the lookbook);
+    stats   the pass is not bit-exact run to run: Cycles on OptiX beauty (OIDN on the GPU since #185: 1 step of
+            8 bits on ~3-8 % of the pixels, none by more than 2 steps; OIDN on the CPU was ~0.02 %), normal and
+            line of both engines (EEVEE: a few edge pixels flip in some runs, ALWAYS_STATS).
             Always: the 32x18 grid fingerprint of the decoded pixels (block means, every channel, uint16 base64 in
             v1.json) differs from the golden one by at most `grid_max_abs` (largest block) and `grid_mean_abs`
             (mean), the full-frame means by at most `mean_max_abs`. And when the reference frames of the last
             --update are on this PC (ref_root(), not in the repo): full-frame SSIM >= `ssim_full_min` (0.999), share
             of pixels off by one 8-bit step or more <= `diff_frac_max`, by more than 2 steps <= `big_diff_frac_max`.
-            Each threshold sits between the measured noise and the next frame of a slow push-in (THRESHOLDS);
-    mp4     beauty.mp4 of Blender's own encoder: sha256 with the date tag zeroed (scene.py encode_mp4 stamps the
-            encode time into the mp4, the only bytes that change); with ffmpeg on PATH only "exists, not empty";
+            Each threshold sits between the measured noise and the next frame of a slow push-in (THRESHOLDS); a
+            file whose noise is within 2x of one gets its own looser value (v1.json `thresholds` of the file,
+            file_thresholds(), capped by LOOSEN_CAPS so a real change is still caught);
+    mp4     beauty.mp4 of Blender's own encoder: the sha256 of the file (scene.py encode_mp4 writes no stamp
+            metadata since #180, so the same frames give the same mp4 bytes; a case whose beauty frames are not
+            bit-exact, Cycles, gets `exists`); with ffmpeg on PATH only "exists, not empty";
   render.json passes check_render_json() and keeps the case's engine, look, size, fps, frames, passes, masks,
   samples, seed (v1.json `render_json` of the case); lookbook.json keeps its frame, size and engine per look.
   Each render takes the GPU lock (tools/gpu_run.py) like any blender.py render: ~2 min of GPU in all on the
@@ -49,7 +53,7 @@ Updating the golden on purpose (tests/golden/v1.json):
   already there is kept: a new <dir>, or a higher --runs to add runs) and writes <dir>/determinism.json (per file,
   each run against run a: same bytes? the worst SSIM, differing pixels, grid difference);
   --update classifies each pass from it (bit-exact in every run -> `bytes`, else `stats`; normal and line are always
-  `stats`; mp4 -> `mp4` when equal without the date tag), records run a
+  `stats`; mp4 -> `mp4` when the same bytes in every run, else `exists`), records run a
   in v1.json (keeping its thresholds and render_json_keys) and copies A's frames to ref_root(). Commit v1.json with
   the reason in the message. --measure DIR --cases a,b measures some cases (an update needs all of them).
   render_json_keys only grows: a key is dropped only with every reader of render.json changed in the same PR.
@@ -80,7 +84,8 @@ CASES = {
                                             "--look", "realistic", "--samples", "16"]},
     "lookbook": {"spec": "lookbook.json", "args": ["lookbook", "--spec", "{spec}", "--size", "480x270"]},
 }
-IGNORED = (".film-claim",)          # blender.py's claim marker, never an output
+# blender.py's claim marker and its --resume journal (timestamps, wave 2): never V1 outputs
+IGNORED = (".film-claim", "journal.jsonl")
 GRID = (32, 18)                     # block means of the `stats` fingerprint (columns, rows): 30x30 px at 960x540
 
 
@@ -199,15 +204,6 @@ def ssim(a, b, win=7):
     cov = box(a * b) - mu_a * mu_b
     s = ((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a ** 2 + mu_b ** 2 + c1) * (va + vb + c2))
     return float(s.mean())
-
-
-MP4_DATE = re.compile(rb"\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}")
-
-
-def mp4_sha256(path):
-    """sha256 of an mp4 with its date tag zeroed: Blender's encoder (scene.py encode_mp4) stamps the encode time into
-    the file's metadata, the only bytes that differ between two renders of the same frames."""
-    return hashlib.sha256(MP4_DATE.sub(b"0000/00/00 00:00:00", Path(path).read_bytes())).hexdigest()
 
 
 def sha256(path):
@@ -363,9 +359,6 @@ def measure(root, names, runs=2):
                     f["same_bytes"] = f["same_bytes"] and (a / rel).read_bytes() == (b / rel).read_bytes()
                     continue
                 c = compare_files(a / rel, b / rel)
-                if rel.endswith(".mp4"):
-                    c["same_bytes_without_date"] = mp4_sha256(a / rel) == mp4_sha256(b / rel)
-                    f["same_bytes_without_date"] = f.get("same_bytes_without_date", True) and c["same_bytes_without_date"]
                 f["same_bytes"] = f["same_bytes"] and c["same_bytes"]
                 if not c["same_bytes"]:
                     f.setdefault("differs_in", []).append(run)
@@ -447,14 +440,16 @@ def update(root):
             m = det["cases"][name].get(rel) or {}
             rule = "stats" if pass_of(rel) in loose else "bytes"
             if rel.endswith(".mp4"):
-                rule = "mp4" if m.get("same_bytes_without_date") else "exists"
+                rule = "mp4" if m.get("same_bytes") else "exists"
             e = describe(a / rel, with_stats=(rule == "stats"))
             e["compare"] = rule
             if rule == "mp4":
-                e["sha256_without_date"] = mp4_sha256(a / rel)
                 e["encoder"] = (json.loads(rj.read_text(encoding="utf-8")).get("mp4") or {}).get("encoder")
             if rule == "stats":
                 e["measured"] = {k: m.get(k) for k in ("runs", *WORST) if m.get(k) is not None}
+                loose_th = file_thresholds(m, gold["thresholds"])
+                if loose_th:
+                    e["thresholds"] = loose_th
             files[rel] = e
         entry = {"spec": case["spec"], "spec_sha256": sha256(DEMO / case["spec"]), "args": case["args"],
                  "files": files}
@@ -491,6 +486,45 @@ THRESHOLDS = {
                                 # frame of a stats pass >= 0.012 (16-bit normal: 1-LSB noise on 0.09 % of pixels, ignored)
     "big_diff_frac_max": 0.0001,  # ... by more than 2 steps of 8 bits: noise <= 0.000012, next frame >= 0.00033
 }
+
+
+# A `stats` file whose measured run-to-run noise comes within 2x of a global threshold gets its own, looser value
+# (v1.json files.<rel>.thresholds; 2x the noise). Since #185 (OIDN on the GPU) Cycles beauty flips ~3-8 % of the
+# pixels by one 8-bit step and its grid mean moves ~1.8e-5 run to run (OIDN on the CPU: ~0.02 %). The caps keep a
+# real change caught: grid_max_abs and big_diff_frac_max stay under the next frame of a slow push-in (0.0028, 0.00033)
+# and SSIM at 0.998 or more -- a loosened file is still checked by those.
+LOOSEN_CAPS = {"diff_frac_max": 0.25, "grid_mean_abs": 0.0001, "grid_max_abs": 0.0025, "big_diff_frac_max": 0.0003,
+               "mean_max_abs": 0.001}
+SSIM_FLOOR = 0.998
+
+
+def ceil2(x):
+    """x rounded up to 2 significant digits (0.15402 -> 0.16)."""
+    from decimal import ROUND_CEILING, Decimal
+    d = Decimal(repr(x))
+    return float(d.quantize(Decimal(1).scaleb(d.adjusted() - 1), rounding=ROUND_CEILING)) if x > 0 else 0.0
+
+
+def file_thresholds(m, th):
+    """Per-file thresholds from the measured noise m of one `stats` file (determinism.json) -> {} when the global
+    ones keep a 2x margin. Raises SystemExit when even the cap is under 2x the noise (the pass is too noisy to
+    guard: look at it before updating)."""
+    px = m.get("pixels") or 0
+    noise = {"diff_frac_max": m.get("visible_diff_pixels", 0) / px if px else 0.0,
+             "big_diff_frac_max": m.get("big_diff_pixels", 0) / px if px else 0.0,
+             "grid_mean_abs": m.get("grid_mean_abs") or 0.0, "grid_max_abs": m.get("grid_max_abs") or 0.0}
+    out = {}
+    for k, v in noise.items():
+        if 2 * v > th[k]:
+            if 2 * v > LOOSEN_CAPS[k]:
+                raise SystemExit(f"golden: run-to-run {k} noise {v:.6g} is over half its cap {LOOSEN_CAPS[k]}")
+            out[k] = ceil2(2 * v)
+    if m.get("ssim") is not None and 1 - 2 * (1 - m["ssim"]) < th["ssim_full_min"]:
+        want = 1 - 2 * (1 - m["ssim"])
+        if want < SSIM_FLOOR:
+            raise SystemExit(f"golden: run-to-run SSIM {m['ssim']} is under {(1 + SSIM_FLOOR) / 2}")
+        out["ssim_full_min"] = round(want - 0.00005, 4)
+    return out
 
 
 def ref_root():
@@ -592,7 +626,7 @@ class TestGoldenFile(unittest.TestCase):
                         self.assertEqual(rel, "beauty.mp4")
                         self.assertIn(e["compare"], ("mp4", "exists"))
                         if e["compare"] == "mp4":
-                            self.assertRegex(e["sha256_without_date"], r"^[0-9a-f]{64}$")
+                            self.assertNotIn("sha256_without_date", e, "#180: the mp4 compares its plain sha256")
                             self.assertIn(e["encoder"], ("blender", "ffmpeg"))
                         continue
                     self.assertIn(e["compare"], ("bytes", "stats"))
@@ -606,6 +640,15 @@ class TestGoldenFile(unittest.TestCase):
                         self.assertEqual(len(e["mean"]), ch)
                         self.assertEqual(e["grid"]["shape"], [GRID[1], GRID[0], ch])
                         self.assertEqual(grid_decode(e["grid"]).shape, (GRID[1], GRID[0], ch))
+                        for k, v in (e.get("thresholds") or {}).items():        # looser only, never past the caps
+                            if k == "ssim_full_min":
+                                self.assertGreaterEqual(v, SSIM_FLOOR)
+                                self.assertLess(v, th[k])
+                            else:
+                                self.assertLessEqual(v, LOOSEN_CAPS[k], k)
+                                self.assertGreater(v, th[k], k)
+                    else:
+                        self.assertNotIn("thresholds", e)
             if case["args"][0] == "render":
                 rj = case["render_json"]
                 for p in rj["passes"]:
@@ -694,7 +737,6 @@ def case_problems(g, name, out, note=print):
     """What differs between the render folder `out` of case `name` and the golden g -> list of lines (empty = same)."""
     import numpy as np
     gold = g["cases"][name]
-    th = g["thresholds"]
     got = sorted(r for r in outputs(out) if not r.endswith(".json"))
     if got != sorted(gold["files"]):
         return [f"output files changed: new {sorted(set(got) - set(gold['files']))}, "
@@ -702,12 +744,13 @@ def case_problems(g, name, out, note=print):
     bad = []
     for rel, e in gold["files"].items():
         p = out / rel
+        th = dict(g["thresholds"], **(e.get("thresholds") or {}))         # a noisy file's own (file_thresholds)
         if e["compare"] in ("exists", "mp4"):
             if p.stat().st_size == 0:
                 bad.append(f"{rel}: empty")
             enc = (json.loads((out / "render.json").read_text(encoding="utf-8")).get("mp4") or {}).get("encoder")
-            if e["compare"] == "mp4" and enc == e["encoder"] and mp4_sha256(p) != e["sha256_without_date"]:
-                bad.append(f"{rel}: bytes differ (sha256 without the date tag), encoder {enc}")
+            if e["compare"] == "mp4" and enc == e["encoder"] and sha256(p) != e["sha256"]:
+                bad.append(f"{rel}: bytes differ (sha256), encoder {enc}")
             continue
         w, h, depth, ctype = png_header(p)
         if ([w, h], depth, ctype) != (e["size"], e["bit_depth"], e["color_type"]):

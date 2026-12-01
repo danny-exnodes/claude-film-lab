@@ -48,6 +48,7 @@ rp = _load("render_presets")
 lodpath = _load("lodpath")
 mist = _load("mist")
 gpudevice = _load("gpudevice")
+DENOISE_ON_GPU = True       # = scene.py DENOISE_ON_GPU (#185; not imported: scene.py is loaded only for the mp4)
 
 
 def say(msg):
@@ -259,6 +260,8 @@ def main():
     preset = rp.get(a.preset, rp.load(a.presets_file) if a.presets_file else None) if a.preset else None
     lod_mode = a.lod_mode or ("auto" if preset else "off")
     skipped = []
+    if hasattr(sc.cycles, "denoising_use_gpu"):   # OIDN on the GPU for every Cycles render (#185, scene.py
+        sc.cycles.denoising_use_gpu = DENOISE_ON_GPU   # DENOISE_ON_GPU), the file's own setting too; a preset wins
     if preset:
         W, H = rp.render_size(preset, spec_size)
         skipped = rp.apply(sc, preset, say)

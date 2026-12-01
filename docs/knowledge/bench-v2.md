@@ -178,9 +178,11 @@ Render lại cùng 28 khung hai lần (cùng file, cùng preset, OptiX):
 
 - Không cách nào lặp lại **byte**: cả OIDN CPU cũng không (render GPU của Cycles có sai khác nhỏ giữa hai lần chạy).
   OIDN GPU khác nhiều pixel hơn nhưng mức sai khác dưới 1/50 mức xám trung bình, SSIM/flicker trùng tới 3 chữ số.
-- Kết luận: bật OIDN GPU trong preset mới `cycles-fast2` (opt-in theo preset, `cycles.denoising_use_gpu`); `cycles-fast`
-  (đóng băng) và mặc định `scene.py` (`DENOISE_ON_GPU = False`) giữ nguyên. So khớp render dựa trên SSIM/flicker hoặc
-  `digest` cảnh, không dựa trên sha256 của PNG.
+- Kết luận ban đầu: bật OIDN GPU trong preset mới `cycles-fast2`. **Cập nhật 2026-12-01 (#185, chủ lab duyệt):** OIDN GPU
+  thành mặc định của `scene.py`/`blendscene.py` cho mọi render Cycles (bench-v2 S 720p: 1,63 → 0,47 s/khung, SSIM 0,9993);
+  preset đặt `cycles.denoising_use_gpu` vẫn thắng. `cycles-fast` không đặt khoá này nên nay cũng khử nhiễu GPU – số
+  `measured` cũ của nó (OIDN CPU) chậm hơn thực tế. So khớp render dựa trên SSIM/flicker hoặc `digest` cảnh, không dựa trên
+  sha256 của PNG.
 
 ### Cổng chủ thể của bench (#164)
 - `bench --scene` (mặc định `--subject auto`): render tham chiếu thêm một lượt Workbench `mask/NNNN.png` (chủ thể trắng,

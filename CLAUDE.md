@@ -195,7 +195,8 @@ bash tools/ci.sh [--install] [-- test_x ...]   # bộ test miễn phí (python �
 - Mã phỏng theo dự án khác → ghi nguồn ở đầu file và thêm một dòng vào `THIRD_PARTY.md`.
 - Lỗi đã biết nhưng chưa sửa và việc hoãn lại: `docs/BACKLOG.md`.
 - Sửa render Blender (`scene.py`, `looks.*`, `presets.py`, `render_presets.*`) → chạy `tests/test_golden_v1.py` trên máy lab; đổi golden chỉ theo
-  docstring của test. Render GPU không lặp lại byte (beauty Cycles, normal, line): so bằng SSIM, chỉ depth/mask/beauty EEVEE so hash.
+  docstring của test. Render GPU không lặp lại byte (beauty Cycles – OIDN chạy GPU mặc định, #185 –, normal, line): so bằng SSIM, chỉ
+  depth/mask/beauty EEVEE/beauty.mp4 EEVEE so hash.
 - Tri thức kỹ thuật V1 (luật, lỗi đã gặp, số đo): `docs/knowledge/` – tra `rules.md` và `failures.jsonl` trước khi giao việc cho agent;
   lỗi mới ghi vào đó (phần chung) hoặc `projects/<project>/KNOWLEDGE.md` (phần dự án).
 - cinecode được ghim ở `tools/compose/cinecode.ref` (= `CINECODE_REF` trong `docs/setup-script.sh`); đổi ghim theo

@@ -17,6 +17,9 @@
 - Test vàng V1 `tests/test_golden_v1.py`: so byte pass tất định (depth, mask, beauty EEVEE), so thống kê pass GPU không tất
   định; `tools/ci.sh` dựng bench-v2 cỡ ci khi có Blender (#131).
 - Tài liệu: công đoạn 1b character sheet + hợp đồng đầu vào model 3D (PR #177).
+- Cycles khử nhiễu OIDN trên GPU mặc định (`scene.py`, `blendscene.py`; preset đặt `cycles.denoising_use_gpu` vẫn thắng):
+  bench-v2 S 720p 1,63 → 0,47 s/khung (#185); `beauty.mp4` tái lập byte (không stamp, #180); README Blender có bảng tất
+  định từng pass (#181); golden đo lại với OIDN GPU, ngưỡng riêng từng file cho pass nhiễu.
 
 ### V2 đợt 1 (2026-12-01)
 - `docs/knowledge/`: 190 luật kỹ thuật, 167 lỗi đã gặp, số đo V1 có nguồn (#125, PR #144).

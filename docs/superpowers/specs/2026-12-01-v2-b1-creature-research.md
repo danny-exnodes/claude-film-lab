@@ -1,8 +1,10 @@
 # V2-B1 High-Fidelity Creature Production Research – audit và đề xuất
 
 Ngày: 2026-12-01 · Nhánh con của V2-B (spec `2026-12-01-film-lab-v2-design.md`) · Trạng thái: **ĐÃ DUYỆT (chủ lab, 2026-12-01)**,
-kèm quy tắc lưu model (mục 5.1). Chưa quyết: danh tính concept Chúc Long, mua công cụ trả phí (mặc định không), thứ tự GPU
-(mặc định `bench-v2` #127 trước). Mỗi lần tải vẫn cần chủ lab duyệt kèm dung lượng.
+kèm quy tắc lưu model (mục 5.1). Quyết định 2026-12-01: concept Chúc Long **làm lại theo quy trình mới** (khâu 3a:
+iconographer → DESIGN-OPTIONS → concept → chủ lab chọn → ảnh sản xuất → critic + chủ lab duyệt; chi tiết issue #135), danh
+tính không đặt trước; **không mua** công cụ trả phí; GPU: `bench-v2` (#127) trước V2-B1; kit CC0 chỉ tải khi tới lượt, mỗi
+lần in kế hoạch cho chủ lab duyệt.
 Chỉ nghiên cứu, audit, đề xuất. Không đổi pipeline đang chạy.
 Nghiên cứu nền (có nguồn từng mục): `docs/superpowers/research/2026-12-01-v2-b1-geometry-material.md` (R01–R03),
 `docs/superpowers/research/2026-12-01-v2-b1-groom-rig-motion.md` (R04–R06). Kinh nghiệm V1: `out/_v2-audit/harvest-creature.md`.
@@ -168,6 +170,10 @@ Model/công cụ AI cần xin tải (khi thí nghiệm tương ứng tới lư�
   phép, đường dẫn đích) → tải chỉ bằng `comfy.py models --fetch <bộ>` (không `--yes` = in kế hoạch cho chủ lab duyệt; có
   `--yes` sau khi duyệt), kiểm kê bằng `comfy.py models --inventory`. Công cụ ngoài Comfy đọc model qua đường dẫn này
   (biến `FILM_COMFY_MODELS`), không tự tải (tắt auto-download của Hugging Face/torch hub).
+- **Lệch hiện tại:** model của `tools/geo3d/` (Hunyuan3D-Part 8,9 GB, Hunyuan3D-Omni 13 GB, UniRig 6,0 GB, DINOv2-large
+  1,2 GB ≈ 29 GB) đang ở kho riêng `%LOCALAPPDATA%\film-lab-models` (`FILM_GEO3D_MODELS`, lock riêng `geo3d.lock.json`) →
+  chuyển vào `ComfyUI-Shared\models\geo3d\<repo>\` (cùng ổ: đổi tên, không chép) và đổi mặc định `FILM_GEO3D_MODELS`; hai
+  lock vẫn đọc chung qua `comfy.py models --inventory`.
 - Công cụ CLI không phải model (AutoRemesher, Instant Meshes, QuadWild, fTetWild): đề xuất
   `%LOCALAPPDATA%\Comfy-Desktop\ComfyUI-Shared\lab-tools\<tên>-<phiên bản>\`, cũng ghi trong lock (khoá `tools`).
 - Kit/asset không phải model (base mesh, HDRI, texture CC0): giữ ở `D:` (`out/_v2-lab/assets/`, `ASSETS_MANIFEST.csv` qua

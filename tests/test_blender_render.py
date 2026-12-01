@@ -123,7 +123,7 @@ class TestBlenderRender(helpers.TmpDirCase, unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
             got.append((self.tmp / name).read_bytes())
         self.assertGreater(len(got[0]), 0)
-        self.assertNotIn(b"©day", got[0], "no date tag in the mp4")
+        self.assertNotIn(b"\xa9day", got[0], "no date tag in the mp4")
         self.assertEqual(got[0], got[1], "same frames, same mp4 bytes")
 
     def test_keyframes_other_size(self):

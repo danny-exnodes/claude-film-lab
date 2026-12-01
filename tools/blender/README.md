@@ -26,13 +26,30 @@ normal, line, mask) + `render.json`. **Miễn phí, local**: không API, không 
 - Blender luôn chạy đúng một kiểu: `blender -b --factory-startup --python-exit-code 1 -P tools/blender/scene.py -- --spec S --out D [...]`
   (`--factory-startup`: không đọc cài đặt người dùng, kết quả lặp lại được; lỗi Python → mã thoát 1).
 - **EEVEE** (mặc định) cần GPU trong phiên desktop đang đăng nhập. Nếu EEVEE hỏng sau khi cảnh đã dựng mà chưa ra khung
-  nào, `blender.py` tự render lại bằng **Cycles** (OptiX → CUDA → CPU) và ghi `fallback` vào `render.json`.
-  `--engine cycles` chọn Cycles ngay; `FILM_BLENDER_DEVICE=CPU|OPTIX|CUDA` ép thiết bị của Cycles.
+  nào, `blender.py` tự render lại bằng **Cycles trên GPU** và ghi `fallback` vào `render.json`. `--engine cycles` chọn
+  Cycles ngay.
+- **Thiết bị: chỉ GPU, không bao giờ CPU** (#115, `gpudevice.py`). `--factory-startup` xoá cài đặt "Compute Device" nên
+  mỗi lần chạy `scene.py`, `blendscene.py` (`--scene`), `paintproj.py` (clay, bake) đều đặt **OptiX tường minh**, chỉ bật
+  GPU OptiX (ô CPU tắt, không render lai CPU+GPU), ghi dòng `Cycles device OPTIX: <GPU>` vào log và `device` thật vào
+  `render.json`. `FILM_BLENDER_DEVICE=CUDA` chọn CUDA; `CPU` hay giá trị khác bị từ chối. Thứ tự kiểm:
+  1. `blender.py`, **trước khi lấy khoá GPU**: `FILM_BLENDER_DEVICE` sai/`CPU`, hoặc `nvidia-smi -L` chạy được mà không
+     liệt kê GPU nào (driver chết) → mã 2, chưa render, không vé hàng đợi (máy không có `nvidia-smi`: để Blender kiểm);
+  2. trong Blender, trước khi dựng cảnh: không có backend/GPU loại đó → in `film-blender: no GPU: …`, thoát 4;
+     `blender.py` đổi thành mã 2 ("Blender found no GPU …"), không chạy lại bằng engine khác.
+  3. sau render: `render.json` của Cycles phải ghi `device` OPTIX/CUDA (hàm `check_device()` của `blender.py`, cả `fastcli`:
+     render nhanh, still, bench), không thì mã 1 (khung giữ lại nhưng không nhận).
+  Lỗi GPU/driver: tìm nguyên nhân (`nvidia-smi`, `python tools/gpu_health.py report --hours 2`), không lách bằng CPU.
+  `paintproj.py --cpu` bị từ chối (thoát 4). `FILM_BLENDER_FAKE_NO_GPU=1` giả "không có GPU" (chỉ để test đường từ chối).
+- **Việc CPU không giữ khoá**: phần Blender của `mesh-prep` (`meshprep.py`) và `mesh-clean` (`meshclean.py`) chạy ngoài
+  khoá GPU; chỉ turntable sau đó lấy khoá. `motion-check`, `auto-rig`, `mesh-regions`, `paintproj.py --mode uv` cũng không
+  lấy khoá.
 - **Hàng đợi GPU**: `render`, `still`, `turntable`, `keyframes`, `lookbook` giữ khoá GPU chung của lab
   (`tools/gpu_run.py`, `out/_gpu/gpu.lock` của bản checkout chính, mọi worktree dùng chung) trong lúc Blender chạy; job khác
   đang giữ thì chờ và in `waiting for the GPU (held by …)`. `--dry-run`, `check`, `find` không lấy khoá.
   `FILM_GPU_WAIT=<giây>` từ chối (mã 2, chưa render) khi chờ quá; `FILM_GPU_QUEUE=0` tắt hàng đợi. Xem ai giữ:
-  `python tools/gpu_run.py status`.
+  `python tools/gpu_run.py status`. Job giữ khoá mà GPU nhàn (< 5 % trong 60 s, `FILM_GPU_IDLE_WARN`) → cảnh báo trong
+  log và dòng `WARNING: GPU idle …` dưới người giữ trong `status` (không tự dừng job; thường là đang nạp cảnh lớn, hoặc
+  lỗi render CPU).
 
 ## Lệnh
 
@@ -57,7 +74,7 @@ python tools/blender/blender.py mesh-prep <c>_raw_v01.glb --out <thư mục> [--
 ### Phôi từ ảnh (`mesh-prep`, `mesh-check`)
 
 Mesh ảnh → 3D (`tools/comfy/comfy.py run hunyuan3d`) là "súp tam giác": không kín, mảnh vụn bay rời, không vòng cạnh.
-`mesh-prep` biến nó thành **nền điêu khắc** trong một lượt GPU (quy trình: `.claude/skills/film-compose-shot/references/blender-method.md` §8):
+`mesh-prep` biến nó thành **nền điêu khắc** (phần Blender chạy CPU ngoài khoá; chỉ turntable lấy khoá GPU; quy trình: `.claude/skills/film-compose-shot/references/blender-method.md` §8):
 1. báo cáo lưới của file gốc (không cần Blender, `meshcheck.py`: numpy + Pillow): tam giác, đỉnh (gộp đỉnh trùng vị trí),
    cạnh hở (một mặt = lỗ), cạnh dùng chung quá hai mặt, số mảnh rời và các mảnh lớn nhất, kín hay không;
 2. Blender (`meshprep.py`): nhập GLB, voxel remesh (`--voxel auto` = cạnh dài nhất / 300, ~1,3 cm trên con 4 m; `0` = bỏ)
@@ -198,7 +215,11 @@ sau khi đổi shader mất thêm 1–2 phút để EEVEE biên dịch shader (c
   bóng, IoU, lật gương), `mesh-check` và `mesh-prep` với Blender giả. `meshprep.py` (QuadriFlow, voxel) chưa chạy với
   Blender thật trong test.
 - `tests/test_blender_render.py`: render thật 64x36, 3 khung; tự bỏ qua khi không có Blender. Chạy trên Windows:
-  `cd tests && python -m unittest test_blender_render -v`.
+  `cd tests && python -m unittest test_blender_render -v`. Still Cycles phải ghi `device` OPTIX/CUDA.
+- `tests/test_gpu_guard.py` (#115): `gpudevice.py` với cài đặt Cycles giả (OptiX tường minh, ô CPU tắt, không GPU → thoát
+  4), không còn mã đặt CPU trong `tools/blender/*.py`, `blender.py` từ chối trước khoá (CPU, `nvidia-smi` không GPU),
+  dòng `no GPU` của Blender → mã 2, cảnh báo GPU nhàn của `gpu_run.py`; trên Windows thêm Blender thật với
+  `FILM_BLENDER_FAKE_NO_GPU=1`.
 
 ## Cảnh `.blend` có sẵn (`--scene`, issue #95)
 

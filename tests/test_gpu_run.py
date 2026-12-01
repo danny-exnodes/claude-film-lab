@@ -448,6 +448,19 @@ class TestBlenderPlan(helpers.TmpDirCase, unittest.TestCase):
         p = mock.patch.dict(os.environ, {"FILM_BLENDER_CWD": self.cwd_dir})
         p.start()
         self.addCleanup(p.stop)
+        guard = self.tmp / "pathguard.py"               # tools/blender/pathguard.py (#99) may not exist yet
+        guard.write_text("# guard\n", encoding="utf-8")
+        g = mock.patch.object(gr, "PATHGUARD", str(guard))
+        g.start()
+        self.addCleanup(g.stop)
+
+    def test_missing_guard_is_not_injected_and_warned(self):
+        with mock.patch.object(gr, "PATHGUARD", str(self.tmp / "nope" / "pathguard.py")):
+            (cmd, _), said = self.plan([self.BL, "-b", "-P", r"D:\x.py"])
+            self.assertEqual(cmd, [self.BL, "-b", "-P", r"D:\x.py"], "a missing -P file is never handed to Blender")
+            self.assertTrue(any("pathguard.py is missing (#99)" in m for m in said), said)
+            (cmd, _), said = self.plan([self.BL, r"D:\gui.blend"])
+            self.assertEqual(said, [], "not background: no guard, no warning")
 
     def plan(self, cmd, cwd=None, here=r"C:\Users\ADMIN", env=None):
         said = []

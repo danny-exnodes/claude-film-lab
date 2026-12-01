@@ -82,7 +82,7 @@ class TestMeshClean(CleanCase):
         rest = self.calls()[0]
         self.assertEqual(rest[rest.index("--hole-sides") + 1], "0", "--no-fill")
 
-    def test_turntable_takes_the_gpu_lock(self):
+    def test_only_the_turntable_takes_the_gpu_lock(self):
         os.environ["FAKE_CLEAN_GLB"] = self.cleanglb
         code, so, err = self.cli("mesh-clean", self.raw, "--out", self.out, "--turntable", "--frames", "3")
         self.assertEqual(code, 0, err)
@@ -90,7 +90,9 @@ class TestMeshClean(CleanCase):
         self.assertEqual(len(calls), 2)
         self.assertTrue(calls[1][calls[1].index("-P") + 1].endswith("scene.py"))
         rep = json.loads((self.out / "clean_report.json").read_text(encoding="utf-8"))
-        self.assertEqual(rep["clean"]["blender"]["env_gpu_held"], str(os.getpid()))
+        self.assertIsNone(rep["clean"]["blender"]["env_gpu_held"], "meshclean.py is CPU work: no GPU lock (#115)")
+        tt_info = json.loads((self.out / "turntable" / "render.json").read_text(encoding="utf-8"))
+        self.assertEqual(tt_info["env_gpu_held"], str(os.getpid()), "the turntable render holds the GPU lock")
         self.assertTrue((self.out / "turntable" / "still_front.png").is_file())
         self.assertEqual(rep["files"]["turntable"], "turntable/")
 

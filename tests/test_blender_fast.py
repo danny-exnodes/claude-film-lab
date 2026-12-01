@@ -143,6 +143,30 @@ class TestPresets(unittest.TestCase):
         self.assertFalse(rp.needs_upscale(rp.get("eevee-fast"), (1920, 1080), (1280, 720)))
 
 
+class TestDefaultsWithoutBlender(unittest.TestCase):
+    """scene.py / blendscene.py need bpy: their source is read (the real behaviour: test_blender_render on the lab PC)."""
+
+    def src(self, name):
+        return (helpers.TOOLS / "blender" / name).read_text(encoding="utf-8")
+
+    def test_oidn_on_the_gpu_by_default_preset_wins(self):
+        # #185 (owner 2026-12-01): every Cycles render denoises on the GPU, set before the preset is applied
+        for name in ("scene.py", "blendscene.py"):
+            self.assertRegex(self.src(name), r"(?m)^DENOISE_ON_GPU = True\b", name)
+        s = self.src("blendscene.py")
+        self.assertLess(s.index("sc.cycles.denoising_use_gpu = DENOISE_ON_GPU"), s.index("skipped = rp.apply(sc"))
+        s = self.src("scene.py")
+        self.assertLess(s.index("    denoise_default(sc)                   # the .blend"),
+                        s.index("skipped = render_presets.apply(sc, preset, say)"))
+
+    def test_encode_mp4_writes_no_stamp(self):
+        # #180: the stamp date (©day) made every beauty.mp4 different bytes
+        s = self.src("scene.py")
+        body = s[s.index("def encode_mp4("):s.index("bpy.ops.render.render(animation=True")]
+        self.assertIn('if name.startswith("use_stamp")', body)
+        self.assertIn("setattr(enc.render, name, False)", body)
+
+
 class TestFastRender(helpers.TmpDirCase, unittest.TestCase):
     def test_disk_need(self):
         n = fr.disk_need(1008, (1920, 1080))

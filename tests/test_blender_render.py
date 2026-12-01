@@ -96,6 +96,35 @@ class TestBlenderRender(helpers.TmpDirCase, unittest.TestCase):
         info = json.loads((self.tmp / "c.render.json").read_text(encoding="utf-8"))
         self.assertEqual(info["engine"], "CYCLES")
         self.assertRegex(info["device"], r"^(OPTIX|CUDA): ", "Cycles on the GPU, never the CPU (#115)")
+        self.assertIs(info["denoising_use_gpu"], True, "OIDN on the GPU by default (#185)")
+
+    def test_mp4_of_the_same_frames_is_the_same_bytes(self):
+        """#180: scene.py encode_mp4 writes no stamp metadata (the ©day date tag), so two encodes of the same PNGs are
+        the same bytes. Blender's FFmpeg on the CPU: no GPU work."""
+        from PIL import Image
+        frames = self.tmp / "frames"
+        frames.mkdir()
+        for f in range(1, 4):
+            Image.new("RGB", (64, 36), (40 * f, 90, 200 - 30 * f)).save(frames / f"{f:04d}.png")
+        script = self.tmp / "enc.py"
+        script.write_text(textwrap.dedent(f"""
+            import importlib.util, sys
+            out = sys.argv[sys.argv.index("--") + 1]
+            sys.argv = [sys.argv[0]]
+            sp = importlib.util.spec_from_file_location("film_blender_scene", {str(helpers.TOOLS / "blender" / "scene.py")!r})
+            m = importlib.util.module_from_spec(sp); sys.modules[sp.name] = m; sp.loader.exec_module(m)
+            m.encode_mp4({str(frames)!r}, [1, 2, 3], 12, (64, 36), out)
+        """), encoding="utf-8")
+        got = []
+        for name in ("a.mp4", "b.mp4"):
+            r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "-P", str(script), "--",
+                                str(self.tmp / name)], capture_output=True, text=True, timeout=300, encoding="utf-8",
+                               errors="replace")
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+            got.append((self.tmp / name).read_bytes())
+        self.assertGreater(len(got[0]), 0)
+        self.assertNotIn(b"©day", got[0], "no date tag in the mp4")
+        self.assertEqual(got[0], got[1], "same frames, same mp4 bytes")
 
     def test_keyframes_other_size(self):
         out = self.tmp / "kf"

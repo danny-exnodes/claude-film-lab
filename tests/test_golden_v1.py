@@ -27,8 +27,9 @@ GPU is not the one of the golden (FILM_GOLDEN_FORCE=1 compares anyway):
             --update are on this PC (ref_root(), not in the repo): full-frame SSIM >= `ssim_full_min` (0.999), share
             of pixels off by one 8-bit step or more <= `diff_frac_max`, by more than 2 steps <= `big_diff_frac_max`.
             Each threshold sits between the measured noise and the next frame of a slow push-in (THRESHOLDS);
-    mp4     beauty.mp4 of Blender's own encoder: sha256 with the date tag zeroed (scene.py encode_mp4 stamps the
-            encode time into the mp4, the only bytes that change); with ffmpeg on PATH only "exists, not empty";
+    mp4     beauty.mp4 of Blender's own encoder: the sha256 of the file (scene.py encode_mp4 writes no stamp
+            metadata since #180, so the same frames give the same mp4 bytes; a case whose beauty frames are not
+            bit-exact, Cycles, gets `exists`); with ffmpeg on PATH only "exists, not empty";
   render.json passes check_render_json() and keeps the case's engine, look, size, fps, frames, passes, masks,
   samples, seed (v1.json `render_json` of the case); lookbook.json keeps its frame, size and engine per look.
   Each render takes the GPU lock (tools/gpu_run.py) like any blender.py render: ~2 min of GPU in all on the
@@ -49,7 +50,7 @@ Updating the golden on purpose (tests/golden/v1.json):
   already there is kept: a new <dir>, or a higher --runs to add runs) and writes <dir>/determinism.json (per file,
   each run against run a: same bytes? the worst SSIM, differing pixels, grid difference);
   --update classifies each pass from it (bit-exact in every run -> `bytes`, else `stats`; normal and line are always
-  `stats`; mp4 -> `mp4` when equal without the date tag), records run a
+  `stats`; mp4 -> `mp4` when the same bytes in every run, else `exists`), records run a
   in v1.json (keeping its thresholds and render_json_keys) and copies A's frames to ref_root(). Commit v1.json with
   the reason in the message. --measure DIR --cases a,b measures some cases (an update needs all of them).
   render_json_keys only grows: a key is dropped only with every reader of render.json changed in the same PR.
@@ -199,15 +200,6 @@ def ssim(a, b, win=7):
     cov = box(a * b) - mu_a * mu_b
     s = ((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a ** 2 + mu_b ** 2 + c1) * (va + vb + c2))
     return float(s.mean())
-
-
-MP4_DATE = re.compile(rb"\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}")
-
-
-def mp4_sha256(path):
-    """sha256 of an mp4 with its date tag zeroed: Blender's encoder (scene.py encode_mp4) stamps the encode time into
-    the file's metadata, the only bytes that differ between two renders of the same frames."""
-    return hashlib.sha256(MP4_DATE.sub(b"0000/00/00 00:00:00", Path(path).read_bytes())).hexdigest()
 
 
 def sha256(path):
@@ -363,9 +355,6 @@ def measure(root, names, runs=2):
                     f["same_bytes"] = f["same_bytes"] and (a / rel).read_bytes() == (b / rel).read_bytes()
                     continue
                 c = compare_files(a / rel, b / rel)
-                if rel.endswith(".mp4"):
-                    c["same_bytes_without_date"] = mp4_sha256(a / rel) == mp4_sha256(b / rel)
-                    f["same_bytes_without_date"] = f.get("same_bytes_without_date", True) and c["same_bytes_without_date"]
                 f["same_bytes"] = f["same_bytes"] and c["same_bytes"]
                 if not c["same_bytes"]:
                     f.setdefault("differs_in", []).append(run)
@@ -447,11 +436,10 @@ def update(root):
             m = det["cases"][name].get(rel) or {}
             rule = "stats" if pass_of(rel) in loose else "bytes"
             if rel.endswith(".mp4"):
-                rule = "mp4" if m.get("same_bytes_without_date") else "exists"
+                rule = "mp4" if m.get("same_bytes") else "exists"
             e = describe(a / rel, with_stats=(rule == "stats"))
             e["compare"] = rule
             if rule == "mp4":
-                e["sha256_without_date"] = mp4_sha256(a / rel)
                 e["encoder"] = (json.loads(rj.read_text(encoding="utf-8")).get("mp4") or {}).get("encoder")
             if rule == "stats":
                 e["measured"] = {k: m.get(k) for k in ("runs", *WORST) if m.get(k) is not None}
@@ -592,7 +580,7 @@ class TestGoldenFile(unittest.TestCase):
                         self.assertEqual(rel, "beauty.mp4")
                         self.assertIn(e["compare"], ("mp4", "exists"))
                         if e["compare"] == "mp4":
-                            self.assertRegex(e["sha256_without_date"], r"^[0-9a-f]{64}$")
+                            self.assertNotIn("sha256_without_date", e, "#180: the mp4 compares its plain sha256")
                             self.assertIn(e["encoder"], ("blender", "ffmpeg"))
                         continue
                     self.assertIn(e["compare"], ("bytes", "stats"))
@@ -706,8 +694,8 @@ def case_problems(g, name, out, note=print):
             if p.stat().st_size == 0:
                 bad.append(f"{rel}: empty")
             enc = (json.loads((out / "render.json").read_text(encoding="utf-8")).get("mp4") or {}).get("encoder")
-            if e["compare"] == "mp4" and enc == e["encoder"] and mp4_sha256(p) != e["sha256_without_date"]:
-                bad.append(f"{rel}: bytes differ (sha256 without the date tag), encoder {enc}")
+            if e["compare"] == "mp4" and enc == e["encoder"] and sha256(p) != e["sha256"]:
+                bad.append(f"{rel}: bytes differ (sha256), encoder {enc}")
             continue
         w, h, depth, ctype = png_header(p)
         if ([w, h], depth, ctype) != (e["size"], e["bit_depth"], e["color_type"]):

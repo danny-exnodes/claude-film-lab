@@ -68,7 +68,7 @@ render_presets = _load("render_presets")
 lodpath = _load("lodpath")
 mist = _load("mist")
 gpudevice = _load("gpudevice")
-DENOISE_ON_GPU = False          # OIDN on the CPU after every Cycles frame; #159 measures the GPU denoiser
+DENOISE_ON_GPU = True           # OIDN on the GPU after every Cycles frame (#185: 2.2x faster at 720p, owner 2026-12-01)
 
 
 def say(msg):
@@ -457,6 +457,13 @@ def load_preset(a):
     return render_presets.get(a.preset, render_presets.load(a.presets_file) if a.presets_file else None)
 
 
+def denoise_default(sc):
+    """OIDN on the GPU (DENOISE_ON_GPU, #185) for every Cycles render: set before the preset is applied, so a preset's
+    cycles.denoising_use_gpu still wins; render.json records the value used (denoising_use_gpu)."""
+    if hasattr(sc.cycles, "denoising_use_gpu"):
+        sc.cycles.denoising_use_gpu = DENOISE_ON_GPU
+
+
 def setup_engine(sc, engine, samples, seed, preset=None):
     if engine == "eevee":
         sc.render.engine = "BLENDER_EEVEE"
@@ -469,8 +476,7 @@ def setup_engine(sc, engine, samples, seed, preset=None):
     sc.cycles.use_adaptive_sampling = False
     sc.cycles.use_denoising = True
     sc.cycles.denoiser = "OPENIMAGEDENOISE"
-    if hasattr(sc.cycles, "denoising_use_gpu"):
-        sc.cycles.denoising_use_gpu = DENOISE_ON_GPU     # #159 (a preset's cycles.denoising_use_gpu wins)
+    denoise_default(sc)
     # the preset's device (OptiX by default; FILM_BLENDER_DEVICE=CUDA wins); no GPU: exit, never the CPU
     return gpudevice.use_gpu(sc, say=say, env=render_presets.device_env(preset))
 
@@ -641,6 +647,14 @@ def encode_mp4(frames_dir, frames, fps, size, path):
     enc.render.resolution_percentage = 100
     enc.render.fps = fps
     enc.view_settings.view_transform = "Standard"
+    # no stamp metadata: Blender writes the encode date (use_stamp_date) as the mp4's ©day tag, so two encodes of the
+    # same frames differed by those bytes; without it beauty.mp4 is the same bytes every time (#180)
+    for name in dir(enc.render):
+        if name.startswith("use_stamp"):
+            try:
+                setattr(enc.render, name, False)
+            except (AttributeError, TypeError):
+                pass
     se = enc.sequence_editor_create()
     names = [f"{f:04d}.png" for f in frames]
     strip = se.strips.new_image("frames", os.path.join(frames_dir, names[0]), 1, 1)
@@ -830,6 +844,7 @@ def scene_mode(a, shot):
     sc.render.image_settings.file_format = "PNG"
     sc.render.image_settings.color_mode = "RGB"
     sc.render.image_settings.color_depth = render_presets.color_depth(preset)
+    denoise_default(sc)                   # the .blend's own OIDN setting too (#185); the preset below still wins
     blend_engine = sc.render.engine
     keep = a.keep_engine and not (blend_engine.startswith("BLENDER_EEVEE") and a.engine == "cycles")
     skipped = []

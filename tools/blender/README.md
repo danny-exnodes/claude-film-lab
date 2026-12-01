@@ -40,6 +40,10 @@ normal, line, mask) + `render.json`. **Miễn phí, local**: không API, không 
      render nhanh, still, bench), không thì mã 1 (khung giữ lại nhưng không nhận).
   Lỗi GPU/driver: tìm nguyên nhân (`nvidia-smi`, `python tools/gpu_health.py report --hours 2`), không lách bằng CPU.
   `paintproj.py --cpu` bị từ chối (thoát 4). `FILM_BLENDER_FAKE_NO_GPU=1` giả "không có GPU" (chỉ để test đường từ chối).
+- **Khử nhiễu Cycles: OIDN trên GPU** (#185, chủ lab duyệt 2026-12-01): `scene.py` và `blendscene.py` (`--scene`, cả file
+  `.blend` tự đặt CPU) bật `cycles.denoising_use_gpu` (`DENOISE_ON_GPU`) trước khi áp preset; preset có
+  `cycles.denoising_use_gpu` thì preset thắng. Giá trị thật ghi vào `render.json` (`denoising_use_gpu`). Bench-v2: 2,13 →
+  0,96 s/khung ở 720p (`docs/knowledge/bench-v2.md`).
 - **Việc CPU không giữ khoá**: phần Blender của `mesh-prep` (`meshprep.py`) và `mesh-clean` (`meshclean.py`) chạy ngoài
   khoá GPU; chỉ turntable sau đó lấy khoá. `motion-check`, `auto-rig`, `mesh-regions`, `paintproj.py --mode uv` cũng không
   lấy khoá.
@@ -133,8 +137,23 @@ sau) trên trời xám phẳng, hoặc thêm `--hdri <file>.hdr` làm ánh sáng
 | `beauty.mp4` | xem trên |
 | `render.json` | sha256 spec, phiên bản Blender, engine, thiết bị, look, kích thước, fps, khung, sample, seed, pass, giây/khung |
 
-Pass là dữ liệu thô (không view transform, không đường cong sRGB). Cùng spec + cùng máy → cùng byte (seed và số sample cố
-định; test `test_blender_render` kiểm điều này).
+Pass là dữ liệu thô (không view transform, không đường cong sRGB). Seed và số sample cố định, nhưng **không pass nào
+cũng lặp lại từng byte**. Cùng spec + cùng máy + cùng Blender/driver, đo 2026-12-01 (#181, RTX 5070 Ti, Blender 5.3,
+`tests/test_golden_v1.py --measure`):
+
+| Đầu ra | Hai lần render | So bằng |
+|---|---|---|
+| `depth/`, `mask/` (EEVEE và Cycles), `beauty/` EEVEE, lookbook | cùng byte | sha256 |
+| `beauty/` Cycles (OIDN trên GPU – mặc định từ #185 – hay CPU đều vậy) | khác vài phần trăm pixel, ≤ vài bước 8-bit | SSIM / lưới trung bình khối |
+| `normal/`, `line/` (cả EEVEE) | đôi khi lật vài pixel mép | SSIM / lưới trung bình khối |
+| `beauty.mp4` (bộ mã hoá của Blender) | cùng byte khi các khung beauty cùng byte (không ghi thẻ ngày, #180) | sha256 |
+
+Hệ quả: so render (golden, bench, duyệt lại) dùng SSIM/flicker hoặc `digest` cảnh, không dùng sha256 của PNG Cycles,
+normal, line. `render --resume` không so byte: nó dựa vào sổ `journal.jsonl` (sha256 của spec, cờ, preset) và giữ các khung
+đã xong, nên khung Cycles của lần chạy trước và lần tiếp tục có thể lệch nhau ở mức nhiễu trên (không thấy bằng mắt).
+Cache hay bỏ qua việc theo hash đầu ra chỉ được dựa vào pass cùng byte (depth, mask, beauty EEVEE, mp4 của khung đó);
+cache theo đầu vào (spec, cờ, preset, file `.blend`) thì dùng được cho mọi pass. Test `test_blender_render` kiểm still
+EEVEE hai lần cùng byte và mp4 hai lần cùng byte.
 
 ## `shot3d.json` (version 1)
 

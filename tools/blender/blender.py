@@ -66,6 +66,13 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCENE = os.path.join(HERE, "scene.py")
+BLENDSCENE = os.path.join(HERE, "blendscene.py")   # renders an existing .blend as is (`--scene` without a spec)
+CLI_MODULES = ("motioncli", "fastcli", "scenecli", "creature")   # tools/blender/<name>.py, skipped when missing
+# cli-ext: tools/blender/motioncli.py
+# cli-ext: tools/blender/fastcli.py
+# cli-ext: tools/blender/scenecli.py
+# cli-ext: tools/blender/creature.py
+_CLI = None
 MESHPREP = os.path.join(HERE, "meshprep.py")
 DEMO = os.path.join(HERE, "demo")
 LOOKBOOK_SPEC = os.path.join(DEMO, "lookbook.json")
@@ -114,6 +121,39 @@ class Stopped(BaseException):
 
 
 CLAIM = ".film-claim"          # in an --out folder while a job owns it (from before the GPU wait to the end)
+
+
+class _Host:
+    """blender.py's globals as live attributes (tests patch them): the `bl` handed to the CLI modules."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def _cli_modules():
+    """The CLI modules of CLI_MODULES that exist in this checkout (loaded once)."""
+    global _CLI
+    if _CLI is None:
+        _CLI = []
+        for name in CLI_MODULES:
+            path = os.path.join(HERE, name + ".py")
+            if os.path.isfile(path):
+                sp_ = importlib.util.spec_from_file_location("film_blender_" + name, path)
+                mod = importlib.util.module_from_spec(sp_)
+                sp_.loader.exec_module(mod)
+                _CLI.append(mod)
+    return _CLI
+
+
+def scene_arg(text):
+    """`FILE.blend[#Camera]` -> (absolute .blend path, camera name or None); Refused unless it is an existing .blend."""
+    path, _, cam = str(text).partition("#")
+    if not path.lower().endswith(".blend") or not os.path.isfile(path):
+        raise Refused(f"--scene {text}: not an existing .blend file")
+    return os.path.abspath(path), (cam or None)
 
 
 # ------------------------------------------------------------------ finding Blender
@@ -259,14 +299,24 @@ def blender_or_fail(dry):
     raise Failed(f"Blender not found: {why}")
 
 
-def command(blender, spec_path, out, extra):
+def command(blender, spec_path, out, extra, scene=None):
+    """The Blender command line. scene = `FILE.blend[#Camera]`: open that .blend instead of the factory scene; without
+    a spec blendscene.py renders it as is, with a spec scene.py adds the shot's assets to it (--scene-mode)."""
+    if scene:
+        path, cam = scene_arg(scene)
+        head = [blender, "-b", "--factory-startup", path, "--python-exit-code", "1", "-P"]
+        if not spec_path:
+            return head + [BLENDSCENE, "--", "--out", os.path.abspath(out)] + (["--camera", cam] if cam else []) + extra
+        return head + [SCENE, "--", "--spec", os.path.abspath(spec_path), "--out", os.path.abspath(out),
+                       "--scene-mode"] + (["--scene-camera", cam] if cam else []) + extra
     return [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", SCENE, "--",
             "--spec", os.path.abspath(spec_path), "--out", os.path.abspath(out)] + extra
 
 
-def run_blender(cmd, timeout=None, hook=None):
+def run_blender(cmd, timeout=None, hook=None, on_frame=None, cwd=None):
     """Run Blender, echo its film-blender: lines. -> (returncode, scene built?, tail of the output).
-    hook: a review JobHook told about each `frame F (i/n)` line (it throttles itself)."""
+    hook: a review JobHook told about each `frame F (i/n)` line (it throttles itself); on_frame(frame, i, n) is
+    called for the same lines (fastcli: the segment encoder)."""
     tail, built = [], False
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -281,10 +331,12 @@ def run_blender(cmd, timeout=None, hook=None):
                 msg = line[len("film-blender: "):]
                 built = built or msg.startswith("scene built")
                 print(f"blender: {msg}", flush=True)
-                m = FRAME_LINE.match(msg) if hook else None
-                if m:
+                m = FRAME_LINE.match(msg) if (hook or on_frame) else None
+                if m and hook:
                     i, n = int(m.group(2)), int(m.group(3))
                     hook.update(i / n if n else 0.0, f"frame {m.group(1)} · {i}/{n}")
+                if m and on_frame:
+                    on_frame(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         stop_process(proc)
@@ -318,12 +370,15 @@ def _clear(path):
 
 def gpu_label(a):
     """Short job name for the GPU lock and the review page: never a path or a command line."""
-    what = {"render": lambda: os.path.splitext(os.path.basename(a.spec))[0],
-            "still": lambda: os.path.splitext(os.path.basename(a.spec))[0],
-            "keyframes": lambda: os.path.splitext(os.path.basename(a.spec))[0],
-            "turntable": lambda: asset_label(a.asset),
-            "mesh-prep": lambda: os.path.splitext(os.path.basename(a.glb))[0],
-            "lookbook": lambda: ""}.get(a.cmd, lambda: "")()
+    def stem(p):
+        return os.path.splitext(os.path.basename(str(p).split("#")[0]))[0] if p else ""
+    if a.cmd == "turntable":
+        what = asset_label(a.asset)
+    elif a.cmd == "lookbook":
+        what = ""
+    else:
+        what = next((stem(getattr(a, k)) for k in ("spec", "scene", "glb", "src")
+                     if isinstance(getattr(a, k, None), str) and getattr(a, k)), "")
     agent = (os.environ.get("FILM_AGENT") or "").strip()
     return gpu.clean_label(f"{agent + ': ' if agent else ''}blender {a.cmd} {what}")
 
@@ -347,7 +402,7 @@ def gpu_turn(a, hook=None):
 def render_into(spec_path, out, extra, engine, a, keep=(), hook=None):
     """Render into an (empty) folder with the EEVEE -> Cycles fallback, holding the GPU lock. -> render.json dict."""
     blender = blender_or_fail(a.dry_run)
-    cmd = command(blender, spec_path, out, extra + ["--engine", engine])
+    cmd = command(blender, spec_path, out, extra + ["--engine", engine], scene=getattr(a, "scene", None))
     if a.dry_run:
         print(" ".join(f'"{c}"' if " " in c else c for c in cmd))
         return None
@@ -369,7 +424,7 @@ def _render_locked(blender, spec_path, out, extra, engine, a, keep, hook, cmd):
             if name not in keep and name != CLAIM:
                 p = os.path.join(out, name)
                 shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
-        cmd = command(blender, spec_path, out, extra + ["--engine", "cycles"])
+        cmd = command(blender, spec_path, out, extra + ["--engine", "cycles"], scene=getattr(a, "scene", None))
         rc, built, tail = run_blender(cmd, a.timeout, hook)
     if rc != 0:
         raise Failed(f"Blender exited with {rc}:\n" + "\n".join(tail[-15:]))
@@ -505,9 +560,18 @@ def cmd_find(a):
 
 
 def cmd_check(a):
+    """Blender-free validation of a shot3d.json; --deep and --scene also open Blender in the background (no render):
+    each CLI module's deep_check (pose-only focus/rotation check, .blend inspection) adds its findings."""
+    deep = [m.deep_check for m in _cli_modules() if hasattr(m, "deep_check")]
+    if not a.spec:
+        if not getattr(a, "scene", None):
+            raise Refused("check: give a shot3d.json or --scene FILE.blend")
+        return max([f(a, None, _Host()) for f in deep] or [0])
     shot = load_shot(a.spec)
     print(f"ok {a.spec}: {spec.summary(shot, a.preview)}")
-    return 0
+    if not (getattr(a, "deep", False) or getattr(a, "scene", None)):
+        return 0
+    return max([f(a, shot, _Host()) for f in deep] or [0])
 
 
 def _render_args(a, shot):
@@ -520,11 +584,22 @@ def _render_args(a, shot):
         extra += ["--look", a.look]
     if getattr(a, "samples", None):
         extra += ["--samples", str(a.samples)]
+    for m in _cli_modules():
+        if hasattr(m, "render_args"):
+            extra += m.render_args(a, shot, _Host())
     return extra
 
 
 def cmd_render(a):
+    if not a.spec:
+        mod = next((m for m in _cli_modules() if hasattr(m, "render_scene")), None)
+        if not getattr(a, "scene", None) or mod is None:
+            raise Refused(f"{a.cmd}: give a shot3d.json (rendering a .blend as is needs --scene and tools/blender/fastcli.py)")
+        return mod.render_scene(a, _Host())
     shot = load_shot(a.spec)
+    fast = next((m for m in _cli_modules() if hasattr(m, "render_fast") and m.takes_render(a)), None)
+    if fast:                                # fastcli: --preset / --segment (verified, segmented, upscaled encode)
+        return fast.render_fast(a, shot, _Host())
     W, H, fps, n = spec.timeline(shot, a.preview)
     frames = list(range(1, n + 1))
     extra = _render_args(a, shot)
@@ -567,6 +642,11 @@ def cmd_render(a):
 
 
 def cmd_still(a):
+    if not a.spec:
+        mod = next((m for m in _cli_modules() if hasattr(m, "render_scene")), None)
+        if not getattr(a, "scene", None) or mod is None:
+            raise Refused(f"{a.cmd}: give a shot3d.json (rendering a .blend as is needs --scene and tools/blender/fastcli.py)")
+        return mod.render_scene(a, _Host())
     shot = load_shot(a.spec)
     W, H, fps, n = spec.timeline(shot, a.preview)
     if not 1 <= a.frame <= n:
@@ -1040,11 +1120,17 @@ def main(argv=None):
                        help="publish progress + output to the review server (env FILM_REVIEW_BUILD; tools/review/)")
 
     sp.add_parser("find", help="where Blender is and its version")
-    q = sp.add_parser("check", help="validate a shot3d.json (no Blender)")
-    q.add_argument("spec")
+    q = sp.add_parser("check", help="validate a shot3d.json (no Blender); --deep / --scene open Blender in the background, no render")
+    q.add_argument("spec", nargs="?")
     q.add_argument("--preview", action="store_true")
+    q.add_argument("--deep", action="store_true", help="also build the shot in Blender (no render): focus targets, rotation jumps, .blend assets")
+    q.add_argument("--scene", default=None, metavar="FILE.blend[#Camera]", help="inspect an existing .blend (LOD, tint_rand, mist)")
+    q.add_argument("--strict", action="store_true", help="--deep / --scene: exit 1 on warnings")
+    q.add_argument("--timeout", type=float, default=None, help="kill Blender after S seconds")
     q = sp.add_parser("render", help="PNG sequence + passes + render.json (+ beauty.mp4)")
-    q.add_argument("spec")
+    q.add_argument("spec", nargs="?", help="shot3d.json (optional with --scene)")
+    q.add_argument("--scene", default=None, metavar="FILE.blend[#Camera]",
+                   help="open this .blend (its world, sun, mist, engine): alone it is rendered as is, with a spec the shot's assets are added")
     q.add_argument("--out", required=True)
     q.add_argument("--frames", default=None, help="A:B (1-based, inclusive) or A,B,C")
     q.add_argument("--passes", nargs="+", default=None, help="depth normal line mask | none (default: the spec's)")
@@ -1053,7 +1139,9 @@ def main(argv=None):
     common(q)
     review_arg(q)
     q = sp.add_parser("still", help="one beauty frame as a png")
-    q.add_argument("spec")
+    q.add_argument("spec", nargs="?", help="shot3d.json (optional with --scene)")
+    q.add_argument("--scene", default=None, metavar="FILE.blend[#Camera]",
+                   help="open this .blend (its world, sun, mist, engine): alone it is rendered as is, with a spec the shot's assets are added")
     q.add_argument("--frame", type=int, required=True)
     q.add_argument("--out", required=True)
     q.add_argument("--size", default=None, help="WxH, same vertical field of view")
@@ -1120,10 +1208,17 @@ def main(argv=None):
                    help="silhouette view (front = from +Z in glTF, the concept's view for Hunyuan3D)")
     q.add_argument("--sheet", default=None, help="write a comparison PNG here (must not exist)")
     q.add_argument("--json", default=None, help="write the report here (must not exist)")
+    ext = {}
+    for m in _cli_modules():
+        for name in ("render", "still", "keyframes", "turntable"):
+            if hasattr(m, "render_flags"):
+                m.render_flags(sp.choices[name], name, _Host())
+        if hasattr(m, "add_parsers"):
+            ext.update(m.add_parsers(sp, common, review_arg, _Host()))
     a = p.parse_args(argv)
     fn = {"find": cmd_find, "check": cmd_check, "render": cmd_render, "still": cmd_still, "turntable": cmd_turntable,
           "keyframes": cmd_keyframes, "lookbook": cmd_lookbook, "mesh-prep": cmd_mesh_prep,
-          "mesh-check": cmd_mesh_check}[a.cmd]
+          "mesh-check": cmd_mesh_check, **ext}[a.cmd]
     fired = []
 
     def on_stop(signum, frame):

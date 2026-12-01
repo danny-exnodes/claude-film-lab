@@ -72,7 +72,10 @@ TURNTABLE_VIEWS = {"front": 0.0, "34": 35.0, "side": 90.0, "back": 180.0, "head"
 TURNTABLE_DEFAULTS = {"fill": 0.7, "stills": [], "front": 0.0, "backdrop": "cyc", "head_bone": "head", "lens": 50.0,
                       "studio": False}
 BACKDROPS = ("cyc", "none")
-WORLD_KEYS = {"paper", "ink", "mist", "mist_range", "sun", "hdri", "hdri_strength", "hdri_rot", "sun_strength"}
+WORLD_KEYS = {"paper", "ink", "mist", "mist_range", "sun", "hdri", "hdri_strength", "hdri_rot", "sun_strength",
+              "mist_volume"}
+MIST_RECIPES = ("cheap", "final")          # tools/blender/mist.py RECIPES (issue #110)
+MIST_VOLUME_KEYS = {"recipe", "density", "height", "color", "far"}
 # look `realistic`: preset roles that get a PBR texture set from `materials` (role -> texture id, folder or object)
 MATERIAL_ROLES = ("mountain", "rock", "ground", "water", "trunk", "foliage", "prim")
 MATERIAL_KEYS = {"tex", "scale", "displace"}
@@ -272,6 +275,8 @@ def validate(data, base_dir=None):
             _range(err, "world.hdri_rot", world["hdri_rot"], -360, 360)
         if "sun_strength" in world:
             _range(err, "world.sun_strength", world["sun_strength"], 0, 50)
+        if "mist_volume" in world:
+            _validate_mist_volume(err, world["mist_volume"])
     if "asset_root" in data:
         r = data["asset_root"]
         if not (isinstance(r, str) and r):
@@ -301,6 +306,27 @@ def validate(data, base_dir=None):
         if not (_vec(dr, 2) and 0 < dr[0] < dr[1]):
             err.add("depth_range", "must be [near, far] metres with 0 < near < far")
     return list(err)
+
+
+def _validate_mist_volume(err, mv):
+    """world.mist_volume: "cheap" | "final" | {recipe, density, height, color, far} (a mist box over the camera
+    frustum, built by scene.py with tools/blender/mist.py)."""
+    p = "world.mist_volume"
+    if isinstance(mv, str):
+        if mv not in MIST_RECIPES:
+            err.add(p, f"{mv!r} is not one of {', '.join(MIST_RECIPES)} (or an object)")
+        return
+    if not isinstance(mv, dict):
+        err.add(p, "must be \"cheap\", \"final\" or an object {recipe, density, height, color, far}")
+        return
+    _unknown(err, mv, MIST_VOLUME_KEYS, p)
+    if "recipe" in mv and mv["recipe"] not in MIST_RECIPES:
+        err.add(f"{p}.recipe", f"{mv['recipe']!r} is not one of {', '.join(MIST_RECIPES)}")
+    for k, lo, hi in (("density", 1e-7, 1.0), ("height", 0.1, 1e5), ("far", 10.0, 2e5)):
+        if k in mv:
+            _range(err, f"{p}.{k}", mv[k], lo, hi)
+    if "color" in mv and not (isinstance(mv["color"], str) and HEX_RE.match(mv["color"])):
+        err.add(f"{p}.color", "must be a colour '#rrggbb'")
 
 
 def _validate_turntable(err, tt, ids):

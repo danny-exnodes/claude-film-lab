@@ -151,7 +151,7 @@ def probe(plan, a):
                 r.update(bytes=total, estimate=False)
             elif r["layer"] == "s2":
                 item = choose_s2(client, plan["area"], a)
-                href = item["assets"]["visual"]["href"]
+                href = src.check_asset_href(item["assets"]["visual"]["href"])
                 t = gtiff.Tiff(gtiff.RangeSource(href, client))
                 r.update(bytes=t.bytes_for_window(*window_in(t, r["bbox"], s2_epsg(item, t))), estimate=False,
                          scene=item["id"], cloud=item["properties"].get("eo:cloud_cover"))
@@ -356,7 +356,7 @@ def fetch_layer(layer, a, area, client, raw):
         return nbytes, " ".join(urls), ({"local_file": os.path.basename(local)} if local else {})
     if layer == "s2":
         item = choose_s2(client, area, a)
-        href = item["assets"]["visual"]["href"]
+        href = src.check_asset_href(item["assets"]["visual"]["href"])
         t = gtiff.Tiff(gtiff.RangeSource(href, client))
         epsg = s2_epsg(item, t)
         col0, row0, w, h = window_in(t, bbox, epsg)

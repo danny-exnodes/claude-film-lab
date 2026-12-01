@@ -6,7 +6,7 @@ providers (their terms forbid automated collection and derived content): they ar
 Base URLs are constants overridable by environment variables (the tests point them at a local fake server):
   FILM_GEOREF_DEM_URL, FILM_GEOREF_WORLDCOVER_URL, FILM_GEOREF_STAC_URL, FILM_GEOREF_OVERPASS_URL
 """
-import math, os
+import math, os, urllib.parse
 
 from geo.proj import m_per_deg
 
@@ -51,6 +51,25 @@ def base(name):
            "osm": "FILM_GEOREF_OVERPASS_URL"}[name]
     default = {"dem": DEM_URL, "worldcover": WORLDCOVER_URL, "stac": STAC_URL, "osm": OVERPASS_URL}[name]
     return os.environ.get(env, "").strip().rstrip("/") or default
+
+
+S2_ASSET_ORIGINS = ("https://sentinel-cogs.s3.us-west-2.amazonaws.com",)    # where earth-search's COGs live
+
+
+def _origin(url):
+    u = urllib.parse.urlsplit(str(url))
+    return f"{u.scheme.lower()}://{(u.netloc or '').lower()}"
+
+
+def check_asset_href(href):
+    """A STAC asset href (it comes from a remote JSON answer) before any byte is fetched: only the known COG origin
+    (https), or the origin of the configured STAC base (FILM_GEOREF_STAC_URL, a local fake server in the tests).
+    Anything else (another host, http, file:, a private address) raises ValueError: no SSRF, no local file read."""
+    origin = _origin(href)
+    allowed = set(S2_ASSET_ORIGINS) | {_origin(base("stac"))}
+    if origin not in allowed or not urllib.parse.urlsplit(str(href)).path:
+        raise ValueError(f"STAC asset href {str(href)[:120]!r} is not on an allowed host ({', '.join(sorted(allowed))})")
+    return href
 
 
 def bbox_of(lat, lon, size_m):

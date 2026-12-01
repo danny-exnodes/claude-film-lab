@@ -608,5 +608,37 @@ class TestHygiene(unittest.TestCase):
         self.assertIn('r["layer"] == "osm"', body)
 
 
+class TestUntrustedInput(unittest.TestCase):
+    """Security review 2026-11-30 (#104): STAC hrefs and TIFF headers come from remote hosts."""
+
+    def test_asset_href_allowlist(self):
+        from geo import sources
+        ok = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/48/Q/WH/2024/1/x/TCI.tif"
+        self.assertEqual(sources.check_asset_href(ok), ok)
+        for bad in ("http://sentinel-cogs.s3.us-west-2.amazonaws.com/x.tif", "file:///etc/passwd",
+                    "https://169.254.169.254/latest/meta-data", "https://evil.example/x.tif", "http://127.0.0.1:8790/x"):
+            with self.assertRaises(ValueError, msg=bad):
+                sources.check_asset_href(bad)
+        with mock.patch.dict(os.environ, {"FILM_GEOREF_STAC_URL": "http://127.0.0.1:5555/stac"}):
+            sources.check_asset_href("http://127.0.0.1:5555/s2/visual.tif")      # the configured (test) host
+
+    def test_deflate_and_lzw_are_bounded(self):
+        import zlib
+        from geo import tiff
+        bomb = zlib.compress(bytes(8 << 20))
+        t = tiff.Tiff.__new__(tiff.Tiff)
+        t.compression, t.bits, t.tw, t.spp, t.predictor = 8, 8, 16, 1, 1
+        t.dtype = np.dtype("u1")
+        t.src = type("S", (), {"name": "bomb"})()
+        self.assertEqual(t._decode(bomb, 4).shape, (4, 16, 1))
+        codes = [256, 0] + list(range(258, 500))          # each code = the next table entry: output grows ~n^2/2
+        bits = "".join(format(c, "09b") for c in codes)
+        bits += "0" * (-len(bits) % 8)
+        stream = int(bits, 2).to_bytes(len(bits) // 8, "big")
+        self.assertGreater(len(tiff.lzw_decode(stream, 10 ** 7)), 20000)
+        self.assertEqual(len(tiff.lzw_decode(stream, 100)), 100)
+
+
+
 if __name__ == "__main__":
     unittest.main()

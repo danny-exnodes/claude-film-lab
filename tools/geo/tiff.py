@@ -20,6 +20,10 @@ DTYPES = {(8, 1): "u1", (16, 1): "u2", (16, 2): "i2", (32, 1): "u4", (32, 2): "i
           (8, 2): "i1"}
 
 
+MAX_CHUNK = 64 << 20       # bytes: one decoded tile/strip, and one compressed chunk read (untrusted headers)
+MAX_SIDE = 1 << 20         # pixels: image width/height a header may claim
+
+
 class TiffError(Exception):
     """A file this reader cannot read (with the reason)."""
 
@@ -54,8 +58,8 @@ class RangeSource:
         return data
 
 
-def lzw_decode(data):
-    """TIFF LZW (MSB-first codes, 9-12 bits, ClearCode 256, EOI 257, early change)."""
+def lzw_decode(data, limit=MAX_CHUNK):
+    """TIFF LZW (MSB-first codes, 9-12 bits, ClearCode 256, EOI 257, early change); output capped at `limit` bytes."""
     out = bytearray()
     table = [bytes([i]) for i in range(256)] + [b"", b""]
     bits, pos, prev = 9, 0, None
@@ -85,6 +89,8 @@ def lzw_decode(data):
             raise TiffError("LZW: code out of range (damaged data)")
         out += entry
         prev = entry
+        if len(out) >= limit:                  # damaged or hostile data: never decode more than one chunk needs
+            return bytes(out[:limit])
         if len(table) >= (1 << bits) - 1 and bits < 12:
             bits += 1
     return bytes(out)
@@ -144,6 +150,11 @@ class Tiff:
             self.offsets, self.counts = t[273], t[279]
         else:
             raise TiffError(f"{src.name}: neither tiles nor strips")
+        if not (0 < self.width <= MAX_SIDE and 0 < self.height <= MAX_SIDE and 0 < self.tw <= MAX_SIDE
+                and 0 < self.th <= MAX_SIDE):
+            raise TiffError(f"{src.name}: image {self.width}x{self.height} / chunk {self.tw}x{self.th} out of range")
+        if self.tw * self.th * self.spp * max(self.bits // 8, 1) > MAX_CHUNK:
+            raise TiffError(f"{src.name}: one tile/strip would decode to more than {MAX_CHUNK >> 20} MiB")
         self.tiles_across = -(-self.width // self.tw)
         self.tiles_down = -(-self.height // self.th)
         nod = t.get(42113)
@@ -239,15 +250,15 @@ class Tiff:
         return sum(int(self.counts[k]) for k in self.chunks_for_window(col0, row0, w, h))
 
     def _decode(self, raw, rows):
+        bps = self.bits // 8
+        need = rows * self.tw * self.spp * bps
         if self.compression in (8, 32946):
             try:
-                raw = zlib.decompress(raw)
+                raw = zlib.decompressobj().decompress(raw, need)       # bounded: no decompression bomb
             except zlib.error as e:
                 raise TiffError(f"{self.src.name}: deflate error ({e})")
         elif self.compression == 5:
-            raw = lzw_decode(raw)
-        bps = self.bits // 8
-        need = rows * self.tw * self.spp * bps
+            raw = lzw_decode(raw, need)
         if len(raw) < need:
             raw = raw + b"\0" * (need - len(raw))
         buf = np.frombuffer(raw[:need], np.uint8).reshape(rows, self.tw * self.spp * bps)
@@ -274,6 +285,8 @@ class Tiff:
             tr, tc = divmod(k, self.tiles_across)
             ra, ca = tr * self.th, tc * self.tw
             rows = self.th if 322 in self.tags else min(self.th, self.height - ra)
+            if not 0 <= int(self.counts[k]) <= MAX_CHUNK:
+                raise TiffError(f"{self.src.name}: chunk {k} claims {int(self.counts[k])} bytes (> {MAX_CHUNK >> 20} MiB)")
             raw = self.src.read(int(self.offsets[k]), int(self.counts[k]))
             a = self._decode(raw, rows)
             rr0, rr1 = max(row0, ra), min(row0 + h, ra + rows, self.height)

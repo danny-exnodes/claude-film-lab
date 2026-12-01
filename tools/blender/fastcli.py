@@ -241,6 +241,12 @@ class Job:
             if enc:
                 enc.stop()
             raise bl.Failed(f"Blender finished but wrote no readable {info_path}")
+        try:                                            # #115: a Cycles render must name a GPU device
+            bl.check_device(info, self.label)
+        except bl.Failed:
+            if enc:
+                enc.stop()
+            raise
         info["mp4"] = self.encode(info, out, vf, enc)
         info["output_size"] = list(self.spec_size) if (self.upscale and info["mp4"]) else info.get("size")
         info["upscale"] = vf if (self.upscale and info["mp4"]) else None
@@ -444,7 +450,7 @@ def _still_scene(a, bl, extra):
         if rc != 0:
             raise bl.Failed(f"Blender exited with {rc}:\n" + "\n".join(tail[-15:]))
         with open(os.path.join(work, "render.json"), encoding="utf-8") as f:
-            info = json.load(f)
+            info = bl.check_device(json.load(f), "still")      # #115: Cycles on the GPU only
         bl.move_new(os.path.join(work, "beauty", f"{a.frame:04d}.png"), a.out)
         side = os.path.splitext(a.out)[0] + ".render.json"
         if not os.path.exists(side):
@@ -591,7 +597,7 @@ def _bench_run(a, bl, bm, presets, frames, spread, run, total, size, spec_path, 
             if rc != 0:
                 raise bl.Failed(f"Blender exited with {rc} (preset {nm}):\n" + "\n".join(tail[-15:]))
             with open(os.path.join(d, "render.json"), encoding="utf-8") as f:
-                info = json.load(f)
+                info = bl.check_device(json.load(f), f"bench {nm}")   # #115: Cycles on the GPU only
             times = dict(zip(frames, info.get("seconds_per_frame") or []))
             spf = fr.steady([times[f] for f in frames if f in times])
             rows[nm] = {"seconds_per_frame": spf, "minutes": fr.project_minutes(spf, total) if spf else None,

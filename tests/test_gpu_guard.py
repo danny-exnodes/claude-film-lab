@@ -115,7 +115,7 @@ class TestBlenderPreflight(FakeBlenderCase):
 
     def setUp(self):
         super().setUp()
-        for k in ("FILM_BLENDER_DEVICE", "FILM_BLENDER_FAKE_NO_GPU"):
+        for k in ("FILM_BLENDER_DEVICE", "FILM_BLENDER_FAKE_NO_GPU", "FAKE_BLENDER_DEVICE"):
             os.environ.pop(k, None)
         os.environ["FILM_GPU_FAKE_LIST"] = "Fake RTX"
         p = mock.patch.object(bl, "_GPUS_SEEN", None)
@@ -155,6 +155,24 @@ class TestBlenderPreflight(FakeBlenderCase):
             os.environ["FILM_BLENDER_DEVICE"] = dev
             code, out, err = self.run_cli("render", self.spec_path, "--out", self.tmp / name)
             self.assertEqual(code, 0, err)
+
+    def test_a_cpu_render_json_is_not_accepted(self):
+        """After the render: a Cycles render.json naming the CPU (an old or broken script) fails the job (exit 1)."""
+        os.environ["FAKE_BLENDER_DEVICE"] = "CPU"
+        code, out, err = self.run_cli("render", self.spec_path, "--out", self.tmp / "r", "--engine", "cycles")
+        self.assertEqual(code, 1, err)
+        self.assertIn("not on the GPU (OptiX/CUDA, #115)", err)
+        os.environ["FAKE_BLENDER_DEVICE"] = "CPU"                  # EEVEE names no Cycles device: accepted
+        code, out, err = self.run_cli("render", self.spec_path, "--out", self.tmp / "e", "--engine", "eevee")
+        self.assertEqual(code, 0, err)
+
+    def test_check_device(self):
+        for dev in ("OPTIX: NVIDIA GeForce RTX 5070 Ti", "CUDA: x"):
+            self.assertEqual(bl.check_device({"engine": "CYCLES", "device": dev})["device"], dev)
+        for dev in ("CPU", "", None, "fake", "GPU", "OPTIXX"):
+            with self.assertRaises(bl.Failed, msg=dev):
+                bl.check_device({"engine": "CYCLES", "device": dev})
+        bl.check_device({"engine": "BLENDER_EEVEE", "device": "GPU (EEVEE)"})
 
     def test_nvidia_smi_missing_leaves_it_to_blender(self):
         os.environ.pop("FILM_GPU_FAKE_LIST")

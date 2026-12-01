@@ -429,6 +429,18 @@ def gpu_preflight():
     return kind
 
 
+GPU_DEVICE = re.compile(r"^(OPTIX|CUDA)\b")
+
+
+def check_device(info, where="render"):
+    """#115, after the render: a Cycles render.json must name a GPU device ("OPTIX: ...", "CUDA: ..."). Anything else
+    (CPU, empty, an old script) -> Failed, so a CPU render is never taken for a good one."""
+    if str(info.get("engine") or "") == "CYCLES" and not GPU_DEVICE.match(str(info.get("device") or "")):
+        raise Failed(f"{where}: Cycles rendered on {info.get('device')!r}, not on the GPU (OptiX/CUDA, #115); "
+                     "the frames are kept but not accepted: find out why the GPU was not used")
+    return info
+
+
 @contextlib.contextmanager
 def gpu_turn(a, hook=None):
     """Hold the lab's GPU lock (tools/gpu_run.py) for a Blender run; Refused (exit 2, nothing rendered) when it stays
@@ -482,6 +494,7 @@ def _render_locked(blender, spec_path, out, extra, engine, a, keep, hook, cmd):
             info = json.load(f)
     except (OSError, ValueError):
         raise Failed(f"Blender finished but wrote no readable {info_path}")
+    check_device(info)
     if fallback:
         info["fallback"] = fallback
         write_json(info_path, info)

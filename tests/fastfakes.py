@@ -126,7 +126,8 @@ if "mp4" in opt:
     open(opt["mp4"], "w").write(f"frames={len(frames)}\n")
     mp4 = {"file": "beauty.mp4", "encoder": "blender"}
 info = {"tool": "fake " + script, "engine": {"cycles": "CYCLES", "eevee": "BLENDER_EEVEE"}.get(engine, "BLENDER_WORKBENCH"),
-        "device": "fake", "size": [W, H], "spec_size": list(spec_size), "fps": fps, "frames": frames,
+        "device": os.environ.get("FAKE_BLENDER_DEVICE") or ("OPTIX: fake" if engine == "cycles" else "fake"),
+        "size": [W, H], "spec_size": list(spec_size), "fps": fps, "frames": frames,
         "seconds_per_frame": [spf * 3] + [spf] * (len(frames) - 1), "mean_seconds_per_frame": spf, "blender": "5.3.0",
         "passes": passes, "mp4": mp4, "preset": preset["name"] if preset else None, "render_size": [W, H],
         "preset_skipped": [], "lod": {"mode": opt.get("lod-mode", "auto")}, "mist": opt.get("mist"),

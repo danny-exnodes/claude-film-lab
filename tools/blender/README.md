@@ -36,6 +36,8 @@ normal, line, mask) + `render.json`. **Miễn phí, local**: không API, không 
      liệt kê GPU nào (driver chết) → mã 2, chưa render, không vé hàng đợi (máy không có `nvidia-smi`: để Blender kiểm);
   2. trong Blender, trước khi dựng cảnh: không có backend/GPU loại đó → in `film-blender: no GPU: …`, thoát 4;
      `blender.py` đổi thành mã 2 ("Blender found no GPU …"), không chạy lại bằng engine khác.
+  3. sau render: `render.json` của Cycles phải ghi `device` OPTIX/CUDA (hàm `check_device()` của `blender.py`, cả `fastcli`:
+     render nhanh, still, bench), không thì mã 1 (khung giữ lại nhưng không nhận).
   Lỗi GPU/driver: tìm nguyên nhân (`nvidia-smi`, `python tools/gpu_health.py report --hours 2`), không lách bằng CPU.
   `paintproj.py --cpu` bị từ chối (thoát 4). `FILM_BLENDER_FAKE_NO_GPU=1` giả "không có GPU" (chỉ để test đường từ chối).
 - **Việc CPU không giữ khoá**: phần Blender của `mesh-prep` (`meshprep.py`) và `mesh-clean` (`meshclean.py`) chạy ngoài

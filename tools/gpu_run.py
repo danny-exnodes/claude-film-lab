@@ -840,11 +840,18 @@ def resolve_command(cmd, *, nt=None, which=shutil.which, isfile=os.path.isfile, 
     return [found] + cmd[1:]
 
 
-def blender_guard(cmd, env=None):
+def blender_guard(cmd, env=None, guard_exists=None, say=None):
     """cmd with `-P tools/blender/pathguard.py` after `-b`/`--background` (and after a .blend right behind it), for a
-    background Blender; unchanged when it is not background, already guarded or FILM_BLENDER_GUARD=0."""
+    background Blender; unchanged when it is not background, already guarded or FILM_BLENDER_GUARD=0. When the guard
+    script is missing in this checkout (#99: not written yet) nothing is injected (a missing -P file would make
+    Blender print an error, then exit 1 or run on unguarded) and `say` gets a warning."""
     env = os.environ if env is None else env
     if (env.get("FILM_BLENDER_GUARD") or "1").strip().lower() in ("0", "off", "no", "false"):
+        return list(cmd)
+    if not (os.path.isfile(PATHGUARD) if guard_exists is None else guard_exists):
+        if say and any(t in ("-b", "--background") for t in cmd[1:]):
+            say("gpu_run: WARNING: tools/blender/pathguard.py is missing (#99): this Blender runs without the output "
+                "guard; give absolute output paths on D:")
         return list(cmd)
     cmd = list(cmd)
     head = cmd[:cmd.index("--")] if "--" in cmd else cmd
@@ -888,7 +895,7 @@ def plan_command(cmd, cwd=None, *, nt=None, which=shutil.which, isfile=os.path.i
         if cwd is None and on_sys:
             cwd = ps.blender_cwd()
         if nt:                          # POSIX renders to /tmp are legitimate: the guard is for the Windows lab PC
-            cmd = blender_guard(cmd, env)
+            cmd = blender_guard(cmd, env, say=say)
     elif on_sys and rel:
         say(f"gpu_run: WARNING: relative paths {', '.join(rel)} while the current folder {run_cwd} is on the system "
             f"drive {sd}: outputs may land on C:; prefer absolute paths on D: or --cwd")

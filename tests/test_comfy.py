@@ -941,7 +941,8 @@ class TestOtherCommands(ComfyCase):
         self.assertEqual(f.calls, [("POST", "/free")])
         self.assertEqual(f.frees, [{"unload_models": True, "free_memory": True}])
         self.assertIn("unload its models", out)
-        self.assertFalse(os.path.exists(os.environ["FILM_GPU_LOCK"]), "no GPU lock taken")
+        # #91: /free takes the GPU lock without waiting (it is refused while another job holds it) and gives it back
+        self.assertFalse((self.tmp / "gpu" / "gpu.owner").exists(), "the GPU lock is given back")
 
     def test_interrupt_goes_on_when_the_server_drops(self):
         f = self.server()
@@ -994,7 +995,8 @@ class TestOtherCommands(ComfyCase):
         for part in ("--listen 127.0.0.1 --port 9", "--disable-auto-launch", "--offline",
                      f"--extra-model-paths-config {yml}", f"--input-directory {work / 'input'}",
                      f"--output-directory {work / 'output'}", f"--temp-directory {work / 'temp'}",
-                     f"--user-directory {work / 'user'}", f"log: {work / 'server.log'}"):
+                     f"--user-directory {work / 'user'}", "log: " + str(work / "server-"),
+                     time.strftime("%Y-%m-%d") + ".log"):
             self.assertIn(part, out)
         self.assertNotIn(f"--input-directory {self.tmp / 'input'}", out)
         self.assertFalse(work.exists(), "a dry run creates nothing")
@@ -1025,7 +1027,11 @@ class TestOtherCommands(ComfyCase):
         finally:
             os.kill(pid, 15)
         work = self.tmp / "comfy-work"
-        self.assertTrue((work / "server.log").exists())
+        logs = list(work.glob("server-*.log"))              # #91: one dated log per day, server.json beside it
+        self.assertEqual(len(logs), 1, logs)
+        srv = json.loads((work / "server.json").read_text(encoding="utf-8"))
+        self.assertEqual((srv["pid"], srv["log"], srv["by"]), (pid, str(logs[0]), "film-animator"))
+        self.assertEqual(srv["url"], f"http://127.0.0.1:{port}")
         self.assertTrue(all((work / k).is_dir() for k in ("input", "output", "temp", "user")))
 
 

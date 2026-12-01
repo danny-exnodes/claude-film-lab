@@ -238,8 +238,323 @@ class TestStop(GpuCase):
         self.assertEqual(self.cli("status").stdout.strip(), "free")
 
 
+
+class QueueCase(GpuCase):
+    """FIFO tickets (#90): real waiter processes on a temporary lock while the test process holds the GPU."""
+
+    def tickets(self):
+        q = Path(gr.queue_dir())
+        return sorted(q.glob("*.ticket")) if q.is_dir() else []
+
+    def wait_tickets(self, n, timeout=30):
+        deadline = time.monotonic() + timeout
+        while len(self.tickets()) < n:
+            self.assertLess(time.monotonic(), deadline, f"{n} tickets never appeared: {self.tickets()}")
+            time.sleep(0.02)
+
+    def waiter(self, n, log, *opts, env=None):
+        job = ("import sys, time; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n'); time.sleep(0.2)")
+        p = subprocess.Popen([sys.executable, CLI, "--label", f"w{n}", *opts, "--", sys.executable, "-c", job,
+                              str(log), str(n)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env=env or self.child_env())
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.communicate()))
+        return p
+
+
+class TestQueue(QueueCase):
+    def test_waiters_get_the_gpu_in_arrival_order(self):
+        log = self.tmp / "order.log"
+        procs = []
+        with gr.gpu_lock("blender render s21"):
+            for n in (1, 2, 3):
+                procs.append(self.waiter(n, log))
+                self.wait_tickets(n)            # the next one starts only once this one waits in the queue
+            time.sleep(0.3)
+            r = self.cli("status")
+        outs = [p.communicate(timeout=60) for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0, 0, 0], outs)
+        self.assertEqual(log.read_text().split(), ["1", "2", "3"])
+        self.assertEqual(self.tickets(), [], "every ticket is removed once its job got the GPU")
+        lines = r.stdout.splitlines()
+        self.assertRegex(lines[0], r"^blender render s21 · pid \d+ · since \S+Z$", r.stdout)   # unchanged first line
+        self.assertEqual(lines[1], "queue (3):")
+        for n, line in enumerate(lines[2:], 1):
+            self.assertRegex(line, rf"^  {n}\. w{n} · pid \d+ · waiting \d+ s$")
+        self.assertRegex(outs[2][1], r"waiting for the GPU \(held by: blender render s21 · pid \d+ · since \S+; "
+                                     r"place 3 of 3\)")
+
+    def test_a_killed_waiter_leaves_the_queue(self):
+        log = self.tmp / "order.log"
+        with gr.gpu_lock("holder"):
+            dead = self.waiter(1, log)
+            self.wait_tickets(1)
+            live = self.waiter(2, log)
+            self.wait_tickets(2)
+            dead.kill()                                      # SIGKILL / TerminateProcess: no cleanup runs
+            dead.wait()
+            time.sleep(gr.TICKET_GRACE + 0.2)
+            out = self.cli("status").stdout
+            self.assertIn("queue (1):", out)
+            self.assertIn("1. w2 ", out)
+            self.assertEqual(len(self.tickets()), 1, "status removed the dead ticket")
+        live.communicate(timeout=60)
+        self.assertEqual(live.returncode, 0)
+        self.assertEqual(log.read_text().split(), ["2"])
+
+    def test_high_priority_goes_first_but_not_past_an_aged_ticket(self):
+        for cap, pause, want in (("1200", 0.0, ["2", "1"]), ("0.5", 1.0, ["1", "2"])):
+            with self.subTest(cap=cap):
+                log = self.tmp / f"prio-{cap}.log"
+                env = self.child_env(FILM_GPU_PRIORITY_CAP=cap)
+                with gr.gpu_lock("holder"):
+                    normal = self.waiter(1, log, env=env)
+                    self.wait_tickets(1)
+                    time.sleep(pause)
+                    high = self.waiter(2, log, "--priority", "high", env=env)
+                    self.wait_tickets(2)
+                    if cap == "1200":
+                        data = json.loads(self.cli("status", "--json", env=env).stdout)
+                        self.assertEqual([(t["label"], t["priority"]) for t in data["queue"]],
+                                         [("w2", "high"), ("w1", "normal")])
+                for p in (normal, high):
+                    p.communicate(timeout=60)
+                self.assertEqual(log.read_text().split(), want)
+
+    def test_status_json_and_wait_with_a_queue(self):
+        self.assertEqual(json.loads(self.cli("status", "--json").stdout), {"holder": None, "free": True, "queue": [], "slot2": None})
+        log = self.tmp / "order.log"
+        with gr.gpu_lock("comfy run h3-i2v", eta=2700) as owner:
+            self.assertEqual(owner["eta"], 2700.0)
+            w = self.waiter(1, log)
+            self.wait_tickets(1)
+            data = json.loads(self.cli("status", "--json").stdout)
+            self.assertFalse(data["free"])
+            self.assertEqual(data["holder"]["label"], "comfy run h3-i2v")
+            self.assertEqual(data["holder"]["eta"], 2700.0)
+            self.assertEqual(len(data["queue"]), 1)
+            self.assertEqual(set(data["queue"][0]), {"label", "pid", "since", "waited_s", "priority", "light"})
+            self.assertIn("estimate: ~45 min", self.cli("status").stdout)
+            marker = self.tmp / "ran"
+            r = self.cli("--label", "late", "--wait", "0.5", "--", *self.py(f"open({str(marker)!r}, 'w')"))
+            self.assertEqual(r.returncode, gr.BUSY_EXIT, r.stderr)
+            self.assertIn("place 2 of 2", r.stderr)
+            self.assertFalse(marker.exists())
+            self.assertEqual(len(self.tickets()), 1, "the late job's ticket is gone, w1 still waits")
+        w.communicate(timeout=60)
+        self.assertEqual(self.tickets(), [])
+        self.assertEqual(self.cli("status", "--bogus").returncode, 2)
+
+    def test_in_process_queue_order_and_cleanup(self):
+        self.assertEqual(gr.queue_list(), [])
+        t = gr.Ticket(gr.lock_path(), "C:\\path\\job; rm", "high")
+        try:
+            q = gr.queue_list()
+            self.assertEqual(len(q), 1)
+            self.assertEqual(q[0]["priority"], "high")
+            self.assertRegex(q[0]["label"], r"^[A-Za-z0-9 _.:/-]+$")
+            # another file name in the folder is ignored; a dead ticket (nobody holds its byte) is removed
+            Path(gr.queue_dir(), "notes.txt").write_text("x")
+            dead = Path(gr.queue_dir(), f"{time.time_ns() - 10**10:020d}-1-abcdef.ticket")
+            dead.write_text(json.dumps({"label": "dead"}))
+            self.assertEqual([x["label"] for x in gr.queue_list()], [q[0]["label"]])
+            self.assertFalse(dead.exists())
+        finally:
+            t.close()
+        self.assertEqual(gr.queue_list(), [])
+
+    def test_bridge_shaped_calls(self):
+        """D:/Projects/Danny/.gpu_run.py loads this module by path and calls exactly these."""
+        self.assertFalse(gr.held_by_parent())
+        out = self.tmp / "bridge"
+        code = gr.main(["--label", "bridge job", "--", *self.py(f"open({str(out)!r}, 'w').write('ok')")])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.read_text(), "ok")
+
+    def test_pid_file_while_it_runs(self):
+        pid_file = self.tmp / "pids" / "job.pid"
+        r = self.cli("--pid-file", str(pid_file), "--", *self.py(
+            f"import os; print(open({str(pid_file)!r}).read().strip(), os.getppid())"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got, parent = r.stdout.split()
+        self.assertEqual(got, parent)
+        self.assertFalse(pid_file.exists(), "removed at the end")
+        r = self.cli("--pid-file", str(pid_file), "--", *self.py("import sys; sys.exit(3)"))
+        self.assertEqual(r.returncode, 3)
+        self.assertFalse(pid_file.exists())
+
+    def test_new_options_parse(self):
+        self.assertEqual(self.cli("--priority", "urgent", "--", "x").returncode, 2)
+        self.assertEqual(self.cli("--cwd", str(self.tmp / "nowhere"), "--", "x").returncode, 2)
+        self.assertEqual(self.cli("--pid-file").returncode, 2)
+        r = self.cli("--cwd", str(self.tmp), "--priority=high", "--", *self.py("import os; print(os.getcwd())"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.path.realpath(r.stdout.strip()), os.path.realpath(str(self.tmp)))
+
+
+class TestResolve(unittest.TestCase):
+    """#107: on Windows `bash x.sh` from a Windows Python starts WSL's System32\\bash.exe, which cannot see D:/."""
+    GIT = r"C:\Program Files\Git\cmd\git.exe"
+    BASH = r"C:\Program Files\Git\bin\bash.exe"
+
+    def resolve(self, cmd, files=(), which=None, env=None):
+        said = []
+        norm = lambda p: os.path.normpath(p.replace("\\", "/")).lower()
+        have = {norm(f) for f in files}
+        which = which or {"git": self.GIT, "bash": r"C:\Windows\System32\bash.exe"}
+        out = gr.resolve_command(cmd, nt=True, which=lambda n: which.get(n), isfile=lambda p: norm(p) in have,
+                                 env=env or {}, say=said.append)
+        return out, said
+
+    def test_bare_bash_and_sh_become_git_bash(self):
+        for exe in ("bash", "bash.exe", "sh", "BASH"):
+            with self.subTest(exe=exe):
+                out, said = self.resolve([exe, "x.sh", "a"], files=[self.BASH])
+                self.assertEqual(out[1:], ["x.sh", "a"])
+                self.assertEqual(out[0].lower(), self.BASH.lower())
+                self.assertIn("Git Bash; WSL bash cannot see D:/", said[0])
+
+    def test_film_git_bash_wins(self):
+        mine = r"D:\tools\Git\bin\bash.exe"
+        out, _ = self.resolve(["bash", "x.sh"], files=[self.BASH, mine], env={"FILM_GIT_BASH": mine})
+        self.assertEqual(out[0], mine)
+
+    def test_wsl_is_refused(self):
+        for cmd in ([r"C:\Windows\System32\bash.exe", "x.sh"], ["C:/Windows/system32/bash.exe", "x.sh"],
+                    ["wsl.exe", "bash", "x.sh"], ["wsl", "-e", "x"],
+                    [r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe"]):
+            with self.subTest(cmd=cmd), self.assertRaises(gr.Refused) as cm:
+                self.resolve(cmd, files=[self.BASH])
+            self.assertIn("Program Files/Git/bin/bash.exe", str(cm.exception))
+        with self.assertRaises(gr.Refused):                  # bare bash, no Git Bash anywhere: only WSL's
+            self.resolve(["bash", "x.sh"], which={"bash": r"C:\Windows\System32\bash.exe"})
+
+    def test_other_commands_and_posix_unchanged(self):
+        self.assertEqual(self.resolve(["python", "x.py"], files=[self.BASH])[0], ["python", "x.py"])
+        self.assertEqual(self.resolve([self.BASH, "x.sh"])[0], [self.BASH, "x.sh"])
+        self.assertEqual(gr.resolve_command(["bash", "x.sh"], nt=False), ["bash", "x.sh"])
+        # no Git Bash but a non-WSL bash on PATH (MSYS2): used as found
+        out, _ = self.resolve(["bash", "x.sh"], which={"bash": r"C:\msys64\usr\bin\bash.exe"})
+        self.assertEqual(out[0], r"C:\msys64\usr\bin\bash.exe")
+
+
+class TestBlenderPlan(helpers.TmpDirCase, unittest.TestCase):
+    """#99: a Blender child never writes to the root of C: through relative paths."""
+    ps = helpers.load("pathsafe.py", "film_pathsafe_gpu")
+    BL = r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
+
+    def setUp(self):
+        super().setUp()
+        self.cwd_dir = str(self.tmp / "blcwd")
+        p = mock.patch.dict(os.environ, {"FILM_BLENDER_CWD": self.cwd_dir})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def plan(self, cmd, cwd=None, here=r"C:\Users\ADMIN", env=None):
+        said = []
+        out = gr.plan_command(cmd, cwd, nt=True, getcwd=lambda: here, sysdrive="C:", ps=self.ps, env=env or {},
+                              which=lambda n: None, isfile=lambda p: False, say=said.append)
+        return out, said
+
+    def test_relative_args_from_c_are_refused(self):
+        for cmd in ([self.BL, "-b", "scene.blend", "-P", r"D:\lab\x.py"], [self.BL, "-b", "-P", "tmp/run.py"],
+                    ["blender", "-b", "-o", r"\out\frame_####"]):
+            with self.subTest(cmd=cmd), self.assertRaises(gr.Refused) as cm:
+                self.plan(cmd)
+            self.assertIn("absolute paths on D:", str(cm.exception))
+        with self.assertRaises(gr.Refused):                  # --cwd on C: does not help
+            self.plan([self.BL, "-b", "scene.blend"], cwd=r"C:\Temp")
+
+    def test_absolute_args_from_c_run_in_the_blender_cwd_with_the_guard(self):
+        (cmd, cwd), _ = self.plan([self.BL, "-b", r"D:\lab\s.blend", "-P", r"D:\lab\x.py", "--", "--out", r"D:\o"])
+        self.assertEqual(cwd, self.cwd_dir)
+        self.assertEqual(cmd, [self.BL, "-b", r"D:\lab\s.blend", "-P", gr.PATHGUARD, "-P", r"D:\lab\x.py", "--",
+                               "--out", r"D:\o"])
+        (cmd, _), _ = self.plan([self.BL, "--background", "--factory-startup", "-P", r"D:\x.py"])
+        self.assertEqual(cmd[:4], [self.BL, "--background", "-P", gr.PATHGUARD])
+        (cmd, _), _ = self.plan([self.BL, r"D:\gui.blend"])                 # not background: no guard
+        self.assertNotIn(gr.PATHGUARD, cmd)
+        (cmd, _), _ = self.plan([self.BL, "-b", "-P", r"D:\x.py"], env={"FILM_BLENDER_GUARD": "0"})
+        self.assertNotIn(gr.PATHGUARD, cmd)
+        (cmd, _), _ = self.plan([self.BL, "-b", "-P", r"D:\x.py", "--", "-b"])    # a script's own -b is not Blender's
+        self.assertEqual(cmd.count(gr.PATHGUARD), 1)
+        self.assertEqual(cmd.index(gr.PATHGUARD), 3)
+
+    def test_cwd_on_d_is_honoured_and_relative_args_allowed_there(self):
+        (cmd, cwd), _ = self.plan([self.BL, "-b", "scene.blend"], cwd=r"D:\lab\work")
+        self.assertEqual(cwd, r"D:\lab\work")
+        (cmd, cwd), _ = self.plan([self.BL, "-b", "scene.blend"], here=r"D:\lab")
+        self.assertIsNone(cwd, "from D: Blender runs where it was started")
+
+    def test_other_commands_only_warn(self):
+        (cmd, cwd), said = self.plan(["python", "tools/x.py", "--out", "renders/a.png"])
+        self.assertEqual((cmd, cwd), (["python", "tools/x.py", "--out", "renders/a.png"], None))
+        self.assertIn("WARNING: relative paths tools/x.py, renders/a.png", said[0])
+        _, said = self.plan(["python", r"D:\x.py"])
+        self.assertEqual(said, [])
+
+    def test_main_refuses_before_any_ticket_or_lock(self):
+        lock = self.tmp / "gpu" / "gpu.lock"
+        real = gr.plan_command
+        with mock.patch.dict(os.environ, {"FILM_GPU_LOCK": str(lock)}), \
+                mock.patch.object(gr, "plan_command", lambda cmd, cwd=None: real(
+                    cmd, cwd, nt=True, getcwd=lambda: r"C:\Users\x", sysdrive="C:", ps=self.ps, env={},
+                    which=lambda n: None, isfile=lambda p: False)):
+            for cmd in ([r"C:\Windows\System32\bash.exe", "x.sh"], [self.BL, "-b", "rel.blend"]):
+                code, out, err = helpers.run_main(gr.main, ["--label", "x", "--", *cmd])
+                self.assertEqual(code, 2, err)
+                self.assertIn("refused", err)
+                self.assertIn("nothing was run", err)
+        self.assertFalse(lock.exists(), "no lock file")
+        self.assertFalse((self.tmp / "gpu" / "queue").exists(), "no ticket")
+
+    def test_cuda_env_refusal_runs_nothing(self):
+        lock = self.tmp / "gpu" / "gpu.lock"
+        fake = mock.MagicMock()
+        fake.Refused = type("Refused", (Exception,), {})
+        fake.require.side_effect = fake.Refused("spconv-cu126 is built for CUDA 12.6; sm_120 needs 12.8")
+        marker = self.tmp / "ran"
+        with mock.patch.dict(os.environ, {"FILM_GPU_LOCK": str(lock)}), \
+                mock.patch.object(gr, "_load_sibling", lambda name: fake if name == "cuda_check" else None):
+            code, _, err = helpers.run_main(gr.main, ["--cuda-env", "/venv/python", "--", sys.executable, "-c",
+                                                      f"open({str(marker)!r}, 'w')"])
+        self.assertEqual(code, 2, err)
+        self.assertIn("spconv-cu126", err)
+        self.assertFalse(marker.exists())
+        self.assertFalse(lock.exists())
+        fake.require.assert_called_once_with("/venv/python")
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLightQueue(QueueCase):
+    """Light slot + FIFO queue (merged 2026-12-01): a light job never jumps a heavy job waiting in the queue."""
+
+    def test_light_does_not_jump_a_waiting_heavy_job(self):
+        smi = {"FILM_GPU_FAKE_SMI": "12000,16303,40"}
+        log = self.tmp / "order.log"
+        with mock.patch.dict(os.environ, smi):
+            with gr.gpu_lock("clip a", light=True, vram=4):
+                heavy = self.waiter(1, log, "--wait", "30", env=self.child_env(**smi))
+                self.wait_tickets(1)
+                r = self.cli("--label", "clip b", "--light", "--vram", "4", "--wait", "1", "--",
+                             *self.py("print('ran')"), env=self.child_env(**smi))
+                self.assertEqual(r.returncode, gr.BUSY_EXIT, r.stdout + r.stderr)
+                q = gr.queue_list()
+                self.assertEqual([(t["label"], t["light"]) for t in q], [("w1", False)])
+        out = heavy.communicate(timeout=60)
+        self.assertEqual(heavy.returncode, 0, out)
+        self.assertEqual(log.read_text().split(), ["1"])
+
+    def test_light_behind_light_may_share(self):
+        smi = {"FILM_GPU_FAKE_SMI": "12000,16303,40"}
+        log = self.tmp / "order.log"
+        with mock.patch.dict(os.environ, smi):
+            with gr.gpu_lock("clip a", light=True, vram=4):
+                first = self.waiter(1, log, "--light", "--vram", "4", "--wait", "30", env=self.child_env(**smi))
+                out = first.communicate(timeout=60)
+                self.assertEqual(first.returncode, 0, out)
+                self.assertIn("slot 2", out[1])
 
 
 class TestLightSlot(GpuCase):

@@ -14,7 +14,8 @@ centre-crops: a wide image would lose head and tail), in a temp file (the source
 Output: <out>.glb (written atomically, never replaced) + <out>.glb.json sidecar (seed, steps, octree, input and its
 background check, mesh vertex/triangle counts, graph, GPU seconds, model licence). Ledger: kind image, model
 comfy:hunyuan3d, size 1024x1024, count 1, note req=..; seed=..; steps=..; octree=.. (cost 0 like every comfy row).
-GPU lock, POST /free before the lock is released, exit codes, refusals: as every `comfy.py run` (comfy.py's help).
+GPU lock, POST /free before the lock is released, exit codes, refusals, the automatic --timeout, server-down detection
+and --resume (comfy.queue_and_wait): as every `comfy.py run` (comfy.py's help).
 Weights licence: Tencent Hunyuan 3D 2.1 Community License (not valid in the EU, the UK, South Korea).
 
 The square-input step is adapted from the owner's trial script (projects/.../film3d-blender/hunyuan3d/run_h3d.py,
@@ -215,6 +216,8 @@ def run(c, a, wid, template, meta, wf_sha):
     c.ledger_args(a)
     lock = c.load_lock()
     graph = fill_graph(c, template, meta, wid, p, "<concept>")
+    plan_sha = c.graph_sha(graph)           # placeholder upload name: the same for every run of the same command
+    c.resume_check(a, plan_sha)
     models = c.model_entries(graph, lock)
     model = meta.get("ledger_model") or c.MODEL_PREFIX + wid
     size = meta["input"]["size"]
@@ -229,6 +232,7 @@ def run(c, a, wid, template, meta, wf_sha):
     print("models: " + ", ".join(f for *_, f in models))
     print(f"estimate ~{est:.0f} s of GPU (estimate; a session's first run also loads the 7.4 GB checkpoint)")
     print(f"licence: {meta.get('licence', '?')}")
+    c.auto_timeout(a, est)
     if a.dry_run:
         mdir = c.models_dir(c.layout(c.comfy_home()))
         if mdir and os.path.isdir(mdir):
@@ -274,7 +278,8 @@ def run(c, a, wid, template, meta, wf_sha):
     pid = str(uuid.uuid4())
     client_id = "film-lab-" + rid[:12]
     req = {"kind": "image", "model": model, "size": f"{size}x{size}", "count": 1, "out": a.out, "task_id": pid}
-    tag = f"seed={p['seed']}; steps={p['steps']}; octree={p['octree']}"
+    tag = "; ".join(x for x in (f"seed={p['seed']}; steps={p['steps']}; octree={p['octree']}", c.resume_tag(a)) if x)
+    job = {"seed": p["seed"], "inputs": {a.image: inp["sha256"]}, "plan_sha256": plan_sha}
     c.ark.make_out_dir(a.out)
     hook = None
     steps = c.StepListener(client_id, meta.get("progress_node"))
@@ -290,14 +295,10 @@ def run(c, a, wid, template, meta, wf_sha):
         if not state["logged"]:
             c.ark.log_row(a, req, rid, status, "; ".join(x for x in (tag, note) if x), usage=usage)
             state["logged"] = True
+            if status != "ok":
+                c.job_status(a, status, cat or status)
             if hook and status != "ok":
                 hook.failed(f"{status}: {cat}" if cat else status)
-
-    def publish_steps(el):
-        for v, m in steps.drain():
-            print(f"step {v}/{m} elapsed {int(el)}s", flush=True)
-            if hook and m:
-                hook.update(min(0.9, 0.9 * v / m), f"step {v}/{m} · {int(el)} s", force=True, step=v, steps=m)
 
     try:                                    # everything after the pending row: an interrupt writes the final row
         hook = review_hook(c, a, wid)
@@ -306,63 +307,13 @@ def run(c, a, wid, template, meta, wf_sha):
             hook.start(f"{wid} · octree {p['octree']} · {p['steps']} steps · ~{est:.0f} s GPU (estimate)")
         if steps.connect():
             steps.start()
-        try:
-            c.call("POST", "/prompt", {"prompt": graph, "client_id": client_id, "prompt_id": pid})
-        except c.ComfyError as e:
-            detail = " ".join((e.body or str(e)).split())[:300]
-            final("failed", "prompt refused by ComfyUI: " + detail, cat="prompt refused")
-            print(f"ComfyUI refused the prompt: {detail}", file=sys.stderr)
+        got = c.queue_and_wait(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook,
+                               steps=steps, t0=t0, job=job)
+        if got is None:
             return c.FAILED
-        print(f"queued prompt {pid} (req {rid[:12]})" + ("" if steps.ok else " · no websocket: progress by time"),
-              flush=True)
-        entry, last_state, last_print, errors = None, None, 0.0, 0
-        while True:
-            el = time.monotonic() - t0
-            try:
-                hist = c.call("GET", f"/history/{pid}")
-                errors = 0
-            except c.ComfyError as e:
-                errors += 1
-                if errors > c.POLL_ERRORS:
-                    gone = c.wait_gone(pid)
-                    final("failed", f"polling stopped: {e}; {gone}", f"gpu_s={round(el, 1)}", cat="server lost")
-                    print(f"lost the server while polling ({e}); {gone}", file=sys.stderr)
-                    return c.FAILED
-                hist = {}
-            entry = hist.get(pid)
-            st = (entry or {}).get("status") or {}
-            if entry and (st.get("completed") or st.get("status_str") in ("success", "error")):
-                break
-            if el > a.timeout:
-                note = c.stop_prompt(pid)
-                final("interrupted", f"timeout after {a.timeout:g}s ({note})", f"gpu_s={round(el, 1)}", cat="timeout")
-                print(f"timeout after {a.timeout:g}s: prompt {pid} stopped ({note})", file=sys.stderr)
-                return c.FAILED
-            publish_steps(el)
-            if not steps.ok or steps.last is None:
-                s = c.queue_state(pid)
-                if hook and not steps.last:
-                    hook.update(min(0.9, el / est) if est else 0.0, f"{s} · {int(el)} s / ~{int(est)} s")
-                if s != last_state or el - last_print >= c.PROGRESS_SECONDS:
-                    print(f"step {s} elapsed {int(el)}s", flush=True)
-                    last_state, last_print = s, el
-            time.sleep(c.POLL_SECONDS)
-        wall = time.monotonic() - t0
-        steps.wait_last()
-        publish_steps(wall)
+        entry, wall = got
         gpu = c.gpu_seconds(entry, wall)
         usage = f"gpu_s={gpu:g}"
-        msgs = c.exec_messages(entry)
-        if st.get("status_str") != "success" or "execution_error" in msgs or "execution_interrupted" in msgs:
-            if "execution_interrupted" in msgs:
-                final("interrupted", "interrupted on the server", usage, cat="interrupted on the server")
-                print(f"prompt {pid} was interrupted", file=sys.stderr)
-                return c.FAILED
-            err = msgs.get("execution_error") or {}
-            why = f"{err.get('node_type', '?')} (node {err.get('node_id', '?')}): {err.get('exception_message', st)}"
-            final("failed", "execution error: " + " ".join(str(why).split())[:300], usage, cat="execution error")
-            print(f"ComfyUI execution error: {why}", file=sys.stderr)
-            return c.FAILED
         ext = meta["output"].get("ext", ".glb")
         item = c.find_output(entry, meta["output"]["node"], ext)
         if not item:
@@ -397,6 +348,7 @@ def run(c, a, wid, template, meta, wf_sha):
             "graph": graph,
         }
         c.write_json_atomic(a.out + ".json", sidecar)
+        c.job_done(a)
         final("ok", "", usage)
         if hook:
             hook.rv.step(os.path.splitext(os.path.basename(a.out))[0], glb=a.out, stats=counts or {})

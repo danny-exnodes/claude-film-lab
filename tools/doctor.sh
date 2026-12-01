@@ -11,6 +11,7 @@
 # Full mode also launches headless Chrome once through CHROME_PATH (when set) and renders a data: page.
 # Local engines (lines blender, comfy): n/a when absent (cloud), WARN when configured but broken, never FAIL; only
 # FILM_COMFY_URL on this machine is contacted, and only when FILM_COMFY_URL or FILM_COMFY_HOME is set.
+# GPU health (lines gpu-tdr, gpu-resets, bugcheck): the Windows lab PC only, read-only, never FAIL (tools/gpu_health.py).
 # The exit code is the number of FAIL lines. Never prints or searches for API keys.
 # ARK_DIR (default /opt/byteplus) is where the ark.py link lives; tests point it elsewhere.
 set -u
@@ -183,6 +184,20 @@ else
       else warn comfy "$curl_: ${last:-no answer}; start it: python tools/comfy/comfy.py start (docs/RUNBOOK.md: ComfyUI)"; fi ;;
     *) warn comfy "FILM_COMFY_URL=$curl_ is not this machine: not contacted (the local engine listens on http://127.0.0.1:8188)" ;;
   esac
+fi
+# GPU health of the Windows lab PC (#100, #102): gpu-tdr (TdrDelay), gpu-resets (LiveKernelEvent/TDR in 24 h, dumps on
+# C:), bugcheck (48 h, with bucket and a new CUDA env). Read-only (registry, wevtutil, folder sizes), never FAIL; one
+# INFO line on any other host. tools/gpu_health.py prints "STATUS<TAB>name<TAB>message".
+if [ ! -f "$LAB/tools/gpu_health.py" ]; then na gpu-health "tools/gpu_health.py not in this checkout"
+else
+  gh_out=$(timeout 90 python3 "$LAB/tools/gpu_health.py" doctor 2>/dev/null) || gh_out=$(printf 'INFO\tgpu-health\tgpu_health.py failed or timed out')
+  while IFS=$'\t' read -r gh_st gh_name gh_msg; do
+    case "$gh_st" in
+      OK) ok "$gh_name" "$gh_msg" ;;
+      WARN) warn "$gh_name" "$gh_msg" ;;
+      INFO) na "$gh_name" "$gh_msg" ;;
+    esac
+  done <<< "$gh_out"
 fi
 if [ $QUICK = 0 ]; then
   # WebGL2 in headless Chromium (software, SwiftShader): the TOON 3D looks render through it

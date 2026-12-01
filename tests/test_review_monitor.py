@@ -798,5 +798,144 @@ class TestWebFixes(unittest.TestCase):
         self.assertNotIn("builds = new Map(d.builds", app)
 
 
+
+# ------------------------------------------------------------------ #90 GPU queue, #91 dated ComfyUI log (infra)
+class TestGpuQueueAndComfyLog(TmpDirCase, unittest.TestCase):
+    def ticket(self, qdir, t_ns, pid, label, priority="normal"):
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / f"{t_ns:020d}-{pid}-abc123.ticket").write_text(
+            json.dumps({"label": label, "pid": pid, "since": "x", "priority": priority}), encoding="utf-8")
+
+    def test_read_gpu_queue_order_labels_and_dead_pids(self):
+        q = self.tmp / "gpu" / "queue"
+        now = 1_800_000_000.0
+        base = int(now * 1e9)
+        self.ticket(q, base - 30 * 10**9, 11, "film-animator: comfy run h3-i2v")
+        self.ticket(q, base - 20 * 10**9, 12, r"blender render C:\Users\bob\scene.blend")
+        self.ticket(q, base - 10 * 10**9, 13, "showreel gui_cap", "high")
+        self.ticket(q, base - 5 * 10**9, 99, "dead job")
+        (q / "notes.txt").write_text("x")
+        got = monitor.read_gpu_queue(str(q), alive=lambda pid: pid != 99, now=now)
+        self.assertEqual([g["label"] for g in got], ["showreel gui_cap", "film-animator: comfy run h3-i2v",
+                                                     "blender render scene.blend"])
+        self.assertEqual(got[1]["since"], round((base - 30 * 10**9) / 1e9, 1))
+        for g in got:
+            server.GPU_OWNER.fullmatch(g["label"])
+        with mock.patch.dict(os.environ, {"FILM_GPU_PRIORITY_CAP": "15"}):        # aged normals rank as high
+            got = monitor.read_gpu_queue(str(q), alive=lambda pid: True, now=now)
+        self.assertEqual([g["label"] for g in got][:2], ["film-animator: comfy run h3-i2v",
+                                                         "blender render scene.blend"])
+        for n in range(15):
+            self.ticket(q, base + n, 1000 + n, f"job {n}")
+        self.assertEqual(len(monitor.read_gpu_queue(str(q), alive=lambda pid: True, now=now)), monitor.QUEUE_MAX)
+        self.assertEqual(monitor.read_gpu_queue(str(self.tmp / "none")), [])
+        with mock.patch.dict(os.environ, {"FILM_GPU_LOCK": str(self.tmp / "gpu" / "gpu.lock")}):
+            self.assertEqual(monitor.gpu_queue_dir(), str(q))
+
+    def test_clamp_and_server_validation(self):
+        ev = dict(GOOD, gpu_queue=[{"label": "comfy run h3-i2v", "since": 1.0}, {"label": "<>!", "since": 2},
+                                   {"label": "x" * 200, "since": -5}, "junk"] + [{"label": "j", "since": 1}] * 20)
+        out = monitor.clamp_event(ev)
+        self.assertEqual(len(out["gpu_queue"]), monitor.QUEUE_MAX - 2)       # "<>!" and "junk" dropped, capped
+        self.assertEqual(out["gpu_queue"][0], {"label": "comfy run h3-i2v", "since": 1.0})
+        self.assertEqual(len(out["gpu_queue"][1]["label"]), 60)
+        self.assertEqual(out["gpu_queue"][1]["since"], 0)
+        kind, clean = server.validate_sys(out)
+        self.assertEqual(clean["gpu_queue"][0], {"label": "comfy run h3-i2v", "since": 1.0})
+        self.assertEqual(server.validate_sys(GOOD)[1]["gpu_queue"], [])
+        for bad, word in (([{"label": "C:\\x", "since": 1}], "gpu_queue[0].label"),
+                          ([{"label": "a", "cmd": "rm"}], "unknown field"),
+                          ([{"label": "a"}] * 11, "at most 10")):
+            with self.assertRaises(server.BadEvent) as cm:
+                server.validate_sys(dict(GOOD, gpu_queue=bad))
+            self.assertIn(word, str(cm.exception))
+
+    def test_metrics_carry_the_queue_and_an_old_server_still_gets_the_rest(self):
+        q = self.tmp / "gpu" / "queue"
+        self.ticket(q, time.time_ns(), os.getpid(), "film-3d-artist: blender turntable phoenix")
+        mon = monitor.Monitor("http://127.0.0.1:9/ingest", "http://127.0.0.1:9", None)
+        with mock.patch.dict(os.environ, {"FILM_GPU_LOCK": str(self.tmp / "gpu" / "gpu.lock")}), \
+                mock.patch.object(monitor, "find_nvidia_smi", return_value=None):
+            ev = mon.metrics()
+            self.assertEqual([g["label"] for g in ev["gpu_queue"]], ["film-3d-artist: blender turntable phoenix"])
+            server.validate_sys(ev)
+            sent = []
+
+            def post(e):                                   # a review server from before #90
+                sent.append(e)
+                if "gpu_queue" in e:
+                    import urllib.error
+                    raise urllib.error.HTTPError("u", 400, "Bad", {}, None)
+            with mock.patch.object(mon, "post", post), mock.patch("sys.stdout"):
+                self.assertTrue(mon.deliver(ev))
+            self.assertEqual(len(sent), 2)
+            self.assertNotIn("gpu_queue", sent[1])
+            self.assertEqual(sent[1]["procs"], monitor.clamp_event(ev)["procs"], "the rest of the sample is kept")
+            self.assertTrue(mon.queue_off)
+            self.assertNotIn("gpu_queue", mon.metrics())
+
+    def test_comfy_log_discovery_follows_the_dated_log(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        old = work / "server.log"
+        old.write_text("old")
+        os.utime(old, (time.time() - 900, time.time() - 900))
+        dated = work / "server-2026-11-29.log"
+        dated.write_text("a")
+        os.utime(dated, (time.time() - 600, time.time() - 600))
+        named = work / "server-2026-11-30.log"
+        env = {"FILM_COMFY_WORK": str(work), "FILM_COMFY_LOG": ""}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(monitor.default_comfy_log(), str(dated))          # newest of the existing ones
+            named.write_text("b")
+            (work / "server.json").write_text(json.dumps({"pid": 1, "log": str(named)}))
+            cands = monitor.comfy_log_candidates()
+            self.assertEqual(cands[0], str(named))
+            self.assertEqual(monitor.default_comfy_log(), str(named))
+            old.write_text("a server started by the old comfy.py still writes here")
+            self.assertEqual(monitor.default_comfy_log(), str(old))            # mtime: the log being written
+        with mock.patch.dict(os.environ, dict(env, FILM_COMFY_LOG=str(self.tmp / "x.log"))):
+            self.assertEqual(monitor.default_comfy_log(), str(self.tmp / "x.log"))
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        with mock.patch.dict(os.environ, {"FILM_COMFY_WORK": str(empty), "FILM_COMFY_LOG": ""}):
+            self.assertEqual(monitor.default_comfy_log(), str(empty / "server.log"))
+
+    def test_monitor_switches_to_a_new_log(self):
+        a, b = self.tmp / "a.log", self.tmp / "b.log"
+        a.write_text("")
+        which = {"p": str(a)}
+        clock = {"t": 1000.0}
+        mon = monitor.Monitor("off", "http://127.0.0.1:9", str(a), clock=lambda: clock["t"],
+                              follow=lambda: which["p"])
+        mon.comfy()
+        self.assertEqual(mon.tail.path, str(a))
+        which["p"] = str(b)
+        clock["t"] += 5
+        mon.comfy()
+        self.assertEqual(mon.tail.path, str(a), "looked up again only every LOG_FOLLOW s")
+        clock["t"] += monitor.LOG_FOLLOW
+        mon.comfy()
+        self.assertEqual(mon.tail.path, str(b))
+
+    def test_say_machine_names_the_queue(self):
+        m = {"online": True, "age": 1, "latest": dict(GOOD, gpu_owner={"label": "comfy run h3-i2v"},
+                                                       gpu_queue=[{"label": "blender render s21"},
+                                                                  {"label": "gui_cap"}])}
+        with mock.patch.object(review, "say") as say:
+            review.say_machine(m, {})
+        self.assertIn("GPU lock: comfy run h3-i2v · queue: blender render s21, gui_cap", say.call_args.args[0])
+        with mock.patch.object(review, "say") as say:
+            review.say_machine({"latest": GOOD}, {})
+        self.assertNotIn("queue:", say.call_args.args[0])
+
+    def test_sys_js_paints_the_queue_without_command_lines(self):
+        js = (REPO / "tools" / "review" / "web" / "sys.js").read_text(encoding="utf-8")
+        body = js[js.index("function paintOwner()"):js.index("function paintCharts()")]
+        self.assertIn("Chờ GPU:", body)
+        self.assertIn("latest.gpu_queue", body)
+        self.assertIn("q.label", body)
+        self.assertNotIn("cmd", body)
+
 if __name__ == "__main__":
     unittest.main()

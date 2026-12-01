@@ -9,12 +9,15 @@
                                                                # our tunnel
   python tools/review/review.py monitor [--stop|--restart] [--comfy-log PATH] [--interval S]   # only monitor.py
   python tools/review/review.py watch <project> [--episode q01t03] [--stop|--restart] [--once]  # watch.py, detached
+                               [--config watch.json] [--no-preview] [--no-full] [--preview-tris N] [--no-draco]
   python tools/review/review.py url                            # the public URL of port 8790
   python tools/review/review.py status                         # builds, media mount, monitor, watchers, tunnel
   python tools/review/review.py publish-video <mp4> --build ID --label L [--shot sNN] [--engine E] [--version N]
                 [--video-kind K] [--asset A] [--episode EP] [--folder F] [--source K=V ...] [--no-poster] [--no-proxy]
                 [--title T] [--project P] [--open]                # a row of the project's Video section (#82)
   python tools/review/review.py publish-model <glb> --build ID [--label L] [--title T] [--project P] [--open]
+                               [--preview] [--concept PNG] [--force-heavy] [--warn-tris N] [--max-tris N]
+                                    # WARN > 5 M, refused > 15 M rendered triangles (instances counted), stray bbox
   python tools/review/review.py publish-image <png|jpg|webp> --build ID --label L [--asset A] [--pipeline-step S]
                 [--folder F] [--title T] [--project P] [--tag G=V] [--open]   # 4K image / sheet: preview + original
   python tools/review/review.py archive <build ...> | --older-than 14d | --project P [--dry-run]   # #80, no file deleted
@@ -376,6 +379,13 @@ def watch_cmd(a):
         cmd += ["--dir", d]
     if a.no_glb:
         cmd.append("--no-glb")
+    if getattr(a, "config", None):
+        cmd += ["--config", a.config]
+    if getattr(a, "preview_tris", None) is not None:
+        cmd += ["--preview-tris", str(a.preview_tris)]
+    for flag in ("no_preview", "no_full", "no_draco"):
+        if getattr(a, flag, False):
+            cmd.append("--" + flag.replace("_", "-"))
     if a.once:
         cmd.append("--once")
     return cmd
@@ -777,6 +787,10 @@ def cmd_up(a):
             err(f"refused: {msg}\nreview: run {fix}")
             return 2
         say(f"WARNING {msg} (up would refuse; {fix})")
+    missing = [n for n in vendor_three.verify_optional() if "missing" in n]
+    if missing:
+        say(f"WARNING {len(missing)} optional model-viewer decoder file(s) not vendored (Draco/meshopt/KTX2): light "
+            f"previews open as the full GLB; python tools/review/vendor_three.py --from <three 0.186.1 package dir>")
     media = media_dir()
     up = compose_cmd("up", "-d", "--build")
     if a.dry_run:
@@ -1372,20 +1386,79 @@ def cmd_mark_video(a):
     return 0
 
 
+def _tool(rel, name):
+    """A lab module loaded by path (review.py stays stdlib at import: numpy-using helpers load on demand)."""
+    import importlib.util
+    mod = sys.modules.get(name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(name, os.path.join(LAB, *rel.split("/")))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules[name] = mod
+    return mod
+
+
 def cmd_publish_model(a):
+    """Triangle budget (instances counted) and stray bbox before anything is sent; then glbstep: light preview as
+    the step (--preview), the full GLB on request, mesh sidecar, concept overlay (tools/review/README.md)."""
+    import tempfile
     if not os.path.isfile(a.glb):
         err(f"refused: no such file {a.glb}")
         return 2
-    rv = _review(a, "model")
-    stats = glb_stats(a.glb) or {}
-    ok = rv.step(a.label or os.path.splitext(os.path.basename(a.glb))[0], glb=a.glb, stats=stats)
-    if ok and not a.open:
-        ok = rv.done()
-    if not ok:
-        err(f"not delivered ({rv.last_error}); is the server up? python tools/review/review.py up --no-ngrok")
-        return 1
-    say(f"published {a.glb} -> build {a.build} ({stats.get('verts', '?')} verts)")
-    return 0
+    if a.concept and not os.path.isfile(a.concept):
+        err(f"refused: --concept {a.concept}: no such file")
+        return 2
+    wg = _tool("tools/blender/web_glb.py", "film_web_glb")
+    gs = _tool("tools/review/glbstep.py", "film_review_glbstep")
+    try:
+        info = wg.inspect(a.glb, warn=a.warn_tris, refuse=a.max_tris)
+    except wg.WebGlbError as e:
+        err(f"refused: {a.glb}: {e}")
+        return 2
+    for line in wg.summary_lines(info, a.warn_tris, a.max_tris):
+        say(line)
+    if info["budget"] == "refuse" and not (a.force_heavy or a.preview):
+        err(f"refused: {info['rendered_tris']} rendered triangles > {a.max_tris} (--preview makes a light copy, "
+            f"--force-heavy publishes anyway)")
+        return 2
+    tmp = tempfile.mkdtemp(prefix="publish-model-")
+    try:
+        light = None
+        if a.preview:
+            light = os.path.join(tmp, os.path.splitext(os.path.basename(a.glb))[0] + "_preview.glb")
+            code = wg.main(["export", a.glb, "--out", light, "--preview", "--no-mesh-report"]
+                           + (["--blender", a.blender] if a.blender else []))
+            if code or not os.path.isfile(light):
+                err(f"no light preview (web_glb.py export exit {code}); "
+                    + ("publishing the file as is" if a.force_heavy or info["budget"] != "refuse" else "refused"))
+                if info["budget"] == "refuse" and not a.force_heavy:
+                    return 2
+                light = None
+        sidecar, why = None, None
+        if not a.no_mesh_report:
+            sidecar, why = gs.build_sidecar(a.glb, tmp)
+            if why:
+                say(f"mesh sidecar skipped: {why}")
+        tags = parse_tags(a.tag) or None                # like _review(), but the server numbers the step (append):
+        if a.title or not build_exists(a.build):         # an existing build keeps its steps
+            rv = client.Review(a.build, a.title or a.label or a.build, "model", project=a.project, tags=tags,
+                               append=True)
+        else:
+            rv = client.Review(a.build, None, None, project=a.project, tags=tags, append=True)
+        label = a.label or os.path.splitext(os.path.basename(a.glb))[0]
+        ok = gs.publish_glb(rv, label, a.glb, preview=light, sidecar=sidecar, make_sidecar=False, concept=a.concept,
+                            extra_stats={"mesh_note": why} if not a.no_mesh_report and why else None)
+        if ok and not a.open:
+            ok = rv.done()
+        if not ok:
+            err(f"not delivered ({rv.last_error}); is the server up? python tools/review/review.py up --no-ngrok")
+            return 1
+        say(f"published {a.glb} -> build {a.build} ({info['verts']} verts, {info['rendered_tris']} rendered tris"
+            + (", light preview" if light else "") + (", mesh sidecar" if sidecar else "") + ")")
+        return 0
+    finally:
+        import shutil as _sh
+        _sh.rmtree(tmp, ignore_errors=True)
 
 
 def main(argv=None):
@@ -1426,6 +1499,11 @@ def main(argv=None):
     q.add_argument("--no-glb", action="store_true", help="do not export GLB when a <slug>.blend is saved")
     q.add_argument("--max-glb-mb", type=float, default=None, help="decimate a GLB larger than this (default 60)")
     q.add_argument("--decimate", type=float, default=None, help="always decimate to this ratio (0.05..1)")
+    q.add_argument("--config", default=None, help="watch.json of the project (relative to out/<project>/)")
+    q.add_argument("--no-preview", action="store_true", help="no light <stem>_preview.glb next to the GLB")
+    q.add_argument("--no-full", action="store_true", help="publish only the light preview, no full GLB")
+    q.add_argument("--preview-tris", type=int, default=None, help="triangle budget of the preview (default 300000)")
+    q.add_argument("--no-draco", action="store_true", help="preview without Draco compression")
     q.add_argument("--once", action="store_true", help="scan twice (3 s apart) in the foreground, then exit")
     q.add_argument("--stop", action="store_true")
     q.add_argument("--restart", action="store_true")
@@ -1499,6 +1577,15 @@ def main(argv=None):
     q.add_argument("video", help="<build>/<file.mp4> as shown on the Video page")
     q.add_argument("--status", required=True, choices=("approved", "rejected", "clear"))
     q.add_argument("--note", default=None)
+    pm.add_argument("--warn-tris", type=int, default=5_000_000, help="WARN above this many rendered triangles")
+    pm.add_argument("--max-tris", type=int, default=15_000_000,
+                    help="refuse above this many rendered triangles (instances counted)")
+    pm.add_argument("--force-heavy", action="store_true", help="publish even over --max-tris")
+    pm.add_argument("--preview", action="store_true",
+                    help="make a light copy first (web_glb.py export --preview, local Blender, CPU): the step's GLB")
+    pm.add_argument("--blender", default=None, help="Blender for --preview (default FILM_BLENDER or found)")
+    pm.add_argument("--concept", default=None, metavar="PNG", help="concept image overlaid in the viewer (+ IoU)")
+    pm.add_argument("--no-mesh-report", action="store_true", help="no mesh sidecar (<stem>_mesh.json)")
     a = p.parse_args(argv)
     if getattr(a, "build", None) and not client.BUILD_ID.match(a.build):
         err("refused: --build must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")

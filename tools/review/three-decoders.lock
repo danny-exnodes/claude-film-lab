@@ -1,0 +1,14 @@
+# Optional decoders of the review model viewer (tools/review/vendor_three.py OPTIONAL): Draco (Apache-2.0),
+# meshopt (MIT), KTX2/BasisU (Apache-2.0); same three.js release as tools/toon/three.lock.
+version 0.186.1
+sha256 examples/jsm/loaders/DRACOLoader.js fdafdf4aa11bbc65d89adb338efd844bedf94073702f9049240ff1f1ea48ad5f
+sha256 examples/jsm/libs/draco/draco_decoder.wasm c55a594e8ffd18426d36b27fea9618af3df5e173640a3e56d46f09d76f0574f2
+sha256 examples/jsm/libs/draco/draco_wasm_wrapper.js e8049906ef3f8f75d3456c22a3f31bfdfe5b5b5bd09ccdec613b9e9a49d554d8
+sha256 examples/jsm/libs/draco/draco_decoder.js 30e4d486fa020737af10e3c56197693e5b904bdc05b8bfa5d7b06751dec6da04
+sha256 examples/jsm/libs/meshopt_decoder.module.js d428e73a000057c6c94bfcedc3412d0c2dc14ca8800e88553aab05113ad2bf19
+sha256 examples/jsm/loaders/KTX2Loader.js 3a3233ce3409443076d3414b78832e1405fcfac5ecb34d367365fd0781127d6c
+sha256 examples/jsm/utils/WorkerPool.js 5ac7095fd566bc9ae48376055fd66edf27cb9ebbf9e1269dc206bfd4933ae9eb
+sha256 examples/jsm/libs/ktx-parse.module.js f40c491f6c44dde511268121f778a0050e73b1a15fd844c1ae2c78c73213eafc
+sha256 examples/jsm/libs/zstddec.module.js 5cbf818e842628a4464e748594a6deae18ceddda3c2f541e7b3a0ff5fc7611e2
+sha256 examples/jsm/libs/basis/basis_transcoder.js 8478b5b6d6b74e7d3082b89f6417321d8d1dc0307f2b30d4484bb11b441696a1
+sha256 examples/jsm/libs/basis/basis_transcoder.wasm 6cf17dc889352c42e9acf8897107978d127005fe3386c36a0e3845e27967630a

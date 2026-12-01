@@ -64,10 +64,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 VERSION = "1.3.0"
 SCHEMA_VERSION = 3               # PRAGMA user_version; Store._migrate() brings an older database up to it
-BUILD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BUILD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 KINDS = ("model", "render", "clip", "demo", "image", "concept")     # image/concept: a gallery of generated images
-TAG_GROUP = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
-TAG_VALUE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+TAG_GROUP = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
+TAG_VALUE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}\Z")
 # Group names that are keys of every JavaScript object ({}.constructor ...): refused, the page keys objects by group.
 RESERVED_GROUPS = frozenset({"constructor", "prototype", "__proto__", "tostring", "valueof", "hasownproperty",
                              "isprototypeof", "tolocalestring"})
@@ -100,6 +100,8 @@ MAX_VIDEOS = 500                 # per build: the oldest video rows go
 MAX_MARKS = 5000                 # approval marks (asset steps and videos): the oldest go
 MAX_ZIPS = 2                     # /api/builds/<id>/zip streams at once (503 + Retry-After above)
 ZIP_MAX_MB = 2048                # REVIEW_ZIP_MAX_MB: a build bigger than this is refused (413)
+ZIP_MIN_SECONDS = 600.0          # a zip download may take this long at least ...
+ZIP_MIN_RATE = 256 * 1024        # ... or total / this (bytes per second); then the stream is cut (zip_deadline)
 INGEST_HEADER = "X-Film-Review"
 
 MEDIA_TYPES = {
@@ -126,9 +128,9 @@ VIDEO_KINDS = ("render", "clip", "turntable", "preview", "motion", "draft", "fin
 VIDEO_STATUSES = ("rendering", "done", "approved", "rejected")
 MARK_STATUSES = ("approved", "redo", "running", "done", "clear")         # an asset step
 VIDEO_MARKS = ("approved", "rejected", "clear")                        # a video
-SHOT_ID = re.compile(r"^s\d{2,3}$")
+SHOT_ID = re.compile(r"^s\d{2,3}\Z")
 # folder of a build in the project tree: <episode or _chung>/<section>[/<item>] (#80)
-FOLDER_RE = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,47}(/[a-z0-9][a-z0-9._-]{0,47}){0,2}$")
+FOLDER_RE = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,47}(/[a-z0-9][a-z0-9._-]{0,47}){0,2}\Z")
 EVENTS = {
     "build": {"title": (STR, False), "kind": (STR, False), "project": (STR, False), "expected_steps": (INT, False),
               "status": (STR, False), "restart": (BOOL, False), "tags": (TAGS, False), "folder": (FOLDER, False),
@@ -190,9 +192,11 @@ def scrub_obj(v, depth=0):
     """scrub() every string (keys too) of a JSON value (the stats of a step)."""
     if isinstance(v, str):
         return scrub(v, 200)
-    if isinstance(v, dict) and depth < 8:
+    if isinstance(v, (dict, list)) and depth >= 8:
+        return None                 # deeper than 8 levels: dropped, never served unscrubbed (an absolute path)
+    if isinstance(v, dict):
         return {scrub(str(k), 60): scrub_obj(x, depth + 1) for k, x in v.items()}
-    if isinstance(v, list) and depth < 8:
+    if isinstance(v, list):
         return [scrub_obj(x, depth + 1) for x in v]
     return v
 
@@ -650,7 +654,7 @@ def display_name(title):
 # ------------------------------------------------------------------ project tree, pipelines, assets (#80 #81 #82)
 DEFAULT_PIPELINES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipelines.json")
 PROJECTS_FILE = "_projects.json"   # in the media root, like _tags.json: project/episode/asset labels (hand-edited)
-SLUG_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+SLUG_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
 NO_PROJECT, SHARED = "_khac", "_chung"
 NO_PROJECT_LABEL, SHARED_LABEL, ARCHIVE_LABEL = "Chưa xếp dự án", "Dùng chung", "Lưu trữ"
 ASSET_SECTIONS = ("sinh-vat", "boi-canh")
@@ -952,10 +956,10 @@ SYS_EVENTS = ("metrics", "comfy")
 # Job labels: exactly the labels of monitor.py's allow list (HEAVY + "ComfyUI (python)"; a test keeps both equal).
 PROC_LABELS = frozenset({"blender", "ComfyUI Desktop", "ComfyUI (python)", "ffmpeg", "DaVinci Resolve", "Unreal Editor",
                          "Houdini", "Maya", "ollama", "llama.cpp"})
-DISK_NAME = re.compile(r"^(?:[A-Z]:|/)$")
-GPU_NAME = re.compile(r"^[A-Za-z0-9 ._()+-]{1,60}$")
-PROMPT_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
-GPU_OWNER = re.compile(r"^[A-Za-z0-9 _.:/-]{1,60}$")     # monitor.py's gpu_owner_label() gives exactly this
+DISK_NAME = re.compile(r"^(?:[A-Z]:|/)\Z")
+GPU_NAME = re.compile(r"^[A-Za-z0-9 ._()+-]{1,60}\Z")
+PROMPT_ID = re.compile(r"^[A-Za-z0-9-]{1,64}\Z")
+GPU_OWNER = re.compile(r"^[A-Za-z0-9 _.:/-]{1,60}\Z")     # monitor.py's gpu_owner_label() gives exactly this
 BIG = 1e16
 GPU_FIELDS = {"util": (0, 100), "mem_used": (0, BIG), "mem_total": (0, BIG), "temp": (-50, 200), "power": (0, 5000)}
 CURRENT_FIELDS = {"step": (0, 1e7), "total": (1, 1e7), "pct": (0, 100), "s_per_step": (0, 1e7), "elapsed": (0, 1e8),
@@ -2130,6 +2134,12 @@ def media_files(media, bid):
     return out
 
 
+def zip_deadline(total):
+    """Seconds a whole zip download may take: ZIP_MIN_SECONDS, or longer at ZIP_MIN_RATE for a big build (a client
+    reading one chunk per SEND_TIMEOUT would otherwise hold one of the MAX_ZIPS slots for days)."""
+    return max(ZIP_MIN_SECONDS, total / ZIP_MIN_RATE)
+
+
 def download_disposition(full):
     """Content-Disposition of ?dl=1: an ASCII-safe filename plus the RFC 5987 UTF-8 one (never CR/LF or quotes)."""
     name = os.path.basename(full)
@@ -2142,9 +2152,11 @@ class _ZipOut:
 
     def __init__(self, wfile):
         self.wfile = wfile
+        self.cut = False            # set when the zip is abandoned: later writes (zipfile's close) go nowhere
 
     def write(self, b):
-        self.wfile.write(b)
+        if not self.cut:
+            self.wfile.write(b)
         return len(b)
 
     def flush(self):
@@ -2492,17 +2504,60 @@ class PublicHandler(Base):
             if self.command == "HEAD":
                 return
             self.connection.settimeout(SEND_TIMEOUT)
-            with zipfile.ZipFile(_ZipOut(self.wfile), "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
-                for x in files:
-                    full = resolve_under(self.app.media, x["path"])
-                    if not full or not os.path.isfile(full):
-                        continue
-                    with open(full, "rb") as src, zf.open(x["path"], "w", force_zip64=True) as dst:
-                        for chunk in iter(lambda: src.read(CHUNK), b""):
-                            dst.write(chunk)
-            self.wfile.flush()
+            deadline = time.monotonic() + zip_deadline(total)
+            try:
+                self._zip_body(bid, files, deadline)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                raise
+            except Exception as e:      # 200 is already sent: never append a JSON 500 to the zip, cut the stream
+                if not self.app.quiet:
+                    sys.stderr.write(f"zip {bid}: stopped ({type(e).__name__}: {e})\n")
+                self.abort_stream()
         finally:
             self.app.zips.release()
+
+    def _zip_body(self, bid, files, deadline):
+        """Stream the zip. A file that cannot be opened (deleted or locked since the listing) is left out and named
+        in <bid>/_MISSING.txt; a read error inside a file or the total time limit raises (the caller cuts)."""
+        missing = []
+        out = _ZipOut(self.wfile)
+        # on an error out.cut is set before zipfile closes anything: no data descriptor or central directory is
+        # written after it, so the client gets a zip that fails to open, never a valid-looking one missing a file
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+            try:
+                for x in files:
+                    full = resolve_under(self.app.media, x["path"])
+                    try:
+                        src = open(full, "rb") if full and os.path.isfile(full) else None
+                    except OSError:
+                        src = None
+                    if src is None:
+                        missing.append(x["path"])
+                        continue
+                    with src, zf.open(x["path"], "w", force_zip64=True) as dst:
+                        try:
+                            for chunk in iter(lambda: src.read(CHUNK), b""):
+                                if time.monotonic() > deadline:
+                                    raise TimeoutError("zip took longer than its total time limit")
+                                dst.write(chunk)
+                        except BaseException:
+                            out.cut = True
+                            raise
+                if missing:
+                    zf.writestr(f"{bid}/_MISSING.txt", "Files that could not be read while this zip was made:\n"
+                                + "\n".join(missing) + "\n")
+            except BaseException:
+                out.cut = True
+                raise
+        self.wfile.flush()
+
+    def abort_stream(self):
+        """End a response whose headers are sent: the client sees a cut download (no extra bytes are written)."""
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     # --- SSE
     def stream(self):

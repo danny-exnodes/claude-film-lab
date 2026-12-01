@@ -50,6 +50,7 @@ here, nothing called or written.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -301,7 +302,7 @@ def cmd_pano(a):
             if code or not os.path.isfile(fill):
                 print(f"env: stopped: qwen-edit of view {name} exited {code} (not retried; see its ledger row)",
                       file=sys.stderr)
-                if calls > 1:
+                if calls > 1 or "--keep-models" in argv:     # this call or an earlier one kept the models loaded
                     free_vram()
                 return code or FAILED
             state["views"][name] = {"fill": os.path.relpath(fill, a.out).replace(os.sep, "/"),
@@ -525,6 +526,8 @@ def cmd_fill(a):
                 new_parts = glb.read(moge_glb)
             except glb.GlbError as e:
                 print(f"env: {e}", file=sys.stderr)
+                if calls:                    # qwen-edit/moge ran with --keep-models: give the VRAM back
+                    free_vram()
                 return FAILED
             kept, s, res, faces = add_view(parts, new_parts, cam, zbuf, hole)
             if s is None:
@@ -951,6 +954,31 @@ def parser():
     return p
 
 
+def _pathsafe():
+    path = os.path.join(TOOLS, "pathsafe.py")
+    if not os.path.isfile(path):
+        return None
+    sp = importlib.util.spec_from_file_location("film_pathsafe_env", path)
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
+
+
+def check_outputs(a):
+    """#99: --out / --json (and the kit folder of `kit add|lod|index`) must not land on C: through a relative,
+    drive-relative or system-drive path (tools/pathsafe.py). Refused before anything is written."""
+    ps = _pathsafe()
+    if ps is None:
+        return
+    targets = [("--out", getattr(a, "out", None)), ("--json", getattr(a, "json", None))]
+    if a.cmd == "kit" and getattr(a, "kit_cmd", None) in ("add", "lod", "index"):
+        targets.append(("kit", getattr(a, "kit", None)))
+    for what, val in targets:
+        why = ps.check_output(val, what=what) if val else None
+        if why:
+            raise Refused(why)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):        # a Windows pipe (cp1252) must not crash on Vietnamese text
         try:
@@ -962,6 +990,7 @@ def main(argv=None):
           "flight": cmd_flight, "kit": cmd_kit, "scatter": cmd_scatter, "corridor": cmd_corridor,
           "demo": cmd_demo}[a.cmd]
     try:
+        check_outputs(a)
         return fn(a)
     except Refused as e:
         print(f"env: refused: {e}", file=sys.stderr)

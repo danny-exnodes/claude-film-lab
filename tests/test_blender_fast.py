@@ -501,6 +501,17 @@ class TestGpuLabel(FastCase):
         self.assertEqual(self.bl.gpu_label(a), "blender lod-fix x")
 
 
+class TestMcpCommand(unittest.TestCase):
+    def test_server_command_strips_windows_quotes(self):
+        mc = helpers.load("blender/mcp_call.py", "film_mcp_call_test")
+        env = {"FILM_BLENDER_MCP_CMD": '"C:\\Program Files\\bm\\blender-mcp.exe" --port 9876'}
+        self.assertEqual(mc.server_command(env=env, nt=True), ["C:\\Program Files\\bm\\blender-mcp.exe", "--port", "9876"])
+        self.assertEqual(mc.server_command(env={"FILM_BLENDER_MCP_CMD": "C:\\tools\\bm.exe --x"}, nt=True),
+                         ["C:\\tools\\bm.exe", "--x"], "backslashes kept")
+        self.assertEqual(mc.server_command(env={"FILM_BLENDER_MCP_CMD": "uvx 'blender mcp'"}, nt=False),
+                         ["uvx", "blender mcp"])
+
+
 def _blender():
     bl = helpers.load("blender/blender.py", "film_blender_cli_fast_probe")
     return bl.find()[0]

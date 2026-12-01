@@ -144,7 +144,7 @@ cũng lặp lại từng byte**. Cùng spec + cùng máy + cùng Blender/driver,
 | Đầu ra | Hai lần render | So bằng |
 |---|---|---|
 | `depth/`, `mask/` (EEVEE và Cycles), `beauty/` EEVEE, lookbook | cùng byte | sha256 |
-| `beauty/` Cycles (OIDN trên GPU – mặc định từ #185 – hay CPU đều vậy) | khác vài phần trăm pixel, ≤ vài bước 8-bit | SSIM / lưới trung bình khối |
+| `beauty/` Cycles (OIDN trên GPU – mặc định từ #185 – hay CPU đều vậy) | 3–8 % pixel lệch 1 bước 8-bit (golden 960×540); bench-v2 tới 14 bước ở vài pixel; SSIM ≥ 0,9996 | SSIM / lưới trung bình khối |
 | `normal/`, `line/` (cả EEVEE) | đôi khi lật vài pixel mép | SSIM / lưới trung bình khối |
 | `beauty.mp4` (bộ mã hoá của Blender) | cùng byte khi các khung beauty cùng byte (không ghi thẻ ngày, #180) | sha256 |
 

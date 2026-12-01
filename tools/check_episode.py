@@ -123,7 +123,7 @@ SHOTS_HEADER = ["shot", "from_s", "to_s", "shot_size", "camera", "action", "laye
 PROMPTS_HEADER = ["file", "shot", "layer", "model", "size", "prompt_file", "refs", "seed", "usage", "approved", "drive_link"]
 LEDGER_HEADER = ["ts", "kind", "model", "size", "seconds", "count", "status", "out", "task_id", "usage", "agent", "note"]
 SHOT_SIZES = {"extreme-wide", "wide", "medium", "close", "extreme-close", "insert"}
-CAMERAS = {"static", "push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-down", "drift", "handheld"}
+CAMERAS = {"static", "push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-down", "drift", "handheld", "dolly", "crane"}
 CAMERAS_CODE = CAMERAS | {"orbit", "dolly", "crane", "track"}   # a 3D camera moves in method: code (tools/toon/project.js)
 # method: blender: exactly the camera.move names of shot3d.json (tools/blender/spec.py, same meanings as tools/toon/project.js)
 CAMERAS_BLENDER = {"static", "push-in", "pull-out", "pan", "tilt", "orbit", "dolly", "crane", "track"}

@@ -102,7 +102,7 @@
       const breathe = o.breathe ?? 0.3;
       const alpha = (o.alpha ?? 0.5) * (1 - breathe + breathe * C.noise(seed, t * 0.18 + salt * 3.1, 61 + salt));
       const y = (o.y ?? 760) + (o.bob ?? 12) * (C.noise(seed, t * 0.11 + salt, 67 + salt) * 2 - 1) - h / 2;
-      const cam = st.cam, zd = 1 + (cam.z - 1) * d;
+      const cam = st.cam, zd = st.zoomAt ? st.zoomAt(d) : 1 + (cam.z - 1) * d;
       const xmin = C.STAGE.W / 2 + cam.x * d - (C.STAGE.W / 2 + 260) / zd, xmax = C.STAGE.W / 2 + cam.x * d + (C.STAGE.W / 2 + 260) / zd;
       const off = (((salt * 311 + (o.speed ?? 20) * t) % tileW) + tileW) % tileW;
       st.layer(d, (g) => {

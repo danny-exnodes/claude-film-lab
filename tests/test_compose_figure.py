@@ -78,11 +78,11 @@ class TestFigureRegistration(unittest.TestCase):
         self.assertLess(order.index("cloth.js"), order.index("figure.js"))
         self.assertEqual(order.index("ink.js") + 1, order.index("figure.js"))
         self.assertFalse(set(FILES) & module.OPTIONAL, "the figure files are part of the kit, not optional")
-        self.assertEqual(len(order), 16)
+        self.assertEqual(len(order), 17)
         r = subprocess.run([sys.executable, str(INLINE), "--lint"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         # the TOON kit (method: code) is linted on the same line, counted apart
-        self.assertRegex(r.stdout, r"^compose kit v1\.[2-9]\d*\.\d+: 16 files, lint ok(; toon v\S+: \d+ files, lint ok)?$")
+        self.assertRegex(r.stdout, r"^compose kit v1\.[2-9]\d*\.\d+: 17 files, lint ok(; toon v\S+: \d+ files, lint ok)?$")
 
     def test_motion_id_and_style(self):
         motions = json.loads((KIT / "motions.json").read_text(encoding="utf-8"))["motions"]
@@ -115,7 +115,7 @@ class TestFigureInFilm(unittest.TestCase):
             shutil.copy(FIXTURE / "quick-STATE.md", Path(tmp) / "STATE.md")
             r = subprocess.run([sys.executable, str(INLINE), str(film), "--init"], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("inlined (16 files, ", r.stdout)
+            self.assertIn("inlined (17 files, ", r.stdout)
             self.assertNotIn("WARNING", r.stdout)
             html = film.read_text(encoding="utf-8")
             marks = [html.find(f"// ---- tools/compose/{f}\n") for f in ("cloth.js", "pose.js", "ink.js", "figure.js", "mist.js")]

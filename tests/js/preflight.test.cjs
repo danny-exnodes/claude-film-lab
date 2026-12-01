@@ -86,3 +86,77 @@ test('run(): needs the plates loaded; draws every frame; classifies kit warnings
   assert.deepEqual(bad.errors.filter((e) => /throws/.test(e)), ['ERROR shot boom throws at 0.00 s: nope']);
   assert.match(C.preflight.run({ scenes: [{ from: 1, to: 0, draw() {} }], duration: 1 }).errors.join('\n'), /SCENES\[0\] \(draw\): from 1 \/ to 0 is not a time span/);
 });
+
+test('run(): camera keys outside the shot, a NaN value, an unknown ease are ERRORs; a function ease and ranges WARN', async () => {
+  let C;                                               // a fresh kit per run: kit warnings are kept for the whole page
+  const run = async (keys, o = {}) => {
+    C = kitWithPreflight({ sizeOf: () => [2400, 1350] }).C;
+    await C.load({ seed: 7, plates: { L1: { src: 'p/l1.png', depth: 0.12, overscan: 1.2 }, L4: { src: 'p/l4.png', depth: 1, cover: false } } });
+    const s02 = function s02(g, k, t, S) { C.stage(g, S, C.camera(t, { keys, ...o }), (st) => { st.plate('L1'); st.plate('L4'); }); };
+    const keysFn = C.keys;
+    const r = C.preflight.run({ scenes: [{ from: 0, to: 4.5, draw() {} }, { from: 4.5, to: 9, draw: s02 }], duration: 9, fps: 4 });
+      return r;
+  };
+  const r = await run({ zoom: [{ t: 4.5, v: 1, ease: 'spline' }, { t: 9.2, v: 1.1 }], pan: [{ t: 4.5, v: [0, NaN] }, { t: 9, v: [10, 0] }],
+                  shake: [{ t: 4.5, v: 1, ease: 'bouncy' }, { t: 9, v: 2 }], center: [{ t: 0, v: 0.1 }, { t: 4.5, v: 0.2 }],
+                  lens: [{ t: 4.5, v: 1, ease: (u) => u }, { t: 9, v: 1.5 }] });
+  const errors = r.errors.join('\n'), warnings = r.warnings.join('\n');
+  assert.match(errors, /ERROR keys camera\.keys\.zoom: key t=9\.2 is outside shot s02 \[4\.5, 9\] \(film time\)/);
+  assert.match(errors, /ERROR keys camera\.keys\.pan: key 0: v \[2 values\] is not a finite number or a list of finite numbers/);
+  assert.match(errors, /ERROR keys camera\.keys\.shake: key 0: unknown ease "bouncy"/);
+  assert.match(errors, /ERROR keys camera\.keys\.center: key t=0 is outside shot s02 \[4\.5, 9\] \(film time\)/, 'the COMPOSE camera reads film time');
+  assert.match(errors, /ERROR kit: keys camera\.keys\.pan: key 0 \(t=4\.5\): v \[2 values\] is not a finite number/, 'the kit warning too');
+  assert.match(warnings, /WARN keys camera\.keys\.lens: key 0 has a function ease: not checked/);
+  assert.match(warnings, /WARN COMPOSE\.camera keys\.lens: 1\.5 at t=9 is outside the documented 0\.8\.\.1\.3/);
+  // a clean keyed shot, unknown channels warn, keys with a legacy option is an ERROR (the legacy part is ignored)
+  const clean = await run({ zoom: [{ t: 4.5, v: 1, ease: 'spline' }, { t: 9, v: 1.1 }], focus: [{ t: 4.5, v: 'L4', ease: 'hold' }, { t: 7, v: 'L1' }] });
+  assert.deepEqual(clean.errors, []);
+  assert.deepEqual(clean.warnings, []);
+  const typo = await run({ zom: [{ t: 4.5, v: 1 }] });
+  assert.match(typo.warnings.join('\n'), /COMPOSE\.camera keys: unknown key "zom"/);
+  const both = await run({ zoom: [{ t: 4.5, v: 1 }] }, { from: 4.5, zoom: [1, 1.1] });
+  assert.match(both.errors.join('\n'), /ERROR kit: COMPOSE\.camera: keys and from, zoom together/);
+  const ghost = await run({ focus: [{ t: 4.5, v: 'L9' }] });
+  assert.match(ghost.errors.join('\n'), /ERROR shot s02 throws at 4\.50 s: COMPOSE: no plate "L9"/);
+});
+
+test('run({ toon: true }): frame states only; bad look, keys outside the shot, a NaN fov are ERRORs; 2D focus WARN', () => {
+  const REPO = path.resolve(KIT_DIR, '..', '..');
+  const py = fs.readFileSync(path.join(KIT_DIR, 'inline.py'), 'utf8');
+  const ORDER = py.match(/^TOON_ORDER = \[([^\]]+)\]/m)[1].split(',').map((s) => s.trim().replace(/^["']|["']$/g, ''));
+  let C, T, drawn = 0;
+  const fresh = () => {                                // COMPOSE + TOON + preflight in a fresh fake window
+    const env = loadKit().env;
+    for (const f of ORDER) new Function('window', fs.readFileSync(path.join(REPO, 'tools', 'toon', f), 'utf8'))(env.window);
+    new Function('window', fs.readFileSync(path.join(KIT_DIR, 'preflight.js'), 'utf8'))(env.window);
+    C = env.window.COMPOSE; T = env.window.TOON;
+    T.render = () => { drawn++; };                     // a real render needs a canvas: never called in a dry run
+  };
+  const giot = JSON.parse(fs.readFileSync(path.join(REPO, 'tools', 'toon', 'demo', 'giot.json'), 'utf8'));
+  const scene = (look, camera) => ({ look, seed: 7, cast: [{ character: giot, timeline: { clips: [{ do: 'wave', t: [0.5, 1.5] }] } }], camera });
+  const run = (sc) => {
+    fresh();
+    const render = T.render, s01 = function s01(g, k, t, S) { T.render(g, S.W, S.H, sc, t - 2); };
+    const r = C.preflight.run({ toon: true, scenes: [{ from: 2, to: 5, draw: s01 }], duration: 5, fps: 4 });
+    assert.equal(T.render, render, 'TOON.render is put back');
+    return r;
+  };
+  const good = run(scene('clay-3d', { move: { keys: { pos: [{ t: 0, v: [0, 0.8, 4], ease: 'spline' }, { t: 3, v: [0.3, 0.7, 3.4] }],
+                                                       focus: [{ t: 0, v: 'subject', ease: 'hold' }, { t: 2, v: 'subject' }, { t: 3, v: [0, 1, -9] }] } }, aperture: 5 }));
+  assert.deepEqual(good.errors, []);
+  assert.deepEqual(good.warnings, []);
+  assert.equal(drawn, 0, 'nothing drawn');
+  const bad = run(scene('clay-4d', { pos: [0, 1, 4], fovv: 30, move: { keys: { pos: [{ t: 0, v: [0, 1, 4] }, { t: 3.5, v: [0, 1, 3] }], fov: [{ t: 0, v: NaN }] } } }));
+  const e = bad.errors.join('\n');
+  assert.match(e, /ERROR shot s01: look 'clay-4d' is not registered/);
+  assert.match(e, /ERROR keys toon\.camera\.move\.keys\.pos: key t=3\.5 is outside shot s01 \[0, 3\] \(shot time\)/);
+  assert.match(e, /ERROR keys toon\.camera\.move\.keys\.fov: key 0: v NaN is not a finite number/);
+  assert.match(bad.warnings.join('\n'), /WARN shot s01 camera: unknown key "fovv"/);
+  const nanCam = run(scene('flat-toon', { pos: [0, NaN, 4] }));
+  assert.match(nanCam.errors.join('\n'), /ERROR shot s01: the camera is not finite at/);
+  const flat = run(scene('flat-toon', { focus: 3 }));
+  assert.deepEqual(flat.errors, []);
+  assert.match(flat.warnings.join('\n'), /WARN toon: look 'flat-toon' draws no depth of field/);
+  const late = run(scene('flat-toon', { move: { t: [0, 6], pos: [0, 1, 3] } }));
+  assert.match(late.warnings.join('\n'), /camera\.move\.t \[0, 6\] goes outside the shot \[0, 3\]/);
+});

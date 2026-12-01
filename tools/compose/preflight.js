@@ -3,12 +3,16 @@
 // a fixed rate of film time into whatever canvas the page has and reads what happened: the kit's own warnings (a
 // plate whose edge shows under the camera move, a rig held still, a figure over the cap, ...), call options the
 // modules do not read, numbers outside the ranges compose-api.md documents, a figure that a push-in makes taller than
-// a quarter of the frame, and shots that throw. Nothing is written and no frame is kept.
+// a quarter of the frame, keyframe tracks that do not fit their shot (COMPOSE.keys: a key outside the shot, a value
+// that is not a number, an unknown ease, times that do not increase) and shots that throw. Nothing is written and no
+// frame is kept.
 //
 //   const report = COMPOSE.preflight({ plates: PLATES, scenes: SCENES, duration: DURATION });   // after COMPOSE.load
 //   report.errors, report.warnings: ['ERROR plate L4: ...', ...]; report.frames: frames drawn
 //   COMPOSE.preflight.plates(PLATES, { exists })   only the table (before COMPOSE.load); exists(path) -> bool
 //   COMPOSE.preflight.run({ scenes, duration, fps: 12, size: { W, H } })   only the dry run (after COMPOSE.load)
+//   COMPOSE.preflight.run({ scenes, duration, toon: true })   a method: code film: TOON.render only computes each
+//                                  frame's state (TOON.frameState: rig, camera, focus), nothing is drawn, no three.js
 //
 // Not part of a film: inline.py does not inline this file. `inline.py <film.html> --preflight` runs it under node with
 // a fake canvas (tools/compose/preflight.cjs). ERROR = the film would not render as written; WARN = worth a look.
@@ -35,7 +39,8 @@
     poses: ['frames', 'fps', 'timeline', 'loop', 'blend', 'start', 'align', 'span'],
     wind: ['dir', 'strength', 'gust'],
     'st.plate': ['t', 'depth', 'alpha', 'blend', 'filter', 'dx', 'dy', 'breath', 'warp', 'sway', 'eyes', 'cloth', 'wind', 'poses'],
-    camera: ['from', 'to', 'ease', 'zoom', 'toward', 'center', 'pan', 'shake', 'events', 'seed'],
+    camera: ['from', 'to', 'ease', 'zoom', 'toward', 'center', 'pan', 'shake', 'events', 'seed', 'keys', 'focus', 'aperture'],
+    'camera.keys': ['zoom', 'lens', 'pan', 'toward', 'center', 'shake', 'focus', 'aperture'],
     'camera.shake': ['amp', 'freq', 'roll', 'salt'],
     'camera.events': ['at', 'dur', 'zoom', 'kick', 'decay'],
     'mist.band': ['depth', 'y', 'h', 'speed', 'alpha', 'variant', 'salt', 'bob', 'breathe', 'blend'],
@@ -48,6 +53,11 @@
     'figure.draw': ['x', 'y', 'on', 'depth', 'height', 'salt', 'seed', 'start', 'view', 'facing', 'pose', 'timeline', 'path', 'speed',
                     'head', 'ribbon', 'wind', 'palette', 'accent', 'cover', 'tone', 'blend', 'alpha', 'ground', 'boil', 't', 'name', 'arm'],
     'figure.crowd': ['count', 'area', 'height', 'each'],
+    // method: code (TOON.render's scene: tools/toon/toon.js, project.js)
+    'toon.scene': ['look', 'post', 'hold', 'fps', 'seed', 'cast', 'camera', 'env', 'pal', 'opts', 'write'],
+    'toon.camera': ['pos', 'target', 'fov', 'roll', 'move', 'follow', 'shake', 'seed', 'focus', 'aperture'],
+    'toon.move': ['t', 'ease', 'pos', 'target', 'fov', 'orbit', 'path', 'look', 'lead', 'drop', 'keys'],
+    'toon.move.keys': ['pos', 'target', 'fov', 'roll', 'orbit', 'focus', 'aperture'],
   };
   // The ranges compose-api.md (and layers-character.md, layers-figure.md) give as "Khoảng nên dùng". Outside -> WARN.
   const RANGES = {
@@ -56,7 +66,9 @@
     cloth: { amp: [0, 0.07], wavelength: [0.3, 1.5], speed: [0.2, 1.5], strip: [1, 4], gain: [0.5, 3], feather: [0.02, 0.2] },
     breath: { amp: [0.002, 0.015], period: [2.5, 5], width: [0, 0.5] },
     poses: { fps: [8, 12], blend: [0, 2] },
-    camera: { zoom: [0.9, 1.25], center: [0, 0.35] },
+    camera: { zoom: [0.9, 1.25], center: [0, 0.35], focus: [0.05, 2], aperture: [0, 16] },
+    'camera.keys': { zoom: [0.9, 1.25], lens: [0.8, 1.3], center: [0, 0.35], shake: [0, 3], focus: [0.05, 2], aperture: [0, 16] },
+    'toon.camera': { fov: [10, 90], aperture: [0, 16] },
     'camera.shake': { amp: [0, 3], freq: [0.3, 1], roll: [0, 0.1] },
     'camera.events': { zoom: [0, 0.04], kick: [0, 3], dur: [0.2, 1.5] },
     'mist.band': { alpha: [0, 1], breathe: [0, 1] },
@@ -71,6 +83,7 @@
   // Kit warnings that do not change what is drawn (everything else does: a rig held still, a value capped, a
   // default colour): WARN, not ERROR.
   const BENIGN = [/^anchors for .* were written for .*: scaled$/, /: a stretch of \d+ px between two pauses is shorter than one step/];
+  const TOON_BENIGN = [/draws no depth of field/];     // TOON.report() lines that change nothing drawn: WARN
   const EDGE = /^plate (\S+) shows its edge: up to \+([\d.]+) % extra zoom(?:, first at ([\d.]+) s)?$/;
   const EDGE_ERROR = 1;                       // % of extra zoom above which a showing edge is an ERROR (else WARN)
 
@@ -216,7 +229,29 @@
 
   // Wraps the kit's calls for the time of one dry run: their options are checked, a figure's height on screen is
   // measured. Returns a function that puts everything back.
-  function instrument(r) {
+  // The keys of a track checked against the shot being drawn (state.scene): the camera's in film time, the TOON
+  // camera's in shot time, any other track in either. A value outside a documented range (camera.keys) -> WARN.
+  function checkTrack(r, state, track, name) {
+    const sc = state.scene;
+    if (!Array.isArray(track) || !sc) return;
+    const key = `${sc.from}|${name}`;
+    if (state.checked.get(key) === track) return;
+    state.checked.set(key, track);
+    const time = /^camera\./.test(name) ? 'film' : /^toon\./.test(name) ? 'shot' : undefined;
+    const notes = [], shot = (sc.draw && sc.draw.name) || null;
+    for (const p of C.keys.check(track, { from: sc.from, to: sc.to, name, time, shot, notes })) r.error(p);
+    for (const n of notes) r.warn(n);
+    const m = name.match(/^camera\.keys\.(\w+)$/), range = m && RANGES['camera.keys'][m[1]];
+    if (range) {
+      for (const k of track) {
+        if (k && fin(k.v) && (k.v < range[0] - 1e-9 || k.v > range[1] + 1e-9)) {
+          r.warn(`COMPOSE.camera keys.${m[1]}: ${k.v} at t=${k.t} is outside the documented ${range[0]}..${range[1]}`, `range:keys:${m[1]}`);
+        }
+      }
+    }
+  }
+
+  function instrument(r, state = { scene: null, checked: new Map(), seen: new Set() }) {
     const undo = [];
     const wrap = (host, name, fn) => {
       if (!host || typeof host[name] !== 'function') return;
@@ -230,10 +265,19 @@
       rangesOf(r, label, o, kind);
       return orig.apply(self, args);
     };
+    if (typeof C.keys === 'function') {           // every key track evaluated during the run, against its shot
+      const orig = C.keys;
+      C.keys = Object.assign(function (track, t, name = 'track') {
+        if (!obj(track)) checkTrack(r, state, track, name);
+        return orig.call(this, track, t, name);
+      }, orig);
+      undo.push(() => { C.keys = orig; });
+    }
     wrap(C, 'camera', (orig, self, args) => {
       const o = args[1];
       keysOf(r, 'COMPOSE.camera', o, 'camera', 'warn');
       rangesOf(r, 'COMPOSE.camera', o, 'camera');
+      if (obj(o) && obj(o.keys)) keysOf(r, 'COMPOSE.camera keys', o.keys, 'camera.keys', 'warn');
       if (obj(o)) {
         if (obj(o.shake)) { keysOf(r, 'COMPOSE.camera shake', o.shake, 'camera.shake', 'warn'); rangesOf(r, 'COMPOSE.camera shake', o.shake, 'camera.shake'); }
         for (const e of Array.isArray(o.events) ? o.events : []) { keysOf(r, 'COMPOSE.camera events', e, 'camera.events', 'warn'); rangesOf(r, 'COMPOSE.camera events', e, 'camera.events'); }
@@ -268,20 +312,57 @@
       if (!crowd) { keysOf(r, 'COMPOSE.figure.draw', o, 'figure.draw', 'warn'); rangesOf(r, 'COMPOSE.figure.draw', o, 'figure.draw'); }
       const s = orig.apply(self, args);
       if (s && st && st.cam) {
-        const zd = 1 + (st.cam.z - 1) * s.depth, share = (s.h * zd) / ((st.H && st.k ? st.H / st.k : 0) || C.STAGE.H);
+        const zd = st.zoomAt ? st.zoomAt(s.depth) : 1 + (st.cam.z - 1) * s.depth, share = (s.h * zd) / ((st.H && st.k ? st.H / st.k : 0) || C.STAGE.H);
         if (share > 0.25 + 1e-9) {
           r.warn(`${s.name} is ${(share * 100).toFixed(0)} % of the frame height on screen (height ${Math.round(s.h)} px, camera zoom ${zd.toFixed(2)} at its depth) at ${st.t.toFixed(2)} s: over the 25 % of a figure; a smaller height or less push-in`, `figure-screen:${s.name}`);
         }
       }
       return s;
     });
+    const T = root.TOON;
+    if (state.toon && T && typeof T.frameState === 'function') wrap(T, 'render', (orig, self, args) => toonFrame(r, state, T, args));
     return () => { while (undo.length) undo.pop()(); };
+  }
+
+  // A TOON frame in a dry run: its frame state only (pose, camera, focus), nothing drawn; its scene checked once.
+  function toonFrame(r, state, T, [, W, H, scene, t]) {
+    const sc = state.scene, where = `shot ${(sc && sc.draw && sc.draw.name) || '?'}`;
+    if (!obj(scene)) { r.error(`${where}: TOON.render got no scene object`); return null; }
+    if (!state.seen.has(where)) {
+      state.seen.add(where);
+      keysOf(r, `${where} scene`, scene, 'toon.scene', 'warn');
+      if (!T.LOOKS[scene.look]) r.error(`${where}: look '${scene.look}' is not registered (tools/toon/looks.json: ${Object.keys(T.LOOKS).join(', ')})`);
+      for (const p of Array.isArray(scene.post) ? scene.post : []) {
+        const id = typeof p === 'string' ? p : p && p.id;
+        if (!T.POSTS.includes(id)) r.error(`${where}: post '${id}' is not registered (${T.POSTS.join(', ')})`);
+      }
+      const cam = scene.camera;
+      if (obj(cam)) {
+        keysOf(r, `${where} camera`, cam, 'toon.camera', 'warn');
+        rangesOf(r, `${where} camera`, cam, 'toon.camera');
+        const m = cam.move, len = sc ? sc.to - sc.from : null;
+        if (obj(m)) {
+          keysOf(r, `${where} camera.move`, m, 'toon.move', 'warn');
+          if (obj(m.keys)) keysOf(r, `${where} camera.move.keys`, m.keys, 'toon.move.keys', 'warn');
+          if (Array.isArray(m.t) && fin(len) && m.t.some((x) => fin(x) && (x < -1e-9 || x > len + 1e-9))) {
+            r.warn(`${where}: camera.move.t [${m.t.join(', ')}] goes outside the shot [0, ${+len.toFixed(6)}] (shot time): the next shot cuts the move`);
+          }
+        }
+      }
+    }
+    const fs = T.frameState(W, H, scene, t), c = fs && fs.P && fs.P.cam;
+    const ok = c && [...c.pos, ...c.target, c.fov, c.roll].every(fin) && c.fov > 0 && c.fov < 180;
+    if (!ok) r.error(`${where}: the camera is not finite at ${fin(t) ? t.toFixed(2) : t} s (pos ${c && c.pos}, target ${c && c.target}, fov ${c && c.fov})`, `toon-cam:${where}`);
+    if (fs && fs.focus && !(fin(fs.focus.dist) && fin(fs.focus.aperture))) r.error(`${where}: focus is not finite at ${t.toFixed(2)} s`, `toon-focus:${where}`);
+    return fs;
   }
 
   // The dry run: every SCENES shot at fps frames per second of film time, into a canvas of size S (default the stage).
   function run(film = {}) {
     const r = newReport();
-    if (!C.ready) { r.error('the plates are not loaded (COMPOSE.load must run before COMPOSE.preflight.run)'); return r; }
+    const toon = !!film.toon;
+    if (toon && !(root.TOON && typeof root.TOON.frameState === 'function')) { r.error('toon: true but the TOON kit is not loaded'); return r; }
+    if (!toon && !C.ready) { r.error('the plates are not loaded (COMPOSE.load must run before COMPOSE.preflight.run)'); return r; }
     const scenes = Array.isArray(film.scenes) ? film.scenes : [];
     const duration = Number(film.duration), fps = Math.max(1, Number(film.fps) || 12);
     if (!scenes.length) { r.error('SCENES is empty: nothing to check'); return r; }
@@ -292,13 +373,15 @@
       if (!obj(sc) || typeof sc.draw !== 'function') r.error(`SCENES[${i}]: no draw function`);
       else if (!(fin(sc.from) && fin(sc.to) && sc.to > sc.from)) r.error(`SCENES[${i}] (${sc.draw.name || 'shot'}): from ${sc.from} / to ${sc.to} is not a time span`);
     });
-    const restore = instrument(r);
+    const state = { scene: null, checked: new Map(), seen: new Set(), toon };
+    const restore = instrument(r, state);
     try {
       const n = Math.ceil(duration * fps - 1e-9);
       for (let f = 0; f < n; f++) {
         const t = f / fps;
         const sc = scenes.find((s) => obj(s) && t >= s.from && t < s.to) || scenes[scenes.length - 1];
         if (!obj(sc) || typeof sc.draw !== 'function') continue;
+        state.scene = sc;
         const k = C.clamp((t - sc.from) / ((sc.to - sc.from) || 1));
         try {
           if (g.setTransform) g.setTransform(1, 0, 0, 1, 0, 0);
@@ -325,6 +408,12 @@
       } else if (BENIGN.some((re) => re.test(msg))) r.warn(`kit: ${msg}`);
       else r.error(`kit: ${msg}`);
     }
+    if (toon) {
+      for (const line of root.TOON.report()) {
+        const msg = line.replace(/^toon: /, '');
+        if (TOON_BENIGN.some((re) => re.test(msg))) r.warn(`toon: ${msg}`); else r.error(`toon: ${msg}`);
+      }
+    }
     return r;
   }
 
@@ -333,5 +422,5 @@
     if (film.plates) merge(r, plates(film.plates, film));
     return merge(r, run(film));
   };
-  Object.assign(C.preflight, { KEYS, RANGES, plates, run, anchorsOf, needsOf, EDGE_ERROR });
+  Object.assign(C.preflight, { KEYS, RANGES, plates, run, anchorsOf, needsOf, EDGE_ERROR, TOON_BENIGN });
 })(typeof window !== 'undefined' ? window : globalThis);

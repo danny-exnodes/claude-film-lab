@@ -452,6 +452,7 @@ def _still_scene(a, bl, extra):
         with open(os.path.join(work, "render.json"), encoding="utf-8") as f:
             info = bl.check_device(json.load(f), "still")      # #115: Cycles on the GPU only
         bl.move_new(os.path.join(work, "beauty", f"{a.frame:04d}.png"), a.out)
+        info = finish_still(a, info, a.out, bl)
         side = os.path.splitext(a.out)[0] + ".render.json"
         if not os.path.exists(side):
             bl.write_json(side, info)
@@ -459,9 +460,29 @@ def _still_scene(a, bl, extra):
         raise bl.Failed(f"Blender finished without the frame ({e.filename})")
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print(f"still frame {a.frame} {info['size'][0]}x{info['size'][1]} {info['engine']} · "
+    size = info.get("output_size") or info["size"]
+    print(f"still frame {a.frame} {size[0]}x{size[1]} {info['engine']} · "
           f"{info['mean_seconds_per_frame']} s -> {a.out}")
     return 0
+
+
+def finish_still(a, info, png, bl):
+    """#155 (N6): a preset with render_height renders the still smaller than the spec/--size: upscale the png to that
+    size the way render upscales its mp4 (render.json `output_size`, `upscale`). Called by blender.py cmd_still and
+    _still_scene. -> info."""
+    spec_size, size = info.get("spec_size"), info.get("size")
+    if not (info.get("preset") and spec_size and size) or list(spec_size) == list(size):
+        return info
+    preset = _preset(a, bl)
+    if not (preset and preset.get("upscale")):
+        return info
+    try:
+        how = fr.upscale_png(png, spec_size, bl.ffmpeg_path())
+    except (RuntimeError, OSError, ImportError) as e:
+        raise bl.Failed(f"still: upscale {size[0]}x{size[1]} -> {spec_size[0]}x{spec_size[1]} failed ({e}); "
+                        f"the {size[0]}x{size[1]} frame is kept at {png}")
+    print(f"blender: still upscaled {size[0]}x{size[1]} -> {spec_size[0]}x{spec_size[1]} ({how})", flush=True)
+    return dict(info, output_size=list(spec_size), upscale=how)
 
 
 # ------------------------------------------------------------------ playblast
@@ -528,10 +549,18 @@ def cmd_bench(a, bl):
         raise bl.Refused("--presets: at least one preset")
     if a.reference in names:
         names.remove(a.reference)
+    data = None
+    if getattr(a, "presets_file", None):
+        try:
+            data = rp.load(a.presets_file)
+        except (OSError, ValueError) as e:
+            raise bl.Refused(f"--presets-file {a.presets_file}: cannot read ({e})")
+    if spec_path and getattr(a, "subject", "auto") not in (None, "", "auto", "none"):
+        raise bl.Refused("--subject: the subject mask of bench needs --scene FILE.blend (shot3d.json: not yet)")
     presets = {}
     for nm in [a.reference] + names:
         try:
-            presets[nm] = rp.get(nm)
+            presets[nm] = rp.get(nm, data)
         except rp.PresetError as e:
             raise bl.Refused(str(e))
     if spec_path:
@@ -569,6 +598,11 @@ def cmd_bench(a, bl):
 
 def _bench_extra(a, bl, preset, frames, spec_path):
     extra = ["--frames", ",".join(map(str, frames)), "--preset", preset["name"]]
+    if getattr(a, "presets_file", None):
+        extra += ["--presets-file", os.path.abspath(a.presets_file)]
+    subject = getattr(a, "subject", "auto")
+    if not spec_path and preset["name"] == a.reference and subject not in (None, "", "none"):
+        extra += ["--subject-mask", subject]           # #164: mask of the subject on the reference frames
     if spec_path:
         extra += ["--passes", "none"]
         eng = preset["engine"] if preset["engine"] in bl.spec.ENGINES else None
@@ -605,21 +639,43 @@ def _bench_run(a, bl, bm, presets, frames, spread, run, total, size, spec_path, 
                         "engine": info.get("engine"), "size": info.get("size"), "dir": nm}
     ref = a.reference
     png = lambda nm, f: os.path.join(out, nm, "beauty", f"{f:04d}.png")
-    ref_flicker = bm.flicker([bm.load_gray(png(ref, f)) for f in run]) if len(run) > 1 else None
+    mpath = lambda f: os.path.join(out, ref, "mask", f"{f:04d}.png")
+    have_mask = all(os.path.isfile(mpath(f)) for f in frames)        # #164: the reference rendered a subject mask
+    masks = {f: bm.load_mask(mpath(f)) for f in frames} if have_mask else {}
+    if have_mask and not any(m.any() for m in masks.values()):
+        masks, have_mask = {}, False                                   # subject never on screen: no subject gate
+    ref_flicker = (bm.flicker([bm.load_gray(png(ref, f)) for f in run], masks=[masks[f] for f in run] if masks else None)
+                   if len(run) > 1 else None)
     rows[ref]["flicker"] = ref_flicker
     for nm in presets:
         if nm == ref:
             rows[nm]["ssim"] = 1.0
             rows[nm]["flicker_ratio"] = 1.0
+            if have_mask:
+                rows[nm]["subject_ssim"], rows[nm]["subject_flicker_ratio"] = 1.0, 1.0
             continue
-        s = [bm.ssim(bm.load_gray(png(nm, f)), bm.load_gray(png(ref, f))) for f in spread]
+        s, sub = [], []
+        for f in spread:
+            x, r = bm.load_gray(png(nm, f)), bm.load_gray(png(ref, f))
+            s.append(bm.ssim(x, r))
+            v = bm.ssim(x, r, mask=masks[f]) if have_mask else None
+            if v is not None:
+                sub.append(v)
         rows[nm]["ssim"] = round(sum(s) / len(s), 4) if s else None
-        fl = bm.flicker([bm.load_gray(png(nm, f)) for f in run]) if len(run) > 1 else None
+        fl = (bm.flicker([bm.load_gray(png(nm, f)) for f in run], masks=[masks[f] for f in run] if masks else None)
+              if len(run) > 1 else None)
         rows[nm]["flicker"] = fl
         rows[nm]["flicker_ratio"] = (round(fl["tex"] / ref_flicker["tex"], 3)
                                      if fl and ref_flicker and fl.get("tex") and ref_flicker.get("tex") else None)
+        if have_mask:
+            rows[nm]["subject_ssim"] = round(sum(sub) / len(sub), 4) if sub else None
+            rows[nm]["subject_ssim_min"] = round(min(sub), 4) if sub else None
+            rows[nm]["subject_flicker_ratio"] = (round(fl["subject"] / ref_flicker["subject"], 3)
+                                                 if fl and ref_flicker and fl.get("subject") and ref_flicker.get("subject")
+                                                 else None)
     cand = {nm: r for nm, r in rows.items() if nm != ref}
-    picked, verdict, closest = fr.pick(cand, a.ssim_min, a.flicker_max, a.budget_min)
+    picked, verdict, closest = fr.pick(cand, a.ssim_min, a.flicker_max, a.budget_min,
+                                       subject_ssim_min=a.subject_ssim_min, subject_flicker_max=a.subject_flicker_max)
     mid = spread[len(spread) // 2]
     sheet = bm.contact_sheet([(f"{nm} · {rows[nm]['seconds_per_frame']} s/f · SSIM {rows[nm].get('ssim')}",
                                png(nm, mid)) for nm in presets], os.path.join(out, "sheet.png"),
@@ -628,7 +684,12 @@ def _bench_run(a, bl, bm, presets, frames, spread, run, total, size, spec_path, 
             "kind": "shot3d" if spec_path else "blend", "frames": {"spread": spread, "run": run, "total": total},
             "size": list(size), "reference": ref, "presets": rows,
             "rule": {"ssim_min": a.ssim_min, "flicker_max": a.flicker_max, "budget_min": a.budget_min,
+                     "subject_ssim_min": a.subject_ssim_min if have_mask else None,
+                     "subject_flicker_max": a.subject_flicker_max if have_mask else None,
                      "pick": "fastest preset that passes"},
+            "subject": {"mask": have_mask, "arg": a.subject,
+                        "share": (ref_flicker or {}).get("subject_share") if have_mask else None},
+            "presets_file": os.path.abspath(a.presets_file) if a.presets_file else None,
             "verdict": verdict, "passed": [nm for nm, v in verdict.items() if v["pass"]], "picked": picked,
             "closest": closest}
     bl.write_json(os.path.join(out, "bench.json"), data)
@@ -636,7 +697,9 @@ def _bench_run(a, bl, bm, presets, frames, spread, run, total, size, spec_path, 
     for nm, r in rows.items():
         v = verdict.get(nm)
         lines.append(f"  {nm:<18} {r['seconds_per_frame']} s/frame -> {r['minutes']} min · SSIM {r.get('ssim')} · "
-                     f"flicker {r.get('flicker_ratio')}x · VRAM {r.get('vram_peak_mib')} MiB"
+                     f"flicker {r.get('flicker_ratio')}x"
+                     + (f" · subject SSIM {r.get('subject_ssim')} flicker {r.get('subject_flicker_ratio')}x"
+                        if have_mask else "") + f" · VRAM {r.get('vram_peak_mib')} MiB"
                      + ("" if v is None else (" · PASS" if v["pass"] else " · fail: " + "; ".join(v["why"]))))
     lines.append(f"picked: {picked} -> blender.py render ... --preset {picked}" if picked else
                  f"no preset passes (closest: {closest}); keep --preset {ref} or loosen --budget-min")
@@ -900,6 +963,15 @@ def add_parsers(sp, common, review_arg, bl):
     q.add_argument("--budget-min", type=float, default=50.0, help="projected minutes for the whole shot (default 50)")
     q.add_argument("--ssim-min", type=float, default=0.85, help="SSIM vs the reference (default 0.85)")
     q.add_argument("--flicker-max", type=float, default=1.35, help="flicker vs the reference's (default 1.35x)")
+    q.add_argument("--subject", default="auto", metavar="auto|none|NAME,NAME",
+                   help="--scene: objects/collections of the subject, masked on the reference (#164); auto = "
+                        "collection film_subject / bench_creature or objects with film_subject (default)")
+    q.add_argument("--subject-ssim-min", type=float, default=fr.SUBJECT_SSIM_MIN,
+                   help=f"SSIM inside the subject mask (default {fr.SUBJECT_SSIM_MIN})")
+    q.add_argument("--subject-flicker-max", type=float, default=fr.SUBJECT_FLICKER_MAX,
+                   help=f"flicker of the subject blocks vs the reference's (default {fr.SUBJECT_FLICKER_MAX}x)")
+    q.add_argument("--presets-file", default=None, metavar="F.json",
+                   help="candidates from another render_presets.json (ablations; render.json profile_file)")
     q.add_argument("--dry-run", action="store_true")
     q.add_argument("--timeout", type=float, default=None)
     review_arg(q)

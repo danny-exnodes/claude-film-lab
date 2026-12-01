@@ -39,11 +39,74 @@ class TestPresets(unittest.TestCase):
             for sec, keys in rp.SECTIONS.items():
                 for k in (p.get(sec) or {}):
                     self.assertIn(k, keys, f"{name}.{sec}.{k}")
-            for k, v in (p.get("measured") or {}).items():
+            for k, v in (p.get("measured_v1_flycam") or {}).items():
                 if k != "date":
-                    self.assertTrue(isinstance(v, (int, float, list)), f"{name}.measured.{k}")
-        text = json.dumps(data)
+                    self.assertTrue(isinstance(v, (int, float, list)), f"{name}.measured_v1_flycam.{k}")
+            for load in rp.BENCH_LOADS:
+                for k, v in ((p.get("measured") or {}).get(load) or {}).items():
+                    self.assertTrue(isinstance(v, (int, float, list, bool)), f"{name}.measured.{load}.{k}")
+        text = json.dumps(data).replace("measured_v1_flycam", "")
         self.assertNotRegex(text, r"[A-Za-z]:[\\/]|/projects/|/out/|son-hai|saban|flycam", "no paths or project names")
+
+    def test_device_and_outputs_every_preset_gpu_png(self):
+        # #130: every preset names a GPU backend and its beauty output; there is no CPU value
+        data = rp.load()
+        for name in rp.names(data):
+            p = rp.get(name, data)
+            self.assertIn(p["device"], ("optix", "cuda"), name)
+            self.assertIn(p["outputs"]["beauty"], ("png8", "png16"), name)
+        self.assertNotIn("cpu", rp.DEVICES)
+        bad = json.loads(json.dumps(data))
+        bad["presets"]["final"]["device"] = "cpu"
+        bad["presets"]["eevee-fast"]["outputs"] = {"beauty": "exr16"}
+        bad["presets"]["cycles-fast"]["outputs"] = {"beauty": "png8", "depth": "png16"}
+        del bad["presets"]["playblast-wb"]["device"]
+        errs = "\n".join(rp.validate(bad))
+        for frag in ("final.device: 'cpu' is not one of optix, cuda", "eevee-fast.outputs.beauty: exr16 is the EXR "
+                     "opt-in", "cycles-fast.outputs: an object", "playblast-wb: missing 'device'"):
+            self.assertIn(frag, errs)
+        self.assertEqual(rp.color_depth(rp.get("cycles-fast")), "8")
+        self.assertEqual(rp.color_depth(dict(outputs={"beauty": "png16"})), "16")
+        self.assertEqual(rp.color_depth(None), "8")
+
+    def test_device_env(self):
+        p = rp.get("cycles-fast")
+        self.assertEqual(rp.device_env(p, {})["FILM_BLENDER_DEVICE"], "OPTIX")
+        self.assertEqual(rp.device_env(dict(p, device="cuda"), {})["FILM_BLENDER_DEVICE"], "CUDA")
+        self.assertEqual(rp.device_env(p, {"FILM_BLENDER_DEVICE": "CUDA"})["FILM_BLENDER_DEVICE"], "CUDA",
+                         "the variable still wins (diagnosis run)")
+        self.assertNotIn("FILM_BLENDER_DEVICE", rp.device_env(None, {}))
+
+    def test_profile_sha256_ignores_notes_and_numbers(self):
+        p = rp.get("cycles-fast")
+        info = rp.profile(p)
+        self.assertEqual(info["profile"], "cycles-fast")
+        self.assertRegex(info["profile_sha256"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("profile_file", info)
+        same = dict(p, note="other words", measured={"date": "2030-01-01"}, measured_v1_flycam=None)
+        self.assertEqual(rp.profile_sha256(same), info["profile_sha256"])
+        self.assertNotEqual(rp.profile_sha256(dict(p, samples=16)), info["profile_sha256"])
+        self.assertEqual(rp.profile(None), {"profile": None, "profile_sha256": None})
+        self.assertIn("profile_file", rp.profile(p, "/elsewhere/presets.json"))
+
+    def test_measured_is_bench_v2_with_history(self):
+        data = rp.load()
+        cf = data["presets"]["cycles-fast"]
+        self.assertEqual(cf["measured_v1_flycam"]["seconds_per_frame"], 2.56, "the 2026-11-30 numbers stay as history")
+        for name in ("final", "cycles-fast", "eevee-fast"):
+            m = data["presets"][name]["measured"]
+            self.assertTrue(m["scene"].startswith("bench-v2"), name)
+            self.assertIn("M", m, name)
+            self.assertIn("RTX", m["machine"], name)
+        bad = json.loads(json.dumps(data))
+        bad["presets"]["final"]["measured"]["M"]["fps_ish"] = 1
+        bad["presets"]["final"]["measured"]["X"] = {}
+        bad["presets"]["eevee-fast"]["measured"].pop("date")
+        bad["presets"]["cycles-fast"]["measured_v1_flycam"]["scene"] = "flycam2"
+        errs = "\n".join(rp.validate(bad))
+        for frag in ("final.measured.M.fps_ish: unknown key", "final.measured.X: unknown key",
+                     "eevee-fast.measured: missing 'date'", "measured_v1_flycam.scene: unknown key"):
+            self.assertIn(frag, errs)
 
     def test_validate_catches_mistakes(self):
         good = rp.load()
@@ -57,7 +120,7 @@ class TestPresets(unittest.TestCase):
         bad["presets"]["final"]["measured"]["scene"] = "my project"
         errs = "\n".join(rp.validate(bad))
         for frag in ("cycles.max_bounce: not a whitelisted", "cycles-fast.samples", "use_raytracing: must be bool",
-                     "unknown key 'colour'", "base: 'nope'", "playblast-wb.mist", "measured.scene"):
+                     "unknown key 'colour'", "base: 'nope'", "playblast-wb.mist", "measured.scene: numbers come from"):
             self.assertIn(frag, errs)
         with self.assertRaises(rp.PresetError):
             rp.get("nope")
@@ -135,6 +198,20 @@ class TestFastRender(helpers.TmpDirCase, unittest.TestCase):
         res["fast2"] = {"minutes": 20, "ssim": 0.9, "flicker_ratio": 1.1}
         self.assertEqual(fr.pick(res)[0], "fast2", "the fastest passing preset")
 
+    def test_pick_subject_gate(self):
+        # #164: a preset that passes on the whole frame but breaks the subject (black hair) is not picked
+        res = {"eevee": {"minutes": 1, "ssim": 0.89, "flicker_ratio": 1.05, "subject_ssim": 0.55,
+                         "subject_flicker_ratio": 1.1},
+               "cyc": {"minutes": 5, "ssim": 0.95, "flicker_ratio": 1.2, "subject_ssim": 0.9,
+                       "subject_flicker_ratio": 1.6}}
+        picked, verdict, closest = fr.pick(res)
+        self.assertIsNone(picked)
+        self.assertIn(f"subject SSIM 0.55 < {fr.SUBJECT_SSIM_MIN}", verdict["eevee"]["why"])
+        self.assertIn(f"subject flicker 1.60x > {fr.SUBJECT_FLICKER_MAX}x", verdict["cyc"]["why"])
+        self.assertEqual(fr.pick(res, subject_ssim_min=None, subject_flicker_max=None)[0], "eevee", "gate off")
+        res["eevee"]["subject_ssim"] = None             # no mask measured: the subject checks do not apply
+        self.assertEqual(fr.pick(res)[0], "eevee")
+
     def test_vram_poller(self):
         vals = iter([7000, 9100, 8000] + [None] * 1000)
         with fr.VramPoller(query=lambda: next(vals), every=0.01) as vp:
@@ -172,6 +249,38 @@ class TestMetrics(unittest.TestCase):
         self.assertGreater(noisy["tex"], 3 * max(moving["tex"], 0.1))
         with self.assertRaises(ValueError):
             bm.flicker([frame(0, 0, 0)])
+
+    def test_subject_metrics(self):
+        # #164: SSIM and flicker inside a subject mask see a local error the whole frame hides
+        import numpy as np
+        rng = np.random.default_rng(2)
+        yy, xx = np.mgrid[0:360, 0:640]
+        ref = (128 + 60 * np.sin(xx * 0.3) * np.cos(yy * 0.25)).astype("float32")
+        mask = np.zeros(ref.shape, bool)
+        mask[150:200, 280:360] = True                  # 1.7 % of the frame
+        broken = ref.copy()
+        broken[mask] = 0.0                             # the creature's hair rendered black
+        self.assertGreater(bm.ssim(broken, ref), 0.95, "the whole frame barely notices")
+        self.assertLess(bm.ssim(broken, ref, mask=mask), 0.2)
+        self.assertIsNone(bm.ssim(ref, ref, mask=np.zeros(ref.shape, bool)))
+        frames = [ref + rng.normal(0, 1, ref.shape) for _ in range(3)]
+        noisy = [f.copy() for f in frames]
+        for f in noisy:
+            f[mask] += rng.normal(0, 25, int(mask.sum()))
+        a = bm.flicker(frames, radius=2, masks=[mask] * 3)
+        b = bm.flicker(noisy, radius=2, masks=[mask] * 3)
+        self.assertGreater(b["subject"], 4 * a["subject"])
+        self.assertLess(b["tex"], 1.5 * a["tex"], "the frame-wide median hides it")
+        self.assertGreater(a["subject_share"], 0)
+        self.assertNotIn("subject", bm.flicker(frames, radius=2))
+
+    def test_mp4_frames_are_selected_by_number_at_any_fps(self):
+        # R4 checklist 5: a 25/30 fps mp4 was seeked with 24 fps (start/24 s) -> wrong frames
+        cmd = bm.mp4_cmd("ffmpeg", "c.mp4", 50, 25)
+        vf = cmd[cmd.index("-vf") + 1]
+        self.assertTrue(vf.startswith("select=gte(n\\,50),"), vf)
+        self.assertNotIn("-ss", cmd)
+        self.assertEqual(cmd[cmd.index("-frames:v") + 1], "25")
 
 
 class TestRenderPreset(FastCase):
@@ -369,6 +478,36 @@ class TestScene(FastCase):
         self.assertTrue((self.tmp / "look_v01.render.json").is_file())
         self.assertEqual(self.opt(self.calls()[-1], "--frames"), "3")
 
+    @unittest.skipUnless(bm, "numpy / Pillow not installed")
+    def test_still_with_render_height_preset_is_upscaled(self):
+        # #155 (N6): still --preset cycles-fast --size 1920x1080 rendered 1280x720 and said nothing
+        from PIL import Image
+        self.no_ffmpeg()                                # Pillow path (the lab PC has no ffmpeg on PATH)
+        png = self.tmp / "s_v01.png"
+        code, so, err = self.run_cli("still", "--scene", self.blend, "--frame", "2", "--out", png, "--preset",
+                                     "cycles-fast", "--size", "1920x1080")
+        self.assertEqual(code, 0, err)
+        with Image.open(png) as im:
+            self.assertEqual(im.size, (1920, 1080))
+        info = json.loads((self.tmp / "s_v01.render.json").read_text())
+        self.assertEqual((info["size"], info["output_size"]), ([1280, 720], [1920, 1080]))
+        self.assertIn("lanczos", info["upscale"])
+        self.assertIn("1920x1080", so)
+        self.assertFalse(list(self.tmp.glob(".*.up.png")), "no temp file left")
+        # a shot3d still goes through blender.py cmd_still: same upscale
+        self.spec_path.write_text(json.dumps(shot(size=[1920, 1080])), encoding="utf-8")
+        png2 = self.tmp / "s_v02.png"
+        code, so, err = self.run_cli("still", self.spec_path, "--frame", "1", "--out", png2, "--preset", "cycles-fast")
+        self.assertEqual(code, 0, err)
+        with Image.open(png2) as im:
+            self.assertEqual(im.size, (1920, 1080))
+        # a preset without render_height: nothing to do
+        png3 = self.tmp / "s_v03.png"
+        code, so, err = self.run_cli("still", "--scene", self.blend, "--frame", "2", "--out", png3, "--preset", "final",
+                                     "--size", "320x180")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("output_size", json.loads((self.tmp / "s_v03.render.json").read_text()))
+
     def test_check_scene_inspects(self):
         os.environ["FAKE_INSPECT"] = json.dumps({"warnings": ["host grass: LOD by camera distance per frame"],
                                                  "info": ["mist fog: shown solid"], "hosts": [{}], "mist": [{}]})
@@ -473,6 +612,63 @@ class TestPlayblastBench(FastCase):
         self.assertEqual(self.calls(), [])
         code, so, err = self.run_cli("bench", self.spec_path, "--out", self.tmp / "b", "--presets", "nope")
         self.assertEqual(code, 2)
+        code, so, err = self.run_cli("bench", self.spec_path, "--out", self.tmp / "b", "--subject", "hero")
+        self.assertEqual(code, 2)
+        self.assertIn("needs --scene", err)
+
+    @unittest.skipUnless(bm, "numpy / Pillow not installed")
+    def test_bench_scene_subject_gate(self):
+        # #164: eevee-fast passes on the whole frame but its subject (centre box) is black -> not picked
+        blend = self.tmp / "bench.blend"
+        blend.write_bytes(b"BLENDER-fake")
+        os.environ.update(FAKE_BLEND_RANGE="1:24", FAKE_BLEND_SIZE="160x90",
+                          FAKE_NOISE=json.dumps({"final": 1.0, "cycles-fast": 1.5, "eevee-fast": 1.0}),
+                          FAKE_TIMES=json.dumps({"final": 9.0, "cycles-fast": 1.0, "eevee-fast": 0.5}),
+                          FAKE_SUBJECT_BLACK=json.dumps(["eevee-fast"]))
+        out = self.tmp / "bench"
+        with mock.patch.object(fastcli(self.bl), "VRAM_QUERY", lambda: 1):
+            code, so, err = self.run_cli("bench", "--scene", blend, "--out", out, "--spread", "6", "--run", "3",
+                                         "--budget-min", "5", "--ssim-min", "0.5")
+        self.assertEqual(code, 0, err + so)
+        calls = self.calls()[1:]                       # [0] = scenetools info
+        self.assertEqual(self.opt(calls[0], "--subject-mask"), "auto", "the reference renders the mask")
+        self.assertIsNone(self.opt(calls[1], "--subject-mask"), "candidates do not")
+        data = json.loads((out / "bench.json").read_text())
+        self.assertTrue(data["subject"]["mask"])
+        ev = data["presets"]["eevee-fast"]
+        self.assertGreater(ev["ssim"], 0.5)
+        self.assertLess(ev["subject_ssim"], fr.SUBJECT_SSIM_MIN)
+        self.assertFalse(data["verdict"]["eevee-fast"]["pass"])
+        self.assertTrue(any("subject SSIM" in w for w in data["verdict"]["eevee-fast"]["why"]))
+        self.assertEqual(data["picked"], "cycles-fast")
+        self.assertIn("subject SSIM", (out / "bench.txt").read_text())
+        # no subject in the scene: no mask, the gate is off (eevee-fast is the fastest passing one)
+        os.environ["FAKE_SUBJECT"] = "0"
+        with mock.patch.object(fastcli(self.bl), "VRAM_QUERY", lambda: 1):
+            code, so, err = self.run_cli("bench", "--scene", blend, "--out", self.tmp / "bench2", "--spread", "6",
+                                         "--run", "3", "--budget-min", "5", "--ssim-min", "0.5")
+        self.assertEqual(code, 0, err + so)
+        data = json.loads((self.tmp / "bench2" / "bench.json").read_text())
+        self.assertFalse(data["subject"]["mask"])
+        self.assertEqual(data["picked"], "eevee-fast")
+
+    def test_bench_presets_file(self):
+        alt = json.loads((BL / "render_presets.json").read_text(encoding="utf-8"))
+        alt["presets"]["cf-s16"] = {"base": "cycles-fast", "samples": 16, "note": "ablation"}
+        pf = self.tmp / "alt.json"
+        pf.write_text(json.dumps(alt), encoding="utf-8")
+        with mock.patch.object(fastcli(self.bl), "VRAM_QUERY", lambda: 1):
+            code, so, err = self.run_cli("bench", self.spec_path, "--out", self.tmp / "b", "--presets", "cf-s16",
+                                         "--presets-file", pf, "--spread", "2", "--run", "2")
+        self.assertEqual(code, 0, err + so)
+        call = self.calls()[-1]
+        self.assertEqual(self.opt(call, "--preset"), "cf-s16")
+        self.assertEqual(Path(self.opt(call, "--presets-file")), pf.resolve())
+        data = json.loads((self.tmp / "b" / "bench.json").read_text())
+        self.assertEqual(data["presets_file"], str(pf.resolve()))
+        info = json.loads((self.tmp / "b" / "cf-s16" / "render.json").read_text())
+        self.assertEqual(info["profile"], "cf-s16")
+        self.assertEqual(info["profile_file"], str(pf.resolve()))
 
     @unittest.skipUnless(bm, "numpy / Pillow not installed")
     def test_flicker_cli(self):
@@ -598,6 +794,67 @@ class TestPresetsInBlender(unittest.TestCase):
         res = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("RESULT "))[7:])
         self.assertTrue(res["changed"])
         self.assertEqual(res["near_verts"], 8, "the scatter point on the path gets the near LOD (a cube, 8 vertices)")
+
+    def _blend(self, tmp):
+        """A tiny saved .blend (camera + cube, Cycles) for blendscene.py / scene.py --scene-mode."""
+        blend = os.path.join(tmp, "t.blend")
+        script = textwrap.dedent(f"""
+            import bpy
+            sc = bpy.context.scene
+            sc.render.engine = "CYCLES"; sc.render.resolution_x, sc.render.resolution_y = 1920, 1080
+            sc.frame_start, sc.frame_end = 1, 4
+            bpy.ops.wm.save_as_mainfile(filepath={blend!r})
+            """)
+        r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr", script],
+                           capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+        return blend
+
+    def _run(self, blend, script, args):
+        r = subprocess.run([BLENDER, "-b", "--factory-startup", blend, "--python-exit-code", "1", "-P", str(BL / script),
+                            "--"] + args, capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+        return r
+
+    def test_lod_default_profile_and_scene_mode_preset(self):
+        # #155: no preset -> LOD off (the file's look is kept); with a preset -> auto. scene_mode applies --preset
+        # (it was ignored). #130: render.json profile + profile_sha256. Nothing is rendered (--no-render).
+        rp_ = helpers.load("blender/render_presets.py", "film_rp_inbl")
+        if SCRATCH:
+            os.makedirs(os.path.join(SCRATCH, "tmp"), exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=os.path.join(SCRATCH, "tmp") if SCRATCH else None) as tmp:
+            blend = self._blend(tmp)
+            r = self._run(blend, "blendscene.py", ["--out", os.path.join(tmp, "a"), "--no-render"])
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+            a = json.loads(Path(tmp, "a", "render.json").read_text())
+            self.assertEqual(a["lod"]["mode"], "off")
+            self.assertIsNone(a["profile"])
+            r = self._run(blend, "blendscene.py", ["--out", os.path.join(tmp, "b"), "--no-render", "--preset",
+                                                   "cycles-fast"])
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+            b = json.loads(Path(tmp, "b", "render.json").read_text())
+            self.assertEqual(b["lod"]["mode"], "auto")
+            self.assertEqual((b["profile"], b["size"]), ("cycles-fast", [1280, 720]))
+            self.assertEqual(b["profile_sha256"], rp_.profile_sha256(rp_.get("cycles-fast")))
+            self.assertRegex(b["device"], r"^(OPTIX|CUDA)")
+            spec = Path(tmp, "s.json")
+            spec.write_text(json.dumps({"version": 1, "size": [1920, 1080], "fps": 24, "seconds": 0.25, "seed": 1,
+                                        "look": "grey-layout", "assets": [{"id": "hero", "src": "preset:giot"}],
+                                        "camera": {"move": "push-in", "from": [0, -6, 1.5], "target": "hero"},
+                                        "passes": []}))
+            r = self._run(blend, "scene.py", ["--spec", str(spec), "--out", os.path.join(tmp, "c"), "--scene-mode",
+                                              "--engine", "cycles", "--preset", "cycles-fast", "--no-render"])
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+            c = json.loads(Path(tmp, "c", "render.json").read_text())
+            self.assertEqual((c["preset"], c["size"], c["spec_size"], c["samples"]),
+                             ("cycles-fast", [1280, 720], [1920, 1080], 8))
+            self.assertEqual(c["preset_skipped"], [])
+            self.assertEqual(c["lod"]["mode"], "auto")
+            self.assertEqual(c["profile_sha256"], b["profile_sha256"])
+            r = self._run(blend, "scene.py", ["--spec", str(spec), "--out", os.path.join(tmp, "d"), "--scene-mode",
+                                              "--keep-engine", "--no-render"])
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+            d = json.loads(Path(tmp, "d", "render.json").read_text())
+            self.assertEqual((d["preset"], d["size"], d["lod"]["mode"]), (None, [1920, 1080], "off"))
 
 
 if __name__ == "__main__":

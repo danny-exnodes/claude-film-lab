@@ -4,26 +4,28 @@
   "presets": {
     "final": {
       "note": "as authored: the spec's / .blend's engine, size, samples and mist (reference R0 of bench)",
-      "engine": null, "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
+      "engine": null, "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": null, "motion_blur": null, "persistent_data": true, "mist": "keep",
       "requires_bench": false,
-      "measured": {"seconds_per_frame": 15.2, "minutes_per_shot": 255, "frames": 1008, "size": [1920, 1080],
+      "measured": null,
+      "measured_v1_flycam": {"seconds_per_frame": 15.2, "minutes_per_shot": 255, "frames": 1008, "size": [1920, 1080],
                    "instances": 286076, "date": "2026-11-30"}
     },
     "cycles-fast": {
       "note": "default final preset (F4): Cycles 1280x720 8 spp, adaptive 0.06, OIDN, short bounces, cheap mist, motion blur, Lanczos + unsharp upscale to the spec size",
-      "engine": "cycles", "render_height": 720, "upscale": "lanczos-unsharp", "samples": 8, "adaptive_threshold": 0.06,
+      "engine": "cycles", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": 720, "upscale": "lanczos-unsharp", "samples": 8, "adaptive_threshold": 0.06,
       "denoise": "oidn", "png_compression": 1, "motion_blur": 0.5, "persistent_data": true, "mist": "cheap",
       "cycles": {"max_bounces": 4, "diffuse_bounces": 2, "glossy_bounces": 2, "transmission_bounces": 4,
                  "transparent_max_bounces": 6, "use_light_tree": false, "auto_scrambling_distance": true,
                  "volume_step_rate": 4.0, "volume_max_steps": 128},
       "requires_bench": false,
-      "measured": {"seconds_per_frame": 2.56, "minutes_per_shot": 43, "frames": 1008, "size": [1280, 720],
+      "measured": null,
+      "measured_v1_flycam": {"seconds_per_frame": 2.56, "minutes_per_shot": 43, "frames": 1008, "size": [1280, 720],
                    "instances": 286076, "ssim": 0.887, "flicker_vs_final": 1.28, "date": "2026-11-30"}
     },
     "eevee-fast": {
       "note": "EEVEE 1080p TAA 8, screen ray tracing at half resolution, Fast GI, volumetrics to 3 km, one motion blur step (frame_set loop)",
-      "engine": "eevee", "render_height": null, "upscale": null, "samples": 8, "adaptive_threshold": null,
+      "engine": "eevee", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": 8, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": 1, "motion_blur": 0.5, "persistent_data": true, "mist": "keep",
       "eevee": {"use_raytracing": true, "ray_tracing_method": "SCREEN", "ray_tracing_options.resolution_scale": "2",
                 "ray_tracing_options.use_denoise": true, "use_fast_gi": true, "use_shadows": true,
@@ -31,12 +33,13 @@
                 "use_volume_custom_range": true, "volumetric_start": 0.1, "volumetric_end": 3000.0,
                 "volumetric_samples": 32, "volumetric_tile_size": "8", "motion_blur_steps": 1},
       "requires_bench": false,
-      "measured": {"seconds_per_frame": 1.81, "minutes_per_shot": 30, "frames": 1008, "size": [1920, 1080],
+      "measured": null,
+      "measured_v1_flycam": {"seconds_per_frame": 1.81, "minutes_per_shot": 30, "frames": 1008, "size": [1920, 1080],
                    "instances": 286076, "date": "2026-11-30"}
     },
     "playblast-wb": {
       "note": "motion review (playblast --size, default 960x540): Workbench studio light, cavity, material colours, no blur, mist hidden",
-      "engine": "workbench", "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
+      "engine": "workbench", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": 15, "motion_blur": 0, "persistent_data": true, "mist": "hide",
       "workbench": {"render_aa": "8", "shading.light": "STUDIO", "shading.color_type": "MATERIAL",
                     "shading.show_shadows": true, "shading.shadow_intensity": 0.35, "shading.show_cavity": true,
@@ -45,7 +48,7 @@
     },
     "playblast-eevee": {
       "note": "motion review with light: EEVEE TAA 4, no ray tracing, volumetrics to 2 km in 8 px tiles, no blur",
-      "engine": "eevee", "render_height": null, "upscale": null, "samples": 4, "adaptive_threshold": null,
+      "engine": "eevee", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": 4, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": 15, "motion_blur": 0, "persistent_data": true, "mist": "keep",
       "eevee": {"use_raytracing": false, "use_shadows": true, "shadow_ray_count": 1, "shadow_step_count": 4,
                 "use_volumetric_shadows": false, "use_volume_custom_range": true, "volumetric_start": 0.1,

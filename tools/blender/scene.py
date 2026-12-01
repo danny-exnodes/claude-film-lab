@@ -68,6 +68,7 @@ render_presets = _load("render_presets")
 lodpath = _load("lodpath")
 mist = _load("mist")
 gpudevice = _load("gpudevice")
+DENOISE_ON_GPU = False          # OIDN on the CPU after every Cycles frame; #159 measures the GPU denoiser
 
 
 def say(msg):
@@ -91,8 +92,12 @@ def parse(argv):
     p.add_argument("--allow-rotation-jumps", action="store_true",
                    help="a 360-degree rotation step is a warning in render.json instead of an error")
     p.add_argument("--pose-only", action="store_true", help="build and pose the shot, write pose.json, render nothing")
+    p.add_argument("--no-render", action="store_true", help="--scene-mode: set everything up, write render.json, render "
+                                                             "nothing (tests)")
     p.add_argument("--preset", default=None)
-    p.add_argument("--lod-mode", default="auto", choices=("auto", "path", "camera", "off"))
+    p.add_argument("--lod-mode", default=None, choices=("auto", "path", "camera", "off"),
+                   help="default: auto with --preset, off without (#155: a plain render keeps the file's LOD)")
+    p.add_argument("--presets-file", default=None, help="render_presets.json to read --preset from (bench ablations)")
     p.add_argument("--mist", default=None, choices=mist.MODES)
     p.add_argument("--scene-mode", action="store_true",
                    help="the .blend Blender opened is the scene (blender.py --scene): keep its world, sun, volumes, "
@@ -445,7 +450,14 @@ def _head_point(state, bone_name):
 
 
 # ------------------------------------------------------------------ engine, camera, compositor
-def setup_engine(sc, engine, samples, seed):
+def load_preset(a):
+    """The --preset of render_presets.json (or of --presets-file, bench ablations) with its base merged; None."""
+    if not a.preset:
+        return None
+    return render_presets.get(a.preset, render_presets.load(a.presets_file) if a.presets_file else None)
+
+
+def setup_engine(sc, engine, samples, seed, preset=None):
     if engine == "eevee":
         sc.render.engine = "BLENDER_EEVEE"
         sc.eevee.taa_render_samples = samples
@@ -458,8 +470,9 @@ def setup_engine(sc, engine, samples, seed):
     sc.cycles.use_denoising = True
     sc.cycles.denoiser = "OPENIMAGEDENOISE"
     if hasattr(sc.cycles, "denoising_use_gpu"):
-        sc.cycles.denoising_use_gpu = False
-    return gpudevice.use_gpu(sc, say=say)            # OptiX explicitly (CUDA by FILM_BLENDER_DEVICE); no GPU: exit
+        sc.cycles.denoising_use_gpu = DENOISE_ON_GPU     # #159 (a preset's cycles.denoising_use_gpu wins)
+    # the preset's device (OptiX by default; FILM_BLENDER_DEVICE=CUDA wins); no GPU: exit, never the CPU
+    return gpudevice.use_gpu(sc, say=say, env=render_presets.device_env(preset))
 
 
 def sensor_height(size):
@@ -771,11 +784,11 @@ def write_pose(out, objects, camera, world, scene_info, frames=(1,)):
     say(f"pose.json: {len(data['objects'])} objects, camera {data['camera']}, world {data['world']} (nothing rendered)")
 
 
-def _cycles_device(sc):
+def _cycles_device(sc, preset=None):
     """A kept Cycles scene on the GPU: --factory-startup resets the preferences (no compute device), so the device is
     always set explicitly (tools/blender/gpudevice.py: OptiX, CUDA by FILM_BLENDER_DEVICE; no GPU -> exit, never the
-    CPU, #115). -> device label."""
-    return gpudevice.use_gpu(sc, say=say)
+    CPU, #115); the preset's device unless FILM_BLENDER_DEVICE is set. -> device label."""
+    return gpudevice.use_gpu(sc, say=say, env=render_presets.device_env(preset))
 
 
 def scene_mode(a, shot):
@@ -789,6 +802,10 @@ def scene_mode(a, shot):
     W, H, fps, n = spec.timeline(shot, a.preview)
     if a.size:
         W, H = (int(x) for x in a.size.lower().split("x"))
+    spec_size = (W, H)
+    preset = load_preset(a)                 # #155: --preset applies in scene mode too (size, engine, samples, mist, LOD)
+    if preset:
+        W, H = render_presets.render_size(preset, spec_size)
     frames = spec.parse_frames(a.frames, n) if a.frames else list(range(1, n + 1))
     seed = int(shot["seed"])
     start = int(sc.frame_start)
@@ -812,16 +829,17 @@ def scene_mode(a, shot):
     sc.render.image_settings.media_type = "IMAGE"
     sc.render.image_settings.file_format = "PNG"
     sc.render.image_settings.color_mode = "RGB"
-    sc.render.image_settings.color_depth = "8"
+    sc.render.image_settings.color_depth = render_presets.color_depth(preset)
     blend_engine = sc.render.engine
     keep = a.keep_engine and not (blend_engine.startswith("BLENDER_EEVEE") and a.engine == "cycles")
+    skipped = []
     if a.pose_only:                       # no engine or GPU setup: nothing is rendered
         device, samples = "none (pose only)", None
     elif keep:
         if blend_engine == "CYCLES":
             if a.samples:
                 sc.cycles.samples = a.samples
-            device = _cycles_device(sc)
+            device = _cycles_device(sc, preset)
             samples = sc.cycles.samples
         else:
             if a.samples and blend_engine.startswith("BLENDER_EEVEE"):
@@ -830,8 +848,14 @@ def scene_mode(a, shot):
             samples = getattr(sc.eevee, "taa_render_samples", None)
     else:
         engine = a.engine or shot["engine"]
-        samples = a.samples or shot.get("samples") or (64 if engine == "cycles" else 32)
-        device = setup_engine(sc, engine, samples, seed)
+        samples = (preset or {}).get("samples") or a.samples or shot.get("samples") or (64 if engine == "cycles" else 32)
+        device = setup_engine(sc, engine, samples, seed, preset)
+    if preset and not a.pose_only:
+        before_engine = sc.render.engine
+        skipped = render_presets.apply(sc, preset, say)
+        if sc.render.engine != before_engine:          # the preset switched the kept engine
+            device = _cycles_device(sc, preset) if sc.render.engine == "CYCLES" else "GPU (EEVEE)"
+        samples = sc.cycles.samples if sc.render.engine == "CYCLES" else getattr(sc.eevee, "taa_render_samples", None)
     if shot["passes"] and a.passes not in ("", "none"):
         say("--scene-mode: no depth/normal/line/mask passes (the scene's compositor is kept)")
     coll = sc.collection
@@ -877,6 +901,17 @@ def scene_mode(a, shot):
         if scam is None:
             place_camera(cam, spec.camera_at(shot, t, fps))
 
+    lod, mist_info = None, None
+    if not a.pose_only:                  # #155: LOD (default auto with a preset, off without) and the preset's mist
+        lod_mode = a.lod_mode or ("auto" if preset else "off")
+        mode = a.mist or (preset or {}).get("mist", "keep")
+        pts = []
+        if lod_mode != "off" or mode == "cheap":
+            pts = (lodpath.sample_camera(sc, scam, range(start, start + n)) if scam is not None
+                   else [c["pos"] for c in _shot_cams(shot, fps, n)])
+        lod = lodpath.apply_scene(sc, pts, lod_mode, say=say)
+        box = mist.path_box(pts, mist.DEFAULTS["far"]) if (mode == "cheap" and pts) else None
+        mist_info = mist.apply(sc, mode, box=box, say=say)
     with open(blend, "rb") as f:
         bsha = hashlib.sha256(f.read()).hexdigest()
     scene_info = {"file": blend, "sha256": bsha, "camera": a.scene_camera}
@@ -889,7 +924,7 @@ def scene_mode(a, shot):
     os.makedirs(os.path.join(out, "beauty"), exist_ok=True)
     times = []
     t_all = time.perf_counter()
-    for i, f in enumerate(frames, 1):
+    for i, f in enumerate([] if a.no_render else frames, 1):
         pose(f)
         sc.render.filepath = os.path.join(out, "beauty", f"{f:04d}.png")
         t0 = time.perf_counter()
@@ -912,9 +947,12 @@ def scene_mode(a, shot):
             range(frames[0], frames[-1] + 1)) else frames, "preview": bool(a.preview), "samples": samples, "seed": seed,
         "passes": [], "depth_range": shot["depth_range"], "masks": [],
         "camera": a.scene_camera or shot["camera"]["move"], "seconds_per_frame": times,
-        "mean_seconds_per_frame": round(sum(times) / len(times), 3), "total_seconds": round(total, 2), "mp4": mp4,
+        "mean_seconds_per_frame": round(sum(times) / len(times), 3) if times else None, "total_seconds": round(total, 2), "mp4": mp4,
         "scene": scene_info, "scene_frames": [start, start + n - 1],
         "world": sc.world.name if sc.world else None,
+        "preset": preset["name"] if preset else None, "render_size": [W, H], "spec_size": list(spec_size),
+        "preset_skipped": skipped, "lod": lod, "mist": mist_info, **render_presets.profile(preset, a.presets_file),
+        "denoising_use_gpu": getattr(sc.cycles, "denoising_use_gpu", None) if sc.render.engine == "CYCLES" else None,
     }
     if ACTIONS:
         info["actions"] = ACTIONS
@@ -954,7 +992,8 @@ def main():
     if a.size:
         W, H = (int(x) for x in a.size.lower().split("x"))
     frames = spec.parse_frames(a.frames, n) if a.frames else list(range(1, n + 1))
-    preset = render_presets.get(a.preset) if a.preset else None
+    preset = load_preset(a)
+    a.lod_mode = a.lod_mode or ("auto" if preset else "off")         # #155: no preset -> the file's LOD is kept
     if preset and preset["engine"] in spec.ENGINES:
         shot["engine"] = preset["engine"]
     spec_size = (W, H)
@@ -983,8 +1022,8 @@ def main():
     sc.render.image_settings.media_type = "IMAGE"
     sc.render.image_settings.file_format = "PNG"
     sc.render.image_settings.color_mode = "RGB"
-    sc.render.image_settings.color_depth = "8"
-    device = "none (pose only)" if a.pose_only else setup_engine(sc, engine, samples, seed)
+    sc.render.image_settings.color_depth = render_presets.color_depth(preset)
+    device = "none (pose only)" if a.pose_only else setup_engine(sc, engine, samples, seed, preset)
     if engine == "cycles" and cfg.get("adaptive") and not a.pose_only:          # noise threshold: fewer samples where the frame is clean
         sc.cycles.use_adaptive_sampling = True
         sc.cycles.adaptive_threshold = float(cfg["adaptive"])
@@ -1140,7 +1179,9 @@ def main():
     info["dof"] = ({"enabled": dof_on, "fstop": dof["fstop"], "blades": dof["blades"], "space": dof["space"],
                     "no_dof": bool(a.no_dof), "focus": focus_log} if dof else None)
     info["checks"] = {"rotation": rot, "rotation_jumps_allowed": bool(a.allow_rotation_jumps)}
-    info.update(preset=preset["name"] if preset else None, render_size=[W, H], spec_size=list(spec_size), **fast)
+    info.update(preset=preset["name"] if preset else None, render_size=[W, H], spec_size=list(spec_size), **fast,
+                **render_presets.profile(preset, a.presets_file),
+                denoising_use_gpu=getattr(sc.cycles, "denoising_use_gpu", None) if engine == "cycles" else None)
     if tstate:
         c = tstate["camera"]
         info["turntable"] = {"asset": tstate["asset"]["id"], "fill": tstate["tt"]["fill"], "front": tstate["tt"]["front"],

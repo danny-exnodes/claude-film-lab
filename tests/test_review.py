@@ -346,14 +346,18 @@ class TestFiles(ServerCase):
         csp = h["content-security-policy"]
         script = re.search(r"script-src ([^;]+)", csp).group(1).split()
         digest = base64.b64encode(hashlib.sha256(IMPORTMAP.encode()).digest()).decode()
-        self.assertEqual(script, ["'self'", f"'sha256-{digest}'"])
+        self.assertEqual(script, ["'self'", "'wasm-unsafe-eval'", f"'sha256-{digest}'"])   # Draco decoders
         self.assertIn("default-src 'none'", csp)
         self.assertIn("connect-src 'self' blob:", csp)       # GLTFLoader fetch()es a GLB's embedded textures
         self.assertIn("img-src 'self' data: blob:", csp)
         self.assertIn("frame-ancestors 'none'", csp)
-        self.assertNotIn("unsafe-eval", csp)
+        self.assertNotIn("'unsafe-eval'", csp)            # WebAssembly may compile; JavaScript eval never
         code, h, _ = self.get("/app.js")
         self.assertEqual((code, h["content-type"]), (200, "text/javascript; charset=utf-8"))
+        (self.web / "draco_decoder.wasm").write_bytes(bytes([0, 97, 115, 109, 1, 0, 0, 0]))
+        code, h, _ = self.get("/draco_decoder.wasm")
+        self.assertEqual((code, h["content-type"]), (200, "application/wasm"))
+        self.assertEqual(server.WEB_TYPES[".wasm"], "application/wasm")
         self.assertIn("content-security-policy", self.get("/api/builds")[1])
         self.assertEqual(self.get("/missing.js")[0], 404)
 
@@ -610,14 +614,63 @@ class TestReviewCli(TmpDirCase, unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             code, out, err = run_main(review.main, ["publish-video", str(mp4), "--build", "clip1", "--label", "H3"])
             self.assertEqual(code, 0, err)
-            self.assertEqual(fake.types(), ["build", "render", "done"])
+            self.assertEqual(fake.types(), ["build", "video", "done"])          # the Video section (#82)
             self.assertEqual(fake.events[1]["video"], "clip1/clip.mp4")
+            self.assertEqual(fake.events[1]["label"], "H3")
             self.assertEqual(run_main(review.main, ["publish-video", str(mp4), "--build", "../x", "--label", "y"])[0], 2)
             self.assertEqual(run_main(review.main, ["publish-model", str(self.tmp / "no.glb"), "--build", "m"])[0], 2)
         with mock.patch.dict(os.environ, dict(env, FILM_REVIEW_URL=f"http://127.0.0.1:{free_port()}")):
             code, _, err = run_main(review.main, ["publish-video", str(mp4), "--build", "clip1", "--label", "H3"])
         self.assertEqual(code, 1)
         self.assertIn("not delivered", err)
+
+
+def dockerignore_rules(text):
+    """.dockerignore -> [(regex, exclusion)] like Docker's patternmatcher (Go filepath.Match plus '**')."""
+    out = []
+    for line in text.splitlines():
+        p = line.strip()
+        if not p or p.startswith("#"):
+            continue
+        excl = not p.startswith("!")
+        p = p.lstrip("!").strip().strip("/")
+        p = re.sub(r"/+", "/", p)
+        rx, i = "^", 0
+        while i < len(p):
+            c = p[i]
+            if c == "*":
+                if p[i + 1:i + 2] == "*":
+                    i += 1
+                    if p[i + 1:i + 2] == "/":
+                        i += 1
+                    rx += ".*" if i + 1 >= len(p) else "(.*/)?"
+                else:
+                    rx += "[^/]*"
+            elif c == "?":
+                rx += "[^/]"
+            elif c == "\\" and i + 1 < len(p):
+                i += 1
+                rx += re.escape(p[i])
+            elif c in "[]":
+                rx += c
+            else:
+                rx += re.escape(c)
+            i += 1
+        out.append((re.compile(rx + "$"), excl))
+    return out
+
+
+def dockerignored(rules, path):
+    """True when Docker leaves `path` (relative to the build context) out: MatchesOrParentMatches."""
+    matched = False
+    parts = path.split("/")
+    for rx, excl in rules:
+        if excl == matched:
+            continue
+        hit = bool(rx.match(path)) or any(rx.match("/".join(parts[:i + 1])) for i in range(len(parts) - 1))
+        if hit:
+            matched = excl
+    return matched
 
 
 class TestContainerFiles(unittest.TestCase):
@@ -638,6 +691,45 @@ class TestContainerFiles(unittest.TestCase):
         self.assertIn("HEALTHCHECK", text)
         self.assertNotRegex(text, r"pip |npm |apk add|curl |wget ")
 
+    def test_dockerignore_admits_every_copy(self):
+        """#83: every COPY source of the Dockerfile is in the build context (Docker's .dockerignore semantics: the
+        last matching pattern wins, '!' re-includes, a pattern also matches a parent folder, '**' any depth)."""
+        root = REPO / "tools" / "review"
+        rules = dockerignore_rules((root / ".dockerignore").read_text(encoding="utf-8"))
+        text = re.sub(r"\\\n", " ", (root / "Dockerfile").read_text(encoding="utf-8"))
+        sources = []
+        for line in text.splitlines():
+            words = line.split()
+            if not words or words[0].upper() not in ("COPY", "ADD"):
+                continue
+            if any(w.startswith("--from=") for w in words):
+                continue
+            args = [w for w in words[1:] if not w.startswith("--")]
+            sources += args[:-1]
+        self.assertIn("tags.json", sources)
+        self.assertIn("pipelines.json", sources)
+        for src in sources:
+            path = root / src
+            self.assertTrue(path.exists(), f"COPY {src}: no such file in tools/review/")
+            files = [src] if path.is_file() else [p.relative_to(root).as_posix() for p in path.rglob("*")
+                                                  if p.is_file() and not p.name.endswith(".tmp")]
+            if path.is_dir():
+                files += [f"{src}/index.html", f"{src}/app.js"]
+            for f in files:
+                self.assertFalse(dockerignored(rules, f), f"COPY {src}: .dockerignore leaves {f} out of the context")
+
+    def test_dockerignore_matcher(self):
+        old = dockerignore_rules("# before #83\n*\n!server.py\n!web\n!web/**\nweb/**/*.tmp\n")
+        self.assertTrue(dockerignored(old, "tags.json"), "the v1.5.0 file left tags.json out (the #83 bug)")
+        self.assertFalse(dockerignored(old, "server.py"))
+        self.assertFalse(dockerignored(old, "web/app.js"))
+        self.assertFalse(dockerignored(old, "web/vendor/three/build/three.module.js"))
+        self.assertTrue(dockerignored(old, "web/vendor/x.tmp"))
+        self.assertTrue(dockerignored(old, "client.py"))
+        sub = dockerignore_rules("docs\n!docs/keep/**\n")
+        self.assertTrue(dockerignored(sub, "docs/a.md"), "a pattern matches a parent folder")
+        self.assertFalse(dockerignored(sub, "docs/keep/b.md"))
+
     def test_server_and_client_are_stdlib_only(self):
         stdlib = set(sys.stdlib_module_names)
         for name in ("server.py", "client.py", "review.py", "vendor_three.py", "monitor.py", "watch.py", "preview.py"):
@@ -655,7 +747,7 @@ class TestBlenderHook(tb.FakeBlenderCase):
         super().setUp()
         self.fake = FakeIngest()
         self.addCleanup(self.fake.stop)
-        self.renv = mock.patch.dict(os.environ, {"FILM_REVIEW_URL": self.fake.url,
+        self.renv = mock.patch.dict(os.environ, {"FILM_REVIEW_URL": self.fake.url, "FILM_FFMPEG": "off",
                                                  "FILM_REVIEW_MEDIA": str(self.tmp / "media")})
         self.renv.start()
         self.addCleanup(self.renv.stop)
@@ -668,12 +760,13 @@ class TestBlenderHook(tb.FakeBlenderCase):
         types = self.fake.types()
         self.assertEqual(types[0], "build")
         self.assertEqual(self.fake.events[0]["status"], "rendering")
-        self.assertEqual(types[-3:], ["job", "render", "done"])
+        self.assertEqual(types[-3:], ["job", "video", "done"])          # mp4s go to the Video section (#82)
         jobs = self.fake.of("job")
         self.assertEqual((jobs[0]["status"], jobs[0]["tool"], jobs[-1]["status"]), ("running", "blender", "done"))
-        r = self.fake.of("render")[0]
+        r = self.fake.of("video")[0]
         self.assertEqual(r["video"], "shot-a/beauty.mp4")              # Blender's own encoder (no ffmpeg)
-        self.assertEqual(r["image"], "shot-a/0001.png")
+        self.assertEqual(r["poster"], "shot-a/0001.png")               # the first frame is the poster
+        self.assertEqual((r["engine"], r["label"], r["video_kind"]), ("blender", "shot", "render"))
         self.assertTrue((self.tmp / "media" / "shot-a" / "beauty.mp4").is_file())
 
     def test_env_and_progress(self):
@@ -734,6 +827,7 @@ class TestComfyHook(tc.ComfyCase if tc else unittest.TestCase):
         self.addCleanup(self.fake.stop)
         os.environ["FILM_REVIEW_URL"] = self.fake.url
         os.environ["FILM_REVIEW_MEDIA"] = str(self.tmp / "media")
+        os.environ["FILM_FFMPEG"] = "off"
 
     def test_run_publishes_job_and_clip(self):
         self.server()
@@ -741,9 +835,12 @@ class TestComfyHook(tc.ComfyCase if tc else unittest.TestCase):
         self.assertEqual(code, 0, se)
         self.assertEqual(self.fake.types()[0], "build")
         self.assertEqual(self.fake.events[0]["kind"], "clip")
-        self.assertEqual(self.fake.types()[-3:], ["job", "render", "done"])
-        r = self.fake.of("render")[0]
-        self.assertEqual((r["video"], r["engine"], r["frames"]), ("clip-a/ep01_s03_clip_v01.mp4", "comfy:h3-i2v", 124))
+        self.assertEqual(self.fake.types()[-3:], ["job", "video", "done"])     # the Video section (#82)
+        r = self.fake.of("video")[0]
+        self.assertEqual((r["video"], r["engine"], r["frames"]), ("clip-a/ep01_s03_clip_v01.mp4", "comfy-h3", 124))
+        self.assertEqual((r["label"], r["shot"], r["version"], r["video_kind"]),
+                         ("ep01_s03_clip_v01", "s03", 1, "clip"))
+        self.assertEqual(r["source"]["workflow"], "h3-i2v")
         self.assertEqual((self.tmp / "media" / "clip-a" / "ep01_s03_clip_v01.mp4").read_bytes(), tc.MP4)
         self.assertEqual(self.fake.of("job")[-1]["status"], "done")
         self.assertRegex(self.fake.of("job")[0]["job"], r"^comfy-[0-9a-f-]{36}$")   # monitor.py links prompt -> build
@@ -978,7 +1075,7 @@ class TestHooksNeverLeakPaths(tb.FakeBlenderCase):
         super().setUp()
         self.fake = FakeIngest()
         self.addCleanup(self.fake.stop)
-        self.renv = mock.patch.dict(os.environ, {"FILM_REVIEW_URL": self.fake.url,
+        self.renv = mock.patch.dict(os.environ, {"FILM_REVIEW_URL": self.fake.url, "FILM_FFMPEG": "off",
                                                  "FILM_REVIEW_MEDIA": str(self.tmp / "media")})
         self.renv.start()
         self.addCleanup(self.renv.stop)

@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "about": "Pipelines of the review web app (#80 #81 #82): tree sections, the asset stepper, the watcher's path rules (watch: first match wins, regex on the path relative to out/<project>/) and the server's read-time inference for builds published without asset/folder (infer: regex on the folded build id + title). Ids are slugs [a-z0-9-]. README: tools/review/README.md, sections Cây dự án and Trang tài sản.",
+  "sections": [
+    ["sinh-vat", "Sinh vật"],
+    ["boi-canh", "Bối cảnh"],
+    ["concept", "Concept / 2D"],
+    ["shot", "Shot"],
+    ["video", "Video"],
+    ["am-thanh", "Âm thanh"],
+    ["khac", "Khác"]
+  ],
+  "pipelines": {
+    "creature-blender": {
+      "label": "Sinh vật (Blender)",
+      "section": "sinh-vat",
+      "steps": [
+        {"id": "nghien-cuu", "label": "Nghiên cứu"},
+        {"id": "concept", "label": "Concept 2D (t2i)"},
+        {"id": "sua-concept", "label": "Sửa concept (Qwen-Edit)"},
+        {"id": "duyet-concept", "label": "DUYỆT concept", "gate": true},
+        {"id": "nen-trang", "label": "Ảnh nền trắng"},
+        {"id": "mesh", "label": "Phôi mesh (Hunyuan3D)"},
+        {"id": "retopo", "label": "Retopo"},
+        {"id": "chi-tiet", "label": "Chi tiết script (vây/lông/mắt)"},
+        {"id": "lookdev", "label": "Vật liệu / lookdev"},
+        {"id": "rig", "label": "Rig"},
+        {"id": "turntable", "label": "Turntable"},
+        {"id": "duyet-model", "label": "DUYỆT model", "gate": true}
+      ]
+    },
+    "location-blender": {
+      "label": "Bối cảnh (Blender)",
+      "section": "boi-canh",
+      "steps": [
+        {"id": "tham-khao", "label": "Tham khảo"},
+        {"id": "style-frame", "label": "Style frame"},
+        {"id": "blockout", "label": "Blockout"},
+        {"id": "dia-hinh", "label": "Địa hình / asset CC0"},
+        {"id": "anh-sang", "label": "Ánh sáng / HDRI"},
+        {"id": "grade", "label": "Grade"},
+        {"id": "duyet", "label": "DUYỆT", "gate": true}
+      ]
+    }
+  },
+  "watch": [
+    {"match": "^[^/]+/(?:clips|renders)/[^/]+\\.(?:png|jpe?g|webp)$", "skip": true},
+    {"match": "^(?P<episode>[^/_.][^/]*)/concepts/_edits/(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)_e\\d", "pipeline": "creature-blender", "step": "sua-concept", "section": "concept", "kind": "concept", "engine": "comfy-qwen"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/concepts/[^/]*sheet[^/]*$", "section": "concept", "build": "{project}-{episode}-concept", "kind": "concept"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/concepts/(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*)/", "pipeline": "creature-blender", "step": "concept", "section": "concept", "kind": "concept", "engine": "comfy-qwen"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/concepts/(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)_[^/]+$", "pipeline": "creature-blender", "step": "concept", "section": "concept", "kind": "concept", "engine": "comfy-qwen"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/concepts/[^/]+$", "section": "concept", "build": "{project}-{episode}-concept", "kind": "concept"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/hunyuan3d-tests/_inputs/(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)[_.]", "pipeline": "creature-blender", "step": "nen-trang", "section": "sinh-vat", "kind": "model"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/hunyuan3d-tests/(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*)/(?:[^/]+/)*[^/]*input[^/]*$", "pipeline": "creature-blender", "step": "nen-trang", "section": "sinh-vat", "kind": "model"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/hunyuan3d-tests/(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*)/", "pipeline": "creature-blender", "step": "mesh", "section": "sinh-vat", "kind": "model", "glb": true, "engine": "comfy-hunyuan3d"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/hunyuan3d-tests/[^/]+$", "section": "sinh-vat", "build": "{project}-{episode}-mesh", "kind": "model"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/style-frames/sf\\d+_(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)_", "pipeline": "location-blender", "step": "style-frame", "section": "boi-canh", "kind": "image"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/style-frames/[^/]+$", "section": "boi-canh", "build": "{project}-{episode}-style-frames", "kind": "image"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/renders3d/turntable-(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)(?:_v\\d+[^/]*)?/", "pipeline": "creature-blender", "step": "turntable", "section": "sinh-vat", "kind": "model", "video_kind": "turntable", "engine": "blender"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/renders3d/motion-(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)(?:_v\\d+)?(?:_[^/]*)?/", "pipeline": "creature-blender", "step": "rig", "section": "sinh-vat", "kind": "model", "video_kind": "motion", "engine": "blender"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/renders3d/location-(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)(?:_v\\d+[^/]*)?/", "pipeline": "location-blender", "step": "anh-sang", "section": "boi-canh", "kind": "render", "video_kind": "render", "engine": "blender"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/renders3d/(?P<shot>s\\d{2,3})(?![0-9])[^/]*/", "section": "shot", "build": "{project}-{episode}-{shot}", "kind": "render", "video_kind": "render", "engine": "blender"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/renders3d/(?P<item>[^/.][^/]*)/", "section": "khac", "build": "{project}-{episode}-{item}", "kind": "render", "video_kind": "render", "engine": "blender"},
+    {"match": "^characters/(?P<asset>[^/.][^/]*)/concepts?/", "pipeline": "creature-blender", "step": "concept", "section": "sinh-vat", "kind": "model", "slug_folder": true},
+    {"match": "^characters/(?P<asset>[^/.][^/]*)/(?:[^/]+/)*[^/]*lookdev[^/]*$", "pipeline": "creature-blender", "step": "lookdev", "section": "sinh-vat", "kind": "model", "slug_folder": true},
+    {"match": "^characters/(?P<asset>[^/.][^/]*)/(?:[^/]+/)*rig[^/]*$", "pipeline": "creature-blender", "step": "rig", "section": "sinh-vat", "kind": "model", "slug_folder": true},
+    {"match": "^characters/(?P<asset>[^/.][^/]*)/(?:[^/]+/)*[^/]*turntable[^/]*$", "pipeline": "creature-blender", "step": "turntable", "section": "sinh-vat", "kind": "model", "video_kind": "turntable", "slug_folder": true},
+    {"match": "^characters/(?P<asset>[^/.][^/]*)/", "pipeline": "creature-blender", "step": "chi-tiet", "section": "sinh-vat", "kind": "model", "slug_folder": true},
+    {"match": "^locations/(?P<asset>[^/.][^/]*)/(?:[^/]+/)*[^/]*grade[^/]*$", "pipeline": "location-blender", "step": "grade", "section": "boi-canh", "kind": "model", "slug_folder": true},
+    {"match": "^locations/(?P<asset>[^/.][^/]*)/(?:[^/]+/)*[^/]*(?:hdri|light|anh-sang)[^/]*$", "pipeline": "location-blender", "step": "anh-sang", "section": "boi-canh", "kind": "model", "slug_folder": true},
+    {"match": "^locations/(?P<asset>[^/.][^/]*)/(?:[^/]+/)*[^/]*(?:terrain|dia-hinh|dem)[^/]*$", "pipeline": "location-blender", "step": "dia-hinh", "section": "boi-canh", "kind": "model", "slug_folder": true},
+    {"match": "^locations/(?P<asset>[^/.][^/]*)/", "pipeline": "location-blender", "step": "blockout", "section": "boi-canh", "kind": "model", "slug_folder": true},
+    {"match": "^(?P<episode>[^/_.][^/]*)/clips/[^/]+\\.(?:mp4|m4v|webm|mov)$", "section": "video", "build": "{project}-{episode}-video", "kind": "clip", "video_kind": "clip"},
+    {"match": "^(?P<episode>[^/_.][^/]*)/renders/[^/]+\\.(?:mp4|m4v|webm|mov)$", "section": "video", "build": "{project}-{episode}-video", "kind": "clip"}
+  ],
+  "infer": [
+    {"match": "concept-_?edits", "pipeline": "creature-blender", "step": "sua-concept", "section": "concept", "per_step_asset": true},
+    {"match": "(?:^|-)concept-(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)(?:-v\\d+)?(?: |$)", "pipeline": "creature-blender", "step": "concept", "section": "concept"},
+    {"match": "(?:^|-)(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)-hunyuan(?:-phoi)?(?:-v\\d+)?(?: |$)", "pipeline": "creature-blender", "step": "mesh", "section": "sinh-vat"},
+    {"match": "(?:^|-)turntable-(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)(?:_v\\d+[^ ]*)?(?: |$)", "pipeline": "creature-blender", "step": "turntable", "section": "sinh-vat"},
+    {"match": "(?:^|-)motion-(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)(?:_v\\d+)?(?:_[^ ]*)?(?: |$)", "pipeline": "creature-blender", "step": "rig", "section": "sinh-vat"},
+    {"match": "(?:^|-)location-(?P<asset>[a-z0-9]+(?:-[a-z0-9]+)*?)(?:_v\\d+[^ ]*)?(?: |$)", "pipeline": "location-blender", "step": "anh-sang", "section": "boi-canh"},
+    {"match": "(?:^|-)q\\d\\dt\\d\\d-(?P<shot>s\\d{2,3})(?![0-9])", "section": "shot"},
+    {"match": "(?:^|-)ep\\d{2,3}-(?P<shot>s\\d{2,3})(?![0-9])", "section": "shot"}
+  ]
+}

@@ -34,6 +34,10 @@ class FakeReview:
         self.log.append(("render", self.bid, label, video))
         return self.ok
 
+    def video(self, path, label=None, **kw):
+        self.log.append(("video", self.bid, label, path, kw))
+        return self.ok
+
     def done(self, message=None):
         self.log.append(("done", self.bid, message))
         return True
@@ -106,7 +110,7 @@ class WatchCase(TmpDirCase, unittest.TestCase):
         for i in range(1, 11):
             self.touch(f"q01t03/renders3d/s21_preview/beauty/{i:04d}.png")
         self.touch("q01t03/renders3d/s21_preview/depth/0001.png")
-        self.touch("q01t03/concepts/c.png")                                          # not watched
+        self.touch("q01t03/concepts/c.png")                                          # an episode concept sheet
 
 
 class TestWatcher(WatchCase):
@@ -118,7 +122,7 @@ class TestWatcher(WatchCase):
         self.assertEqual(len(self.of("step")), 1, "an image is published on the scan after the one that saw it")
         r = w.scan()
         builds = {e[1]: e for e in self.of("build")}
-        self.assertEqual(set(builds), {"shk-phuong-hoang", "shk-dan-huyet", "shk-q01t03-s21"})
+        self.assertEqual(set(builds), {"shk-phuong-hoang", "shk-dan-huyet", "shk-q01t03-s21", "shk-q01t03-concept"})
         ph = builds["shk-phuong-hoang"]
         self.assertEqual((ph[2], ph[3]), ("Phượng hoàng", "model"))
         self.assertEqual(ph[4], {"kind": "model", "engine": "blender", "project": "shk", "subject": "phuong-hoang",
@@ -128,9 +132,11 @@ class TestWatcher(WatchCase):
         steps = {(e[1], e[2]) for e in self.of("step") if not str(e[3]).endswith(".glb")}
         self.assertEqual(steps, {("shk-phuong-hoang", "wip/ld01_front34"), ("shk-phuong-hoang", "wip/sheet"),
                                  ("shk-dan-huyet", "cave"), ("shk-q01t03-s21", "s21_keys/first"),
-                                 ("shk-q01t03-s21", "s21_keys_v02/last")})
-        renders = {(e[1], e[2]) for e in self.of("render")}
-        self.assertEqual(renders, {("shk-phuong-hoang", "turntable"), ("shk-q01t03-s21", "s21_preview/beauty")})
+                                 ("shk-q01t03-s21", "s21_keys_v02/last"), ("shk-q01t03-concept", "c")})
+        videos = {(e[1], e[2]) for e in self.of("video") + self.of("render")}       # mp4s: video events (#82)
+        self.assertEqual(videos, {("shk-phuong-hoang", "turntable"), ("shk-q01t03-s21", "s21_preview/beauty")})
+        kinds = {e[2]: e[4].get("video_kind") for e in self.of("video")}
+        self.assertEqual(kinds, {"turntable": "turntable", "s21_preview/beauty": "render"})
         glb = [e for e in self.of("step") if str(e[3]).endswith(".glb")]
         self.assertEqual(len(glb), 1)
         self.assertEqual(glb[0][2], "phuong-hoang.blend · GLB")

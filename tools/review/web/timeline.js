@@ -2,7 +2,7 @@
 // (waveform decoded with WebAudio), markers (clip first/last frames + your own), a draggable playhead, zoom,
 // frame-step, loop region, speed, mute, A/B compare with a split slider, notes, and "Export edit.json".
 // Nothing is edited on the server: the edit lives in this browser (localStorage) until you export it.
-import { h, api, mediaUrl, fmtTC, fmtDur, clamp, store } from './lib.js';
+import { h, api, mediaUrl, dlLink, fmtTC, fmtDur, clamp, store } from './lib.js';
 
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
 const STEPS = [1 / 24, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
@@ -575,7 +575,8 @@ export default async function mount(root, [buildId], live, alive0 = () => true) 
         h('div', { class: 'm', text: [r.build_title || r.build, r.duration ? `${r.duration.toFixed(2)} s` : null, r.engine].filter(Boolean).join(' · ') })),
       h('div', { class: 'b' },
         h('button', { text: '＋ Thêm', onclick: () => { clips.push(fromRender(r)); persist(); probeAll(); if (cur < 0) requestSeek(0); } }),
-        h('button', { text: 'B so sánh', onclick: () => setCompare(r) }))))));
+        h('button', { text: 'B so sánh', onclick: () => setCompare(r) }),
+        dlLink(r.original || r.video, '⤓'))))));
   }
 
   function numInput(value, onset) {
@@ -812,9 +813,11 @@ export default async function mount(root, [buildId], live, alive0 = () => true) 
   ro.observe(tracks);
 
   // ---------------------------------------------------------------- live library
-  const off = live.on('render', async () => {
+  const reloadLib = async () => {
     try { lib = (await api('renders')).renders; paintLib(); } catch (e) { /* keep the old list */ }
-  });
+  };
+  const offs = [live.on('render', reloadLib), live.on('video', reloadLib)];       // video rows: the Video section (#82)
+  const off = () => offs.forEach((f) => f());
 
   paintAll();
   if (compare.path && saved && saved.compare && saved.compare.path) paintCompare();

@@ -37,6 +37,27 @@ export function mediaUrl(rel) {
   return rel ? '/media/' + rel.split('/').map(encodeURIComponent).join('/') : null;
 }
 
+// A download link of a media file (#106): ?dl=1 makes the server answer Content-Disposition: attachment, so a phone
+// saves the mp4 instead of playing it inline.
+export function dlUrl(rel) {
+  const u = mediaUrl(rel);
+  return u ? u + '?dl=1' : null;
+}
+
+export function dlLink(rel, text = '⤓ Tải xuống') {
+  const name = String(rel || '').split('/').pop();
+  return h('a', { class: 'btn dl', href: dlUrl(rel), download: name, title: `Tải ${name}`, text });
+}
+
+export function fmtBytes(n) {
+  if (n == null) return '–';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let v = Number(n);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i += 1; }
+  return `${v < 10 && i ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
+}
+
 export function fmtDur(sec) {
   if (sec == null || !isFinite(sec)) return '–';
   sec = Math.max(0, sec);
@@ -104,7 +125,8 @@ export class Live {
   }
   connect() {
     this.es = new EventSource('/api/stream');
-    const names = ['hello', 'heartbeat', 'build', 'step', 'progress', 'render', 'job', 'done', 'fail', 'metrics', 'comfy'];
+    const names = ['hello', 'heartbeat', 'build', 'step', 'progress', 'render', 'job', 'done', 'fail', 'video', 'mark',
+      'metrics', 'comfy'];
     const own = new Set(['metrics', 'comfy']);         // machine events go to their own subscribers, never to '*'
     for (const name of names) {
       this.es.addEventListener(name, (e) => {

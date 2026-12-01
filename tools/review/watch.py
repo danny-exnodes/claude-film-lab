@@ -5,15 +5,24 @@
                                [--since 12] [--blender PATH] [--no-glb] [--max-glb-mb 60] [--decimate R] [--once]
 
 Agents write files; nobody calls the review client. This process scans <main checkout>/out/<project>/ every --interval
-seconds (`review.py watch <project>` runs it detached, pid in out/_review/watch-<project>.pid):
-  characters/<slug>/, locations/<slug>/   one build per slug (<project>-<slug>, kind model): every new or changed
+seconds (`review.py watch <project>` runs it detached, pid in out/_review/watch-<project>.pid; `review.py up` starts
+one per project). Every file is routed by the path rules of tools/review/pipelines.json (`watch`, first match wins;
+README "Watcher"): the build, the asset and its pipeline step (asset page, #81), the tree folder (#80), the video kind.
+  characters/<slug>/, locations/<slug>/   one build per asset (<project>-<slug>, kind model): every new or changed
                                           image (png/jpg/webp, any depth) is a step (a JPEG preview, 1280 px q82, when
-                                          Pillow is importable); an mp4 is a render; when <slug>.blend (or
+                                          Pillow is importable); an mp4 is a video; when <slug>.blend (or
                                           <slug>_vNN.blend) has been saved and left alone for 20 s, headless Blender
                                           (CPU, no render) exports it as GLB (bpy_export_glb.py) -> a GLB step, so
                                           "Bản vẽ dựng" and "Xem model" follow the model live
+  <episode>/concepts/<asset>..., concepts/_edits/<asset>_e..., hunyuan3d-tests/<asset>/ (+ _inputs), style-frames/
+  sfNN_<asset>_..., renders3d/turntable-<asset>/, motion-<asset>/, location-<asset>/
+                                          the same asset build, steps concept / sua-concept / nen-trang / mesh (GLBs
+                                          too) / style-frame / turntable / rig / anh-sang
   <episode>/renders3d/<shot>*/            one build per shot (<project>-<episode>-s21, kind render): images are steps,
-                                          mp4s are renders
+                                          mp4s are videos
+  <episode>/clips/*.mp4, renders/*.mp4    the episode's Video build (<project>-<episode>-video): every mp4 is a video
+                                          (#82: shot, version, engine, kind from the name; poster + 720p proxy by
+                                          ffmpeg when found); their images (contact sheets) are skipped
 Frame sequences are skipped: folders named beauty, frames, passes, depth, normal(s), mask(s), control*, canny, pose...,
 and any folder with 8 or more numbered frames (0001.png); a folder with fewer numbered frames may be a sequence that is
 still being rendered: its numbered frames wait until the folder has not changed for SEQ_SETTLE seconds. A GLB bigger
@@ -54,6 +63,10 @@ SEQ_SETTLE = 180.0                # a folder with a few numbered frames: how lon
                                   # still rendering is skipped once it has SEQUENCE_MIN frames)
 BLEND_SETTLE = 20.0               # ... before a saved .blend is exported
 DEFAULT_DIRS = ("characters", "locations")
+EPISODE_DIRS = ("renders3d", "concepts", "hunyuan3d-tests", "style-frames", "clips", "renders")
+SLUG_DIRS = ("characters", "locations")        # a build per sub folder even without files (its .blend is exported)
+ANCHORS = ("concepts", "hunyuan3d-tests", "style-frames", "renders3d", "clips", "renders")
+MODELS = (".glb",)                             # published only where a rule says "glb": true (Hunyuan3D meshes)
 MAX_PER_SCAN = 40                 # publishes per scan (a big first run is spread over a few scans)
 EXPORT_TIMEOUT = 1800
 
@@ -124,12 +137,83 @@ def glb_stats(path):
         return {}
 
 
+def load_rules(extra=None):
+    """The watcher's path rules: `extra` first (review-models merges watch.json rules here: dicts with "match" or a
+    compiled "re"), then the `watch` rules of tools/review/pipelines.json. -> [rule] with "re" compiled."""
+    rules = []
+    for i, r in enumerate(extra or []):
+        if not isinstance(r, dict):
+            continue
+        rule = dict(r)
+        if "re" not in rule:
+            try:
+                rule["re"] = re.compile(str(r.get("match")), re.I)
+            except (re.error, TypeError, ValueError, OverflowError, RecursionError):
+                client.warn_once(f"watch rule {i}: bad regex dropped")
+                continue
+        rules.append(rule)
+    return rules + client.load_pipelines()["watch"]
+
+
+def classify(rel, project, rules=None, episode=None):
+    """Route one path (relative to out/<project>/, '/'-separated) by the first matching rule -> {build, title, kind,
+    asset, episode, shot, pipeline, step, section, folder, video_kind, engine, label, slug_folder, glb, slug}, or None
+    (no rule, or a `skip` rule). Asset builds are <project>-<asset> in the shared tree folder _chung/<section>/<asset>;
+    other builds use the rule's `build` template ({project}, {episode}, {shot}, {item}, {section})."""
+    rel = str(rel).replace("\\", "/").lstrip("/")
+    for rule in rules if rules is not None else load_rules():
+        m = rule["re"].search(rel)
+        if not m:
+            continue
+        if rule.get("skip"):
+            return None
+        g = {k: v for k, v in m.groupdict().items() if v}
+        raw_asset = g.get("asset")
+        asset = client.slug(raw_asset) if raw_asset else None
+        ep = (g.get("episode") or "").lower() or None
+        shot = (g.get("shot") or "").lower() or None
+        section = rule.get("section") or "khac"
+        item = g.get("item") or ""
+        tpl = rule.get("build") or ("{project}-{asset}" if asset else "{project}-{episode}-{section}")
+        try:
+            raw = tpl.format(project=project, asset=asset or "", episode=ep or episode or "", shot=shot or "",
+                             item=item, section=section)
+        except (KeyError, IndexError, ValueError):
+            continue
+        bid = build_id(*raw.split("-"))
+        if not bid:
+            return None
+        pipe = rule.get("pipeline")
+        if asset:
+            pipes = client.load_pipelines()["pipelines"] if pipe else {}
+            folder = client.place_folder(None, (pipes.get(pipe) or {}).get("section", section), asset)
+        else:
+            folder = client.place_folder(ep or episode, section, shot or (client.slug(item) if item else None))
+        parts = rel.split("/")
+        if rule.get("slug_folder"):
+            label_parts = parts[2:]
+        else:
+            idx = next((i for i, x in enumerate(parts[:-1]) if x in ANCHORS), None)
+            label_parts = parts[idx + 1:] if idx is not None else parts[-1:]
+        label = os.path.splitext("/".join(label_parts) or parts[-1])[0][:200]
+        return {"build": bid, "kind": rule.get("kind") or ("model" if asset else "render"), "asset": asset,
+                "episode": ep, "shot": shot, "pipeline": pipe, "step": rule.get("step"), "section": section,
+                "folder": folder, "video_kind": rule.get("video_kind"), "engine": rule.get("engine"),
+                "label": label, "slug_folder": bool(rule.get("slug_folder")), "glb": bool(rule.get("glb")),
+                "slug": raw_asset if rule.get("slug_folder") else None, "item": item or None}
+    return None
+
+
 class Unit:
-    """One build: a slug folder (model) or a shot of renders3d (render)."""
+    """One build: an asset (characters/<slug>, concepts, Hunyuan meshes, turntables ... of one slug), a shot of
+    renders3d, or an episode folder (concept sheets, clips). items: (path, kind, seq, classification) of this scan."""
 
     def __init__(self, bid, title, kind, root, folders, tags, slug=None):
         self.bid, self.title, self.kind, self.root, self.folders = bid, title, kind, root, folders
         self.tags, self.slug = tags, slug
+        self.asset = self.pipeline = self.folder = None
+        self.items = []
+        self.cls = None                # the classification of the file being published (publish_glb reads it)
 
 
 class Watcher:
@@ -139,14 +223,13 @@ class Watcher:
         self.project, self.episode = project, episode
         self.root = os.path.abspath(out_root or client.lab_out(project))
         self.real_root = os.path.realpath(self.root)
-        self.dirs = list(dirs) if dirs else list(DEFAULT_DIRS) + ([os.path.join(episode, "renders3d")] if episode
-                                                                  else ["*/renders3d"])
+        self.dirs = list(dirs) if dirs else list(DEFAULT_DIRS) + [f"{episode or '*'}/{d}" for d in EPISODE_DIRS]
         for d in [d for d in self.dirs if bad_dir(d)]:
             say(f"--dir {d!r} skipped: {bad_dir(d)}")
             self.dirs.remove(d)
         self.state_file = state_file or client.lab_out("_review", f"watch-{project}.json")
-        self.make_review = make_review or (lambda bid, title, kind, tags: client.Review(
-            bid, title, kind, project=project, tags=tags, append=True))
+        self.make_review = make_review     # (bid, title, kind, tags) -> a review; default client.Review (below)
+        self.rules = load_rules()
         self.blender_arg, self.blender = blender, None
         self.glb, self.max_glb_mb, self.decimate = glb, max_glb_mb, decimate
         self.since, self.clock, self.runner = since, clock, runner
@@ -196,40 +279,80 @@ class Watcher:
             out += [p for p in found if self.inside(p)]
         return out
 
+    def classify(self, path):
+        return classify(self.rel(path), self.project, self.rules, self.episode)
+
+    def unit_for(self, units, cls, folder):
+        """The Unit of a classification (created on first sight); a slug folder (characters/locations) always wins
+        the unit's kind, tags and home folder (its .blend is exported from there)."""
+        u = units.get(cls["build"])
+        asset = cls["asset"]
+        if u is None:
+            u = units[cls["build"]] = Unit(cls["build"], self.title_of(cls), cls["kind"], self.root, [], {},
+                                           slug=None)
+            u.tags = self.tags_of(cls)
+        if cls["slug_folder"] and not u.slug:
+            u.slug, u.kind, u.tags = cls["slug"], cls["kind"], self.tags_of(cls)
+            u.folders.insert(0, folder)
+        elif folder not in u.folders:
+            u.folders.append(folder)
+        u.asset = u.asset or asset
+        u.pipeline = u.pipeline or cls["pipeline"]
+        u.folder = u.folder if (u.folder and not cls["slug_folder"]) else cls["folder"]
+        return u
+
+    def title_of(self, cls):
+        if cls["asset"]:
+            slug = cls["asset"]
+            return self.labels.get(slug) or slug.replace("-", " ").replace("_", " ").capitalize()
+        ep = (cls["episode"] or self.episode or "").upper()
+        if cls["shot"]:
+            return f"{cls['shot'].upper()} · renders3d"
+        names = {"concept": "Concept", "video": "Video", "sinh-vat": "Phôi mesh", "boi-canh": "Style frames"}
+        if cls["section"] in names:
+            return f"{names[cls['section']]} · {ep}" if ep else names[cls["section"]]
+        return f"{cls['item'] or cls['build']} · renders3d"
+
+    def tags_of(self, cls):
+        tags = {"kind": cls["kind"], "engine": cls["engine"] or "blender", "project": self.project}
+        if cls["kind"] in ("concept", "clip", "image") and not cls["engine"]:
+            tags.pop("engine")
+        if cls["asset"]:
+            tags["subject"] = cls["asset"]
+            if cls["slug_folder"]:
+                tags["stage"] = "lookdev"
+        ep = cls["episode"] or self.episode
+        if ep:
+            tags["episode"] = ep
+        if cls["shot"]:
+            tags["shot"] = cls["shot"]
+        return tags
+
     def units(self):
-        units = []
+        """The builds of this scan: every file of the watched folders routed by the rules (classify), plus one unit
+        per characters/<slug> and locations/<slug> folder (a .blend alone is exported too)."""
+        units = {}
         for d in self.watched_dirs():
-            try:
-                subs = sorted(e for e in os.listdir(d) if not e.startswith(".") and os.path.isdir(os.path.join(d, e))
-                              and self.inside(os.path.join(d, e)))
-            except OSError:
-                continue
-            if os.path.basename(d) == "renders3d":
-                episode = os.path.basename(os.path.dirname(d))
-                shots = {}
+            if os.path.basename(d) in SLUG_DIRS:
+                try:
+                    subs = sorted(e for e in os.listdir(d) if not e.startswith(".")
+                                  and os.path.isdir(os.path.join(d, e)) and self.inside(os.path.join(d, e)))
+                except OSError:
+                    subs = []
                 for e in subs:
-                    m = re.match(r"(s\d{2,3})(?![0-9])", e, re.I)
-                    shots.setdefault(m.group(1).lower() if m else e, []).append(os.path.join(d, e))
-                for shot, folders in shots.items():
-                    bid = build_id(self.project, episode, shot)
-                    if not bid:
-                        continue
-                    tags = {"kind": "render", "engine": "blender", "project": self.project, "episode": episode}
-                    if re.fullmatch(r"s\d{2,3}", shot):
-                        tags["shot"] = shot
-                    units.append(Unit(bid, f"{shot.upper()} · renders3d", "render", d, folders, tags))
-            else:
-                for slug in subs:
-                    bid = build_id(self.project, slug)
-                    if not bid:
-                        continue
-                    tags = {"kind": "model", "engine": "blender", "project": self.project, "subject": slug,
-                            "stage": "lookdev"}
-                    if self.episode:
-                        tags["episode"] = self.episode
-                    title = self.labels.get(slug) or slug.replace("-", " ").replace("_", " ").capitalize()
-                    units.append(Unit(bid, title, "model", d, [os.path.join(d, slug)], tags, slug=slug))
-        return units
+                    cls = classify(f"{self.rel(os.path.join(d, e))}/_", self.project, self.rules, self.episode)
+                    if cls and cls["slug_folder"]:
+                        self.unit_for(units, cls, os.path.join(d, e))
+            for path, kind, seq in self.files(d):
+                cls = self.classify(path)
+                if not cls or (kind == "glb" and not cls["glb"]):
+                    continue
+                if os.path.basename(d) in SLUG_DIRS and cls["slug_folder"]:
+                    home = os.path.join(d, self.rel(path).split("/")[1])
+                else:
+                    home = d
+                self.unit_for(units, cls, home).items.append((path, kind, seq, cls))
+        return [units[k] for k in sorted(units)]
 
     def files(self, folder):
         """(path, kind, seq) of the images and videos under folder, frame sequences and pass folders left out (and
@@ -254,7 +377,7 @@ class Watcher:
                 seq = (cur, len(frames), newest)
             for n in sorted(names):
                 ext = os.path.splitext(n)[1].lower()
-                kind = "image" if ext in IMAGES else "video" if ext in VIDEOS else None
+                kind = "image" if ext in IMAGES else "video" if ext in VIDEOS else "glb" if ext in MODELS else None
                 path = os.path.join(cur, n)
                 if kind and self.inside(path):
                     out.append((path, kind, seq if n in frames else None))
@@ -277,7 +400,12 @@ class Watcher:
     def review(self, unit):
         rv = self.reviews.get(unit.bid)
         if rv is None:
-            rv = self.reviews[unit.bid] = self.make_review(unit.bid, unit.title, unit.kind, unit.tags)
+            if self.make_review is not None:
+                rv = self.make_review(unit.bid, unit.title, unit.kind, unit.tags)
+            else:
+                rv = client.Review(unit.bid, unit.title, unit.kind, project=self.project, tags=unit.tags, append=True,
+                                   folder=unit.folder, asset=unit.asset, pipeline=unit.pipeline)
+            self.reviews[unit.bid] = rv
         return rv
 
     def rel(self, path):
@@ -294,39 +422,38 @@ class Watcher:
         seen, seen_seq = {}, {}
         for unit in self.units():
             posted = 0
-            for folder in unit.folders:
-                for path, kind, seq in self.files(folder):
-                    try:
-                        st = os.stat(path)
-                    except OSError:
-                        continue
-                    key = self.rel(path)
-                    sig = [st.st_mtime, st.st_size]
-                    seen[key] = (st.st_size, st.st_mtime)
-                    if seq:
-                        seen_seq[seq[0]] = seq[1:]
-                    old = files.get(key)
-                    if old and old[:2] == sig and old[2]:
-                        continue                                  # published already
-                    if cutoff is not None and st.st_mtime < cutoff:
-                        files[key] = sig + [True]                 # first run: old work is only marked as seen
-                        continue
-                    if now - st.st_mtime < SETTLE or self.prev.get(key) != seen[key]:
-                        report["pending"] += 1                    # still written, or not seen like this before
-                        continue
-                    if seq and (self.prev_seq.get(seq[0]) != seq[1:] or now - seq[2] < SEQ_SETTLE):
-                        report["pending"] += 1                    # maybe a sequence that is still rendering
-                        continue
-                    if budget <= 0:
-                        report["pending"] += 1
-                        continue
-                    budget -= 1
-                    ok = self.publish(unit, path, kind, folder)
-                    files[key] = sig + [bool(ok)]
-                    if ok:
-                        posted += 1
-                    else:
-                        report["pending"] += 1
+            for path, kind, seq, cls in unit.items:
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                key = self.rel(path)
+                sig = [st.st_mtime, st.st_size]
+                seen[key] = (st.st_size, st.st_mtime)
+                if seq:
+                    seen_seq[seq[0]] = seq[1:]
+                old = files.get(key)
+                if old and old[:2] == sig and old[2]:
+                    continue                                  # published already
+                if cutoff is not None and st.st_mtime < cutoff:
+                    files[key] = sig + [True]                 # first run: old work is only marked as seen
+                    continue
+                if now - st.st_mtime < SETTLE or self.prev.get(key) != seen[key]:
+                    report["pending"] += 1                    # still written, or not seen like this before
+                    continue
+                if seq and (self.prev_seq.get(seq[0]) != seq[1:] or now - seq[2] < SEQ_SETTLE):
+                    report["pending"] += 1                    # maybe a sequence that is still rendering
+                    continue
+                if budget <= 0:
+                    report["pending"] += 1
+                    continue
+                budget -= 1
+                ok = self.publish(unit, path, kind, None, cls)
+                files[key] = sig + [bool(ok)]
+                if ok:
+                    posted += 1
+                else:
+                    report["pending"] += 1
             if self.glb and unit.slug:
                 done = self.export_if_saved(unit, now, first)
                 report["exported"] += done
@@ -339,12 +466,25 @@ class Watcher:
         self.state.pop("first", None)
         return report
 
-    def publish(self, unit, path, kind, folder):
+    def publish(self, unit, path, kind, folder=None, cls=None):
+        """One settled file: an image is a step (asset + pipeline step of its rule), an mp4 a video (#82; a review
+        without video() gets a render), a rule's GLB goes to self.publish_glb(unit, path, label) when the Watcher has
+        it (review-models; unit.cls holds the classification) else a GLB step."""
+        cls = cls or self.classify(path) or {}
         rv = self.review(unit)
-        base = unit.folders[0] if unit.slug else os.path.dirname(folder)
-        label = os.path.splitext(os.path.relpath(path, base).replace("\\", "/"))[0][:200]
+        label = cls.get("label") or os.path.splitext(os.path.basename(path))[0]
+        step_kw = {k: v for k, v in (("asset", cls.get("asset")), ("pipeline_step", cls.get("step"))) if v}
         if kind == "image":
-            return rv.step(label, image=path)
+            return rv.step(label, image=path, **step_kw)
+        if kind == "glb":
+            unit.cls = cls
+            if hasattr(self, "publish_glb"):
+                return self.publish_glb(unit, path, label)
+            return rv.step(label, glb=path, stats=dict(glb_stats(path), glb_bytes=os.path.getsize(path)), **step_kw)
+        if hasattr(rv, "video"):
+            return rv.video(path, label, shot=cls.get("shot"), video_kind=cls.get("video_kind"),
+                            asset=cls.get("asset"), pipeline_step=cls.get("step"), engine=cls.get("engine"),
+                            episode=cls.get("episode"))
         return rv.render(label, video=path, duration=mp4_duration(path), engine="blender")
 
     # ------------------------------------------------------------------ .blend -> GLB

@@ -12,7 +12,14 @@ Two listeners:
       /api/builds            every build, newest first (summary rows, with tags and a display name)
       /api/builds/<id>       one build with its steps, renders and jobs
       /api/builds/<id>/steps | /renders | /jobs
-      /api/renders           every render of every build (the timeline's library)
+      /api/renders           every render of every build, plus the video rows (the timeline's library)
+      /api/tree[?archived=1] projects -> episodes (+ Dùng chung) -> sections -> items, counts per node (#80)
+      /api/projects          <media>/_projects.json (labels, episode order, chapters, assets)
+      /api/pipelines         pipelines.json: sections and the steps of each asset pipeline (#81)
+      /api/assets?project=P[&episode=E]       the asset x step grid; /api/assets/<project>/<asset>: the asset page
+      /api/videos?project=&episode=&shot=&asset=&build=&kind=   the Video section (videos + legacy renders, #82)
+      /api/builds/<id>/files | /zip           the build's media files; all of them as one ZIP (stored, at most
+                             REVIEW_ZIP_MAX_MB, MAX_ZIPS at once)
       /api/tags              the tag registry (tags.json, merged with <media>/_tags.json): groups, colours, labels
       /api/metrics?window=10m|24h   machine metrics from monitor.py: 2 s samples (10 min, memory) or 1 min averages
                              (24 h, SQLite), plus the latest full sample
@@ -20,9 +27,11 @@ Two listeners:
       /api/stream            Server-Sent Events: build, step, progress, render, job, done, fail, metrics, comfy
                              (metrics and comfy: at most one each per 2 s, not replayed) + heartbeat; at most
                              MAX_SSE streams at once (503 above), each closed after SSE_LIFETIME (EventSource reconnects)
-      /media/<path>          files under the read-only media mount, HTTP Range (206/416), allowlisted types only
+      /media/<path>          files under the read-only media mount, HTTP Range (206/416), allowlisted types only;
+                             ?dl=1 (or ?download=1): Content-Disposition attachment (save instead of play)
   ingest 8791 (write)
-      POST /ingest/event     one JSON event (types above); unknown types and fields are refused (400); metrics and
+      POST /ingest/event     one JSON event (types above, plus video and mark); unknown types and fields are refused
+                             (400); a build's kind is set when it is created or restarted only; metrics and
                              comfy events carry no build. The Host header must be 127.0.0.1|localhost|[::1]:<port> and
                              every POST needs the header X-Film-Review: 1 (403 otherwise): a web page cannot send it
                              cross-origin without a CORS preflight, which this server never approves (DNS rebinding).
@@ -50,10 +59,11 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
-SCHEMA_VERSION = 2               # PRAGMA user_version; Store._migrate() brings an older database up to it
+VERSION = "1.3.0"
+SCHEMA_VERSION = 3               # PRAGMA user_version; Store._migrate() brings an older database up to it
 BUILD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KINDS = ("model", "render", "clip", "demo", "image", "concept")     # image/concept: a gallery of generated images
 TAG_GROUP = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
@@ -86,6 +96,10 @@ MAX_STEPS = 2000                 # per build: the lowest step numbers go
 MAX_RENDERS = 500                # per build: the oldest go
 MAX_JOBS = 200                   # per build: the oldest go
 MAX_MINUTES = int(KEEP_HISTORY // MINUTE) + 60      # metrics_min rows, besides the 24 h age limit
+MAX_VIDEOS = 500                 # per build: the oldest video rows go
+MAX_MARKS = 5000                 # approval marks (asset steps and videos): the oldest go
+MAX_ZIPS = 2                     # /api/builds/<id>/zip streams at once (503 + Retry-After above)
+ZIP_MAX_MB = 2048                # REVIEW_ZIP_MAX_MB: a build bigger than this is refused (413)
 INGEST_HEADER = "X-Film-Review"
 
 MEDIA_TYPES = {
@@ -100,18 +114,29 @@ WEB_TYPES = {
     ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json", ".ico": "image/x-icon",
     ".txt": "text/plain; charset=utf-8",
 }
+WEB_TYPES[".wasm"] = "application/wasm"     # the Draco/Basis decoders of the model viewer (review-models)
 
 # Event schema: type -> {field: (kind, required)}. "build" is implied for every type.
-STR, NUM, INT, OBJ, PATH, BOOL, TAGS = "str", "num", "int", "obj", "path", "bool", "tags"
+STR, NUM, INT, OBJ, PATH, BOOL, TAGS, SLUG, FOLDER = "str", "num", "int", "obj", "path", "bool", "tags", "slug", "folder"
 # Image metadata of a step (a ComfyUI/Seedream image): stored in steps.meta, shown by the gallery (web/gallery.js).
 STEP_META = {"prompt": STR, "seed": INT, "model": STR, "sampler_steps": INT, "seconds": NUM, "width": INT,
              "height": INT, "workflow": STR, "item": INT, "items": INT, "chosen": BOOL}
 JOB_DETAIL = {"label": STR, "step": INT, "steps": INT, "item": INT, "items": INT, "eta": NUM}
+VIDEO_KINDS = ("render", "clip", "turntable", "preview", "motion", "draft", "final", "other")
+VIDEO_STATUSES = ("rendering", "done", "approved", "rejected")
+MARK_STATUSES = ("approved", "redo", "running", "done", "clear")         # an asset step
+VIDEO_MARKS = ("approved", "rejected", "clear")                        # a video
+SHOT_ID = re.compile(r"^s\d{2,3}$")
+# folder of a build in the project tree: <episode or _chung>/<section>[/<item>] (#80)
+FOLDER_RE = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,47}(/[a-z0-9][a-z0-9._-]{0,47}){0,2}$")
 EVENTS = {
     "build": {"title": (STR, False), "kind": (STR, False), "project": (STR, False), "expected_steps": (INT, False),
-              "status": (STR, False), "restart": (BOOL, False), "tags": (TAGS, False)},
+              "status": (STR, False), "restart": (BOOL, False), "tags": (TAGS, False), "folder": (FOLDER, False),
+              "asset": (SLUG, False), "pipeline": (SLUG, False), "pipeline_step": (SLUG, False),
+              "archived": (BOOL, False)},
     "step": dict({"label": (STR, True), "n": (INT, False), "glb": (PATH, False), "image": (PATH, False),
-                  "stats": (OBJ, False)}, **{k: (t, False) for k, t in STEP_META.items()}),
+                  "stats": (OBJ, False), "asset": (SLUG, False), "pipeline_step": (SLUG, False),
+                  "original": (PATH, False)}, **{k: (t, False) for k, t in STEP_META.items()}),
     "progress": {"progress": (NUM, True), "message": (STR, False), "status": (STR, False)},
     "render": {"label": (STR, True), "video": (PATH, False), "image": (PATH, False), "frames": (INT, False),
                "fps": (NUM, False), "duration": (NUM, False), "engine": (STR, False),
@@ -120,13 +145,24 @@ EVENTS = {
                  "gpu_s": (NUM, False), "message": (STR, False)}, **{k: (t, False) for k, t in JOB_DETAIL.items()}),
     "done": {"message": (STR, False)},
     "fail": {"message": (STR, False)},
+    # a video of the project's Video section (#82): renders, AI clips, turntables, drafts
+    "video": {"label": (STR, True), "video": (PATH, True), "proxy": (PATH, False), "poster": (PATH, False),
+              "video_kind": (STR, False), "shot": (STR, False), "engine": (SLUG, False), "version": (INT, False),
+              "asset": (SLUG, False), "project": (SLUG, False), "episode": (SLUG, False),
+              "pipeline_step": (SLUG, False), "duration": (NUM, False), "width": (INT, False),
+              "height": (INT, False), "fps": (NUM, False), "frames": (INT, False), "status": (STR, False),
+              "progress": (NUM, False), "source": (OBJ, False)},
+    # the director's approval (#81): an asset step (project, asset, step) or a video (video)
+    "mark": {"project": (SLUG, False), "asset": (SLUG, False), "step": (SLUG, False), "video": (PATH, False),
+             "status": (STR, True), "file": (PATH, False), "note": (STR, False)},
 }
 MAX_STR = {"title": 200, "label": 200, "message": 500, "project": 100, "engine": 60, "job": 100, "kind": 20,
-           "status": 20, "tool": 20, "prompt": 2000, "model": 120, "workflow": 60}
+           "status": 20, "tool": 20, "prompt": 2000, "model": 120, "workflow": 60, "note": 500, "video_kind": 20,
+           "shot": 4}
 # Integer/number ranges of the optional fields (inclusive); the lower bound 0 also covers "must be >= 0".
 RANGES = {"seed": (0, 2 ** 64 - 1), "sampler_steps": (1, 10000), "seconds": (0, 1e7), "width": (1, 65535),
           "height": (1, 65535), "item": (1, 100000), "items": (1, 100000), "step": (0, 10 ** 7),
-          "steps": (1, 10 ** 7), "eta": (0, 1e8)}
+          "steps": (1, 10 ** 7), "eta": (0, 1e8), "version": (0, 9999)}
 
 # Anything that looks like an absolute path: UNC (\\server\share\...), a drive (C:\..., D:/...), POSIX (/home/x/...,
 # ~/x/...). A segment before a separator may hold spaces ("C:\Program Files\..."), the last one may not. Stored and
@@ -176,9 +212,18 @@ CREATE TABLE IF NOT EXISTS {name} (
   started REAL NOT NULL,
   updated REAL NOT NULL,
   finished REAL,
-  tags TEXT
+  tags TEXT,
+  folder TEXT,
+  asset TEXT,
+  pipeline TEXT,
+  pstep TEXT,
+  archived REAL
 );
 """
+BUILD_V3 = (("folder", "TEXT"), ("asset", "TEXT"), ("pipeline", "TEXT"), ("pstep", "TEXT"), ("archived", "REAL"))
+STEP_V3 = (("asset", "TEXT"), ("pstep", "TEXT"), ("original", "TEXT"))
+VIDEO_COLS = ("label", "video", "proxy", "poster", "project", "episode", "shot", "video_kind", "engine", "version",
+              "asset", "pstep", "duration", "width", "height", "fps", "frames", "status", "progress", "source")
 BUILD_COLS = ("id", "title", "kind", "project", "status", "progress", "expected_steps", "current", "message", "thumb",
               "started", "updated", "finished")
 SCHEMA = BUILDS_TABLE.format(name="builds") + """
@@ -192,6 +237,9 @@ CREATE TABLE IF NOT EXISTS steps (
   image TEXT,
   t REAL NOT NULL,
   meta TEXT,
+  asset TEXT,
+  pstep TEXT,
+  original TEXT,
   UNIQUE (build, n)
 );
 CREATE TABLE IF NOT EXISTS renders (
@@ -226,6 +274,45 @@ CREATE TABLE IF NOT EXISTS jobs (
   eta REAL,
   UNIQUE (build, job)
 );
+CREATE TABLE IF NOT EXISTS videos (
+  id INTEGER PRIMARY KEY,
+  build TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,
+  video TEXT NOT NULL,
+  proxy TEXT,
+  poster TEXT,
+  project TEXT,
+  episode TEXT,
+  shot TEXT,
+  video_kind TEXT,
+  engine TEXT,
+  version INTEGER,
+  asset TEXT,
+  pstep TEXT,
+  duration REAL,
+  width INTEGER,
+  height INTEGER,
+  fps REAL,
+  frames INTEGER,
+  status TEXT,
+  progress REAL,
+  source TEXT,
+  t REAL NOT NULL,
+  UNIQUE (build, video)
+);
+CREATE TABLE IF NOT EXISTS marks (
+  id INTEGER PRIMARY KEY,
+  project TEXT,
+  asset TEXT,
+  step TEXT,
+  video TEXT,
+  status TEXT NOT NULL,
+  file TEXT,
+  note TEXT,
+  t REAL NOT NULL,
+  UNIQUE (project, asset, step),
+  UNIQUE (video)
+);
 CREATE TABLE IF NOT EXISTS metrics_min (
   t INTEGER PRIMARY KEY,
   data TEXT NOT NULL
@@ -233,6 +320,7 @@ CREATE TABLE IF NOT EXISTS metrics_min (
 CREATE INDEX IF NOT EXISTS steps_build ON steps(build, n);
 CREATE INDEX IF NOT EXISTS renders_build ON renders(build, t);
 CREATE INDEX IF NOT EXISTS jobs_build ON jobs(build, t);
+CREATE INDEX IF NOT EXISTS videos_build ON videos(build, t);
 """
 
 
@@ -299,7 +387,13 @@ def validate(ev):
                 raise BadEvent(f"{kind}: {name} must be a media path under '{bid}/' (no '..', no absolute path)")
         elif ftype == TAGS:
             v = clean_tags(v, f"{kind}: {name}")
-        if name in RANGES and not RANGES[name][0] <= v <= RANGES[name][1]:
+        elif ftype == SLUG:
+            if not isinstance(v, str) or not TAG_VALUE.match(v):
+                raise BadEvent(f"{kind}: {name} must be a slug ({TAG_VALUE.pattern})")
+        elif ftype == FOLDER:
+            if not isinstance(v, str) or not FOLDER_RE.match(v):
+                raise BadEvent(f"{kind}: {name} must be <episode>/<section>[/<item>] ({FOLDER_RE.pattern})")
+        if name in RANGES and ftype in (NUM, INT) and not RANGES[name][0] <= v <= RANGES[name][1]:
             lo, hi = RANGES[name]
             raise BadEvent(f"{kind}: {name} must be {lo:g}..{hi:g}")
         out[name] = v
@@ -319,6 +413,31 @@ def validate(ev):
         raise BadEvent("step: n must be 1..100000")
     if kind == "render" and not (out.get("video") or out.get("image")):
         raise BadEvent("render: video or image is required")
+    if kind == "video":
+        if "video_kind" in out and out["video_kind"] not in VIDEO_KINDS:
+            raise BadEvent(f"video: video_kind must be one of {', '.join(VIDEO_KINDS)}")
+        if "status" in out and out["status"] not in VIDEO_STATUSES:
+            raise BadEvent(f"video: status must be one of {', '.join(VIDEO_STATUSES)}")
+        if "shot" in out and not SHOT_ID.match(out["shot"]):
+            raise BadEvent("video: shot must look like s21 (s + 2 or 3 digits)")
+        if "progress" in out and not 0 <= out["progress"] <= 1:
+            raise BadEvent("video: progress must be 0..1")
+        if "engine" in out and len(out["engine"]) > 40:
+            raise BadEvent("video: engine must be at most 40 characters")
+        if "source" in out and len(json.dumps(out["source"])) > 4096:
+            raise BadEvent("video: source is too large (4 KB)")
+    if kind == "mark":
+        if out.get("video"):
+            if any(k in out for k in ("project", "asset", "step", "file")):
+                raise BadEvent("mark: a video mark takes video, status and note only")
+            if out["status"] not in VIDEO_MARKS:
+                raise BadEvent(f"mark: a video status must be one of {', '.join(VIDEO_MARKS)}")
+        else:
+            missing = [k for k in ("project", "asset", "step") if k not in out]
+            if missing:
+                raise BadEvent(f"mark: {', '.join(missing)} required (or video)")
+            if out["status"] not in MARK_STATUSES:
+                raise BadEvent(f"mark: status must be one of {', '.join(MARK_STATUSES)}")
     if kind == "job":
         if out["tool"] not in JOB_TOOLS:
             raise BadEvent(f"job: tool must be one of {', '.join(JOB_TOOLS)}")
@@ -528,6 +647,305 @@ def display_name(title):
     return out or t
 
 
+# ------------------------------------------------------------------ project tree, pipelines, assets (#80 #81 #82)
+DEFAULT_PIPELINES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipelines.json")
+PROJECTS_FILE = "_projects.json"   # in the media root, like _tags.json: project/episode/asset labels (hand-edited)
+SLUG_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+NO_PROJECT, SHARED = "_khac", "_chung"
+NO_PROJECT_LABEL, SHARED_LABEL, ARCHIVE_LABEL = "Chưa xếp dự án", "Dùng chung", "Lưu trữ"
+ASSET_SECTIONS = ("sinh-vat", "boi-canh")
+ACTIVE_STATUSES = ("queued", "building", "rendering")
+EMPTY_PIPELINES = {"sections": [], "pipelines": {}, "watch": [], "infer": []}
+
+
+def _compile(pat, where, warn):
+    try:
+        return re.compile(pat, re.I)
+    except (re.error, TypeError, ValueError, OverflowError, RecursionError):
+        warn(f"{where}: bad regex dropped")
+        return None
+
+
+def _warn(msg):
+    try:
+        sys.stderr.write(f"review: WARN {msg}\n")
+    except Exception:
+        pass
+
+
+def load_pipelines(path, warn=None):
+    """pipelines.json -> {"sections": [[id, label]], "pipelines": {id: {label, section, steps: [{id, label, gate}]}},
+    "watch": [rule], "infer": [rule]} with every rule's regex compiled ("re"). Ids must be slugs; a rule whose regex
+    does not compile is dropped (one WARN); a missing or broken file gives empty tables. Never raises."""
+    warn = warn or _warn
+    out = {"sections": [], "pipelines": {}, "watch": [], "infer": []}
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return out
+    if not isinstance(doc, dict):
+        return out
+    for x in doc.get("sections") or []:
+        if isinstance(x, list) and len(x) == 2 and SLUG_ID.match(str(x[0])):
+            out["sections"].append([str(x[0]), scrub(str(x[1]), 60)])
+    pipes = doc.get("pipelines") if isinstance(doc.get("pipelines"), dict) else {}
+    for pid, p in pipes.items():
+        if not SLUG_ID.match(str(pid)) or not isinstance(p, dict):
+            continue
+        steps = []
+        for st in p.get("steps") or []:
+            if isinstance(st, dict) and SLUG_ID.match(str(st.get("id", ""))):
+                steps.append({"id": st["id"], "label": scrub(str(st.get("label") or st["id"]), 60),
+                              "gate": bool(st.get("gate"))})
+        out["pipelines"][pid] = {"label": scrub(str(p.get("label") or pid), 60),
+                                 "section": str(p.get("section") or "khac"), "steps": steps}
+    for key in ("watch", "infer"):
+        for i, r in enumerate(doc.get(key) or []):
+            if not isinstance(r, dict) or not isinstance(r.get("match"), str):
+                continue
+            rx = _compile(r["match"], f"pipelines.json {key}[{i}]", warn)
+            if rx is None:
+                continue
+            rule = {k: v for k, v in r.items() if k != "match" and isinstance(v, (str, bool, int))}
+            for k in ("pipeline", "step", "section"):
+                if k in rule and not SLUG_ID.match(str(rule[k])):
+                    rule.pop(k)
+            rule["re"] = rx
+            out[key].append(rule)
+    return out
+
+
+class FileTable:
+    """A JSON file re-read when it changes (mtime + size), like Registry; never raises."""
+
+    def __init__(self, path, reader):
+        self.path, self.reader = path, reader
+        self.sig = False
+        self.data = reader(None)
+        self.lock = threading.Lock()
+
+    def get(self):
+        try:
+            st = os.stat(self.path)
+            sig = (st.st_mtime_ns, st.st_size)
+        except (OSError, TypeError, ValueError):
+            sig = None
+        with self.lock:
+            if sig != self.sig:
+                self.sig = sig
+                try:
+                    self.data = self.reader(self.path if sig else None)
+                except Exception:
+                    self.data = self.reader(None)
+            return self.data
+
+
+def read_pipelines(path):
+    return load_pipelines(path) if path else dict(EMPTY_PIPELINES)
+
+
+def _num(v, default):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def read_projects(path):
+    """<media>/_projects.json -> {id: {label, order, cover, match: [re], episodes: {ep: {label, order, chapters}},
+    assets: {slug: {label, pipeline}}}}. Labels are public text (scrubbed); a bad entry is skipped. Never raises."""
+    out = {}
+    if not path:
+        return out
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return out
+    projects = doc.get("projects") if isinstance(doc, dict) else None
+    if not isinstance(projects, dict):
+        return out
+    for pid, p in projects.items():
+        if not SLUG_ID.match(str(pid)) or not isinstance(p, dict):
+            continue
+        rec = {"label": scrub(str(p.get("label") or pid), 80), "order": _num(p.get("order"), 999),
+               "cover": p["cover"] if safe_rel(p.get("cover")) else None, "match": [], "episodes": {}, "assets": {}}
+        for pat in p.get("match") or []:
+            rx = _compile(pat, f"_projects.json {pid}.match", lambda m: None) if isinstance(pat, str) else None
+            if rx is not None:
+                rec["match"].append(rx)
+        eps = p.get("episodes") if isinstance(p.get("episodes"), dict) else {}
+        for ep, e in eps.items():
+            if not TAG_VALUE.match(str(ep)) or not isinstance(e, dict):
+                continue
+            chapters = []
+            for c in e.get("chapters") or []:
+                if isinstance(c, dict) and TAG_VALUE.match(str(c.get("id", ""))):
+                    shots = [x for x in (c.get("shots") or []) if isinstance(x, str) and SHOT_ID.match(x)][:2]
+                    chapters.append({"id": c["id"], "label": scrub(str(c.get("label") or c["id"]), 80),
+                                     "shots": shots})
+            rec["episodes"][ep] = {"label": scrub(str(e.get("label") or ep), 80), "order": _num(e.get("order"), 999),
+                                   "chapters": chapters}
+        assets = p.get("assets") if isinstance(p.get("assets"), dict) else {}
+        for slug, a in assets.items():
+            if not TAG_VALUE.match(str(slug)) or not isinstance(a, dict):
+                continue
+            pipe = a.get("pipeline") if isinstance(a.get("pipeline"), str) and SLUG_ID.match(a["pipeline"]) else None
+            rec["assets"][slug] = {"label": scrub(str(a.get("label") or slug), 80), "pipeline": pipe}
+        out[pid] = rec
+    return out
+
+
+def public_projects(projects):
+    """_projects.json for the API (regexes as text)."""
+    return {pid: dict(p, match=[r.pattern for r in p["match"]]) for pid, p in projects.items()}
+
+
+def slug_label(slug):
+    s = str(slug).replace("-", " ").replace("_", " ").strip()
+    return s[:1].upper() + s[1:]
+
+
+def registry_label(registry, group, value):
+    """A tag value's label from the registry: its values table, else its labels_re ('q01t03' -> 'Q1·T3')."""
+    g = ((registry.get() if registry else {}).get("groups") or {}).get(group) or {}
+    if value in (g.get("values") or {}):
+        return g["values"][value]
+    for pat, repl in g.get("labels_re") or []:
+        try:
+            if re.search(pat, value):
+                return re.sub(pat, re.sub(r"\$(\d)", lambda m: "\\" + m.group(1), repl), value)
+        except (re.error, IndexError):
+            continue
+    return None
+
+
+def infer_place(text, pipelines):
+    """The first infer rule of pipelines.json matching the folded build id + title -> {asset, shot, pipeline, step,
+    section, per_step_asset} (only what the rule gives), else {}."""
+    for rule in pipelines.get("infer") or []:
+        m = rule["re"].search(text)
+        if not m:
+            continue
+        g = m.groupdict()
+        out = {k: rule[k] for k in ("pipeline", "step", "section", "per_step_asset") if k in rule}
+        for k in ("asset", "shot"):
+            if g.get(k) and slugify(g[k]):
+                out[k] = slugify(g[k])
+        return out
+    return {}
+
+
+def known_assets(projects, registry):
+    """{slug: (project or None, pipeline or None)}: _projects.json assets and the registry's subjects."""
+    out = {}
+    groups = (registry.get() if registry else {}).get("groups") or {}
+    for slug in ((groups.get("subject") or {}).get("values") or {}):
+        out.setdefault(slug, (None, None))
+    for pid, p in projects.items():
+        for slug, a in p["assets"].items():
+            out[slug] = (pid, a.get("pipeline"))
+    return out
+
+
+EPISODE_PREFIX = re.compile(r"^(?:q\d\dt\d\d|ep\d{2,3})-")
+
+
+def trim_asset(asset, known=None):
+    """An inferred asset without the project/episode prefix of the build id: 'son-hai-kinh-huy' -> 'huy' when huy is a
+    known asset (the longest known suffix wins), 'q01t03-huy' -> 'huy'."""
+    for slug in sorted(known or (), key=len, reverse=True):
+        if asset == slug or asset.endswith("-" + slug):
+            return slug
+    return EPISODE_PREFIX.sub("", asset) or asset
+
+
+def asset_of(b, pipelines, known=None):
+    """(asset, pipeline, step, infer result) of a build summary: its columns, else the infer rules, else a single
+    subject tag, else a known asset its id ends with (son-hai-kinh-huy). Read time only: nothing is written back."""
+    tags = b.get("tags") or {}
+    inf = infer_place(fold(f"{b.get('id', '')} {b.get('title') or ''}"), pipelines)
+    if inf.get("asset"):
+        inf["asset"] = trim_asset(inf["asset"], known)
+    asset = b.get("asset") or inf.get("asset")
+    if not asset and len(tags.get("subject") or []) == 1:
+        asset = tags["subject"][0]
+    if not asset and known:
+        bid = fold(b.get("id", ""))
+        for slug in sorted(known, key=len, reverse=True):
+            if bid == slug or bid.endswith("-" + slug):
+                asset = slug
+                break
+    pipe = b.get("pipeline") or inf.get("pipeline")
+    if asset and known and (known.get(asset) or (None, None))[1]:
+        pipe = b.get("pipeline") or known[asset][1]
+    return asset, pipe, b.get("pstep") or inf.get("step"), inf
+
+
+def place_of(b, projects, pipelines, known=None):
+    """Where a build summary sits in the project tree -> {project, episode, section, item, asset, pipeline, step}.
+    project: column / tag / _projects.json match / the one project listing its episode / '_khac'; episode: folder /
+    tag / '_chung'; section: folder / the asset pipeline's section / infer rules / kind / 'khac'; item: the asset
+    (sinh-vat and boi-canh), the shot (shot), else the build id."""
+    tags = b.get("tags") or {}
+    bid = str(b.get("id", ""))
+    folder = [x for x in str(b.get("folder") or "").split("/") if x]
+    project = slugify(b.get("project")) if b.get("project") else None
+    if not project or (project not in projects and (tags.get("project") or [None])[0] in projects):
+        project = (tags.get("project") or [None])[0] or project
+    if not project:
+        for pid, p in projects.items():
+            if any(r.search(bid) for r in p["match"]):
+                project = pid
+                break
+    episode = folder[0] if folder else (tags.get("episode") or [None])[0]
+    if not project and episode and episode != SHARED:
+        owners = [pid for pid, p in projects.items() if episode in p["episodes"]]
+        if len(owners) == 1:
+            project = owners[0]
+    asset, pipe, step, inf = asset_of(b, pipelines, known)
+    if not project and asset and known and (known.get(asset) or (None, None))[0]:
+        project = known[asset][0]
+    section = (folder[1] if len(folder) > 1 else None) or inf.get("section")
+    if not section and asset and pipe in (pipelines.get("pipelines") or {}):
+        section = pipelines["pipelines"][pipe]["section"]
+    shots = tags.get("shot") or []
+    shot = inf.get("shot") or (shots[0] if len(shots) == 1 else None)
+    if not section:
+        kind = b.get("kind")
+        kinds = tags.get("kind") or []
+        if kind in ("image", "concept") or "concept" in kinds:
+            section = "concept"
+        elif "audio" in kinds or "tts" in (tags.get("engine") or []):
+            section = "am-thanh"
+        elif shot and kind in ("render", "clip"):
+            section = "shot"
+        elif asset and ("turntable" in kinds or kind == "model"):
+            section = "sinh-vat"
+        elif b.get("videos") and not b.get("steps") and not b.get("renders"):
+            section = "video"
+        else:
+            section = "khac"
+    if len(folder) > 2:
+        item = folder[2]
+    elif section in ASSET_SECTIONS and asset:
+        item = asset
+    elif section == "shot" and shot:
+        item = shot
+    else:
+        item = bid
+    return {"project": project or NO_PROJECT, "episode": episode or SHARED, "section": section, "item": item,
+            "asset": asset, "pipeline": pipe, "step": step}
+
+
+def step_status(rows, mark, running):
+    """A pipeline step's status: the director's mark (approved/redo, or running/done as he set it) > running (a
+    build of that step building/rendering or a running job) > done (rows exist) > none."""
+    if mark and mark.get("status") in ("approved", "redo", "running", "done"):
+        return mark["status"]
+    if running:
+        return "running"
+    return "done" if rows else "none"
+
+
 # --- machine metrics and ComfyUI state (monitor.py). The public page shows them: names are tightly limited so a path,
 # a command line or a user name can never get through, whatever the sender puts in.
 SYS_EVENTS = ("metrics", "comfy")
@@ -580,19 +998,11 @@ def validate_sys(ev):
     """A metrics or comfy event of monitor.py -> (type, clean dict). Raises BadEvent."""
     kind = ev.get("type")
     if kind == "metrics":
-        _sys_keys("metrics", ev, ("type", "t", "cpu", "ram_used", "ram_total", "gpus", "disks", "procs", "gpu_owner",
-                                  "gpu_queue"))
+        _sys_keys("metrics", ev, ("type", "t", "cpu", "ram_used", "ram_total", "gpus", "disks", "procs", "gpu_owner"))
         out = {"cpu": _sys_num("metrics: cpu", ev.get("cpu"), 0, 100),
                "ram_used": _sys_num("metrics: ram_used", ev.get("ram_used"), 0, BIG, True),
                "ram_total": _sys_num("metrics: ram_total", ev.get("ram_total"), 0, BIG, True),
-               "gpus": [], "disks": [], "procs": [], "gpu_owner": None, "gpu_queue": []}
-        for i, q in enumerate(_sys_list("metrics: gpu_queue", ev.get("gpu_queue"), 10)):   # jobs waiting for the GPU
-            _sys_keys(f"metrics: gpu_queue[{i}]", q, ("label", "since"))
-            label = q.get("label")
-            if not isinstance(label, str) or not GPU_OWNER.fullmatch(label):
-                raise BadEvent(f"metrics: gpu_queue[{i}].label must match {GPU_OWNER.pattern}")
-            out["gpu_queue"].append({"label": scrub(label, 60),
-                                     "since": _sys_num(f"metrics: gpu_queue[{i}].since", q.get("since"), 0, 1e11)})
+               "gpus": [], "disks": [], "procs": [], "gpu_owner": None}
         owner = ev.get("gpu_owner")
         if owner is not None:           # who holds the GPU lock (tools/gpu_run.py): a free-text label, tightly limited
             _sys_keys("metrics: gpu_owner", owner, ("label", "since"))
@@ -721,7 +1131,9 @@ def effective_tags(b):
 class Store:
     """The SQLite database (one connection, one lock: this process is its only user)."""
 
-    def __init__(self, path, registry=None):
+    def __init__(self, path, registry=None, projects=None, pipelines=None):
+        self.projects = projects or FileTable(None, read_projects)        # .get() -> read_projects() result
+        self.pipelines = pipelines or FileTable(DEFAULT_PIPELINES, read_pipelines)
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
@@ -739,7 +1151,9 @@ class Store:
         """Bring a database of an older server up to SCHEMA_VERSION (idempotent, one transaction).
         v2: builds loses the CHECK on kind (new kinds image/concept) and gains tags, back-filled by infer_tags() from
         the id, title, kind and project; steps gains meta; jobs gains label/step/steps/item/items/eta.
-        Foreign keys are off while builds is rebuilt (its steps, renders and jobs must not cascade away)."""
+        v3 (#80 #81 #82): builds gains folder/asset/pipeline/pstep/archived, steps gains asset/pstep/original; the
+        videos and marks tables come from SCHEMA (CREATE TABLE IF NOT EXISTS). A v1 database goes v1 -> v2 -> v3 in one
+        run. Foreign keys are off while builds is rebuilt (its steps, renders and jobs must not cascade away)."""
         db = self.db
         if db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
             return
@@ -759,6 +1173,11 @@ class Store:
                 db.execute("ALTER TABLE builds_v2 RENAME TO builds")
             if "meta" not in cols("steps"):
                 db.execute("ALTER TABLE steps ADD COLUMN meta TEXT")
+            for table, new in (("builds", BUILD_V3), ("steps", STEP_V3)):          # v3
+                have = cols(table)
+                for col, typ in new:
+                    if col not in have:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
             have = cols("jobs")
             for col, typ in (("label", "TEXT"), ("step", "INTEGER"), ("steps", "INTEGER"), ("item", "INTEGER"),
                              ("items", "INTEGER"), ("eta", "REAL")):
@@ -787,17 +1206,45 @@ class Store:
         b["images"] = self.db.execute("SELECT COUNT(*) FROM steps WHERE build=? AND image IS NOT NULL",
                                       (bid,)).fetchone()[0]
         b["renders"] = self.db.execute("SELECT COUNT(*) FROM renders WHERE build=?", (bid,)).fetchone()[0]
+        b["videos"] = self.db.execute("SELECT COUNT(*) FROM videos WHERE build=? AND video NOT IN "
+                                      "(SELECT video FROM renders WHERE build=? AND video IS NOT NULL)",
+                                      (bid, bid)).fetchone()[0]
         last = self.db.execute("SELECT glb FROM steps WHERE build=? AND glb IS NOT NULL ORDER BY n DESC LIMIT 1",
                                (bid,)).fetchone()
         b["last_glb"] = last[0] if last else None
         job = self.db.execute("SELECT * FROM jobs WHERE build=? ORDER BY t DESC LIMIT 1", (bid,)).fetchone()
         b["job"] = dict(job) if job else None
+        b["pipeline_step"] = b.get("pstep")
+        projects = self.projects.get()
+        b["place"] = place_of(b, projects, self.pipelines.get(), known_assets(projects, self.registry))
         return b
 
     def builds(self):
         with self.lock:
             rows = self.db.execute("SELECT * FROM builds ORDER BY updated DESC, rowid DESC").fetchall()
             return [self._summary(r) for r in rows]
+
+    def videos(self, bid=None):
+        """Rows of the videos table (source parsed), oldest first; one build or all."""
+        with self.lock:
+            if bid is None:
+                rows = self.db.execute("SELECT * FROM videos ORDER BY t, id").fetchall()
+            else:
+                rows = self.db.execute("SELECT * FROM videos WHERE build=? ORDER BY t, id", (bid,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["source"] = json.loads(d["source"]) if d["source"] else {}
+            except ValueError:
+                d["source"] = {}
+            d["pipeline_step"] = d.get("pstep")
+            out.append(d)
+        return out
+
+    def marks(self):
+        with self.lock:
+            return [dict(r) for r in self.db.execute("SELECT * FROM marks ORDER BY t, id").fetchall()]
 
     def build(self, bid):
         with self.lock:
@@ -861,6 +1308,9 @@ class Store:
     def _apply(self, db, kind, bid, f, now):
         if kind == "build":
             row = db.execute("SELECT * FROM builds WHERE id=?", (bid,)).fetchone()
+            only_archive = "archived" in f and not (set(f) - {"archived"})
+            if row is None and only_archive:
+                return dict(f)                      # archiving a build that does not exist: nothing to do
             if row is None:
                 title, kind = f.get("title") or bid, f.get("kind") or "model"
                 if "tags" in f:
@@ -868,16 +1318,28 @@ class Store:
                 else:               # an old caller: guess them (kind, engine, look, episode... from id and title)
                     tags = infer_tags(bid, title, kind, f.get("project"), self.registry)
                 db.execute("INSERT INTO builds (id, title, kind, project, status, progress, expected_steps, started, "
-                           "updated, tags) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                           "updated, tags, folder, asset, pipeline, pstep, archived) "
+                           "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (bid, title, kind, f.get("project"), f.get("status") or "building",
-                            f.get("expected_steps"), now, now, json.dumps(tags)))
+                            f.get("expected_steps"), now, now, json.dumps(tags), f.get("folder"), f.get("asset"),
+                            f.get("pipeline"), f.get("pipeline_step"), now if f.get("archived") else None))
                 self._prune_builds(bid)
             else:
-                sets, vals = ["updated=?"], [now]
-                for col in ("title", "kind", "project", "expected_steps", "status"):
+                # archiving only must not reorder the board; kind is sticky: set on create and on restart only (an
+                # image hook, a mesh step and a turntable into the same asset build must not flip the card's link)
+                sets, vals = ([] if only_archive else ["updated=?"]), ([] if only_archive else [now])
+                cols = ("title", "kind", "project", "expected_steps", "status") if f.get("restart") else (
+                    "title", "project", "expected_steps", "status")
+                for col in cols + ("folder", "asset", "pipeline"):
                     if col in f:
                         sets.append(f"{col}=?")
                         vals.append(f[col])
+                if "pipeline_step" in f:
+                    sets.append("pstep=?")
+                    vals.append(f["pipeline_step"])
+                if "archived" in f:
+                    sets.append("archived=?")
+                    vals.append((row["archived"] or now) if f["archived"] else None)
                 if "tags" in f:
                     sets.append("tags=?")
                     vals.append(json.dumps(merge_tags(load_tags(row["tags"]), f["tags"])))
@@ -890,20 +1352,26 @@ class Store:
                     vals.append(now)
                     if "status" not in f:
                         sets.append("status='building'")
-                db.execute(f"UPDATE builds SET {', '.join(sets)} WHERE id=?", vals + [bid])
+                if sets:
+                    db.execute(f"UPDATE builds SET {', '.join(sets)} WHERE id=?", vals + [bid])
             return dict(f)
-        self._ensure(bid, now, "render" if kind in ("render", "job") else "model")
+        if kind == "mark":
+            return self._mark(db, bid, f, now)
+        self._ensure(bid, now, "render" if kind in ("render", "job") else "clip" if kind == "video" else "model")
         if kind == "step":
             n = f.get("n")
             if n is None:
                 n = db.execute("SELECT COALESCE(MAX(n), 0) + 1 FROM steps WHERE build=?", (bid,)).fetchone()[0]
             stats = json.dumps(f.get("stats") or {}, ensure_ascii=False)
             meta = {k: f[k] for k in STEP_META if k in f}
-            db.execute("INSERT INTO steps (build, n, label, stats, glb, image, t, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            db.execute("INSERT INTO steps (build, n, label, stats, glb, image, t, meta, asset, pstep, original) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                        "ON CONFLICT(build, n) DO UPDATE SET label=excluded.label, stats=excluded.stats, "
-                       "glb=excluded.glb, image=excluded.image, t=excluded.t, meta=excluded.meta",
+                       "glb=excluded.glb, image=excluded.image, t=excluded.t, meta=excluded.meta, "
+                       "asset=excluded.asset, pstep=excluded.pstep, original=excluded.original",
                        (bid, n, f["label"], stats, f.get("glb"), f.get("image"), now,
-                        json.dumps(meta, ensure_ascii=False) if meta else None))
+                        json.dumps(meta, ensure_ascii=False) if meta else None, f.get("asset"),
+                        f.get("pipeline_step"), f.get("original")))
             self._prune_rows("steps", bid, "n DESC", MAX_STEPS)
             exp = db.execute("SELECT expected_steps FROM builds WHERE id=?", (bid,)).fetchone()[0]
             prog = min(1.0, n / exp) if exp else None
@@ -918,7 +1386,8 @@ class Store:
                 vals.append(f["image"])
             db.execute(f"UPDATE builds SET {', '.join(sets)} WHERE id=?", vals + [bid])
             return {"build": bid, "n": n, "label": f["label"], "stats": f.get("stats") or {}, "glb": f.get("glb"),
-                    "image": f.get("image"), "t": now, "meta": public_meta(meta)}
+                    "image": f.get("image"), "t": now, "meta": public_meta(meta), "asset": f.get("asset"),
+                    "pstep": f.get("pipeline_step"), "original": f.get("original")}
         if kind == "progress":
             sets, vals = ["progress=?", "updated=?"], [f["progress"], now]
             if "message" in f:
@@ -972,6 +1441,32 @@ class Store:
             db.execute(f"UPDATE builds SET {', '.join(sets)} WHERE id=?", vals + [bid])
             row = db.execute("SELECT * FROM jobs WHERE build=? AND job=?", (bid, key)).fetchone()
             return dict(row)
+        if kind == "video":
+            vals = {c: f.get(c) for c in VIDEO_COLS if c in f}
+            if "pipeline_step" in f:
+                vals["pstep"] = f["pipeline_step"]
+            if "source" in vals:
+                vals["source"] = json.dumps(vals["source"], ensure_ascii=False)
+            cols = [c for c in VIDEO_COLS if c != "video"]
+            same = db.execute("SELECT id FROM videos WHERE build=? AND video=?", (bid, f["video"])).fetchone()
+            if same:            # the same file again: one row, the newest metadata (like a render)
+                db.execute(f"UPDATE videos SET {', '.join(c + '=?' for c in cols)}, t=? WHERE id=?",
+                           [vals.get(c) for c in cols] + [now, same[0]])
+                vid = same[0]
+            else:
+                vid = db.execute(f"INSERT INTO videos (build, video, {', '.join(cols)}, t) "
+                                 f"VALUES (?, ?, {', '.join('?' * len(cols))}, ?)",
+                                 [bid, f["video"]] + [vals.get(c) for c in cols] + [now]).lastrowid
+                self._prune_rows("videos", bid, "t DESC, id DESC", MAX_VIDEOS)
+            sets, vals2 = ["updated=?"], [now]
+            if f.get("poster"):
+                sets.append("thumb=COALESCE(thumb, ?)")
+                vals2.append(f["poster"])
+            db.execute(f"UPDATE builds SET {', '.join(sets)} WHERE id=?", vals2 + [bid])
+            row = dict(db.execute("SELECT * FROM videos WHERE id=?", (vid,)).fetchone())
+            row["source"] = f.get("source") or {}
+            row["pipeline_step"] = row.get("pstep")
+            return row
         if kind == "done":
             db.execute("UPDATE builds SET status='done', progress=1, finished=?, updated=?, "
                        "message=COALESCE(?, message) WHERE id=?", (now, now, f.get("message"), bid))
@@ -981,6 +1476,32 @@ class Store:
                        (now, now, f.get("message") or "failed", bid))
             return dict(f, t=now)
         raise BadEvent(kind)
+
+    def _mark(self, db, bid, f, now):
+        """The director's approval (#81). An asset step: (project, asset, step) -> one row; a video: one row per file.
+        `clear` deletes the row. A file is kept as the approved image/model of the step (published into the build)."""
+        if f.get("video"):
+            if f["status"] == "clear":
+                db.execute("DELETE FROM marks WHERE video=?", (f["video"],))
+            else:
+                db.execute("INSERT INTO marks (video, status, note, t) VALUES (?, ?, ?, ?) ON CONFLICT(video) DO "
+                           "UPDATE SET status=excluded.status, note=excluded.note, t=excluded.t",
+                           (f["video"], f["status"], f.get("note"), now))
+        else:
+            key = (f["project"], f["asset"], f["step"])
+            if f["status"] == "clear":
+                db.execute("DELETE FROM marks WHERE project=? AND asset=? AND step=?", key)
+            else:
+                db.execute("INSERT INTO marks (project, asset, step, status, file, note, t) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project, asset, step) DO UPDATE SET "
+                           "status=excluded.status, file=excluded.file, note=excluded.note, t=excluded.t",
+                           key + (f["status"], f.get("file"), f.get("note"), now))
+            if f.get("file"):
+                self._ensure(bid, now, "model")
+                db.execute("UPDATE builds SET updated=? WHERE id=?", (now, bid))
+        db.execute("DELETE FROM marks WHERE id IN (SELECT id FROM marks ORDER BY t DESC, id DESC LIMIT -1 OFFSET ?)",
+                   (MAX_MARKS,))
+        return dict(f, t=now)
 
     # --- machine metrics history (1-min rows) and ComfyUI links
     def save_minutes(self, rows, prune_before):
@@ -1242,11 +1763,390 @@ def importmap_hashes(web_root):
 
 
 def csp_header(hashes):
-    """connect-src needs blob: too: three.js's GLTFLoader fetch()es the blob: URLs of a GLB's embedded textures."""
-    script = " ".join(["'self'"] + hashes)
+    """connect-src needs blob: too: three.js's GLTFLoader fetch()es the blob: URLs of a GLB's embedded textures.
+    script-src 'wasm-unsafe-eval' lets the viewer compile its WebAssembly decoders; JavaScript eval stays refused."""
+    script = " ".join(["'self'", "'wasm-unsafe-eval'"] + hashes)    # WebAssembly decoders (Draco), never eval
     return ("default-src 'none'; script-src %s; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
             "media-src 'self' blob:; connect-src 'self' blob:; font-src 'self'; worker-src 'self' blob:; "
             "manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % script)
+
+
+# ------------------------------------------------------------------ tree, assets, videos, files (read side, #80-#82)
+def _counts(builds):
+    c = {"builds": 0, "active": 0, "failed": 0, "done": 0, "videos": 0}
+    for b in builds:
+        c["builds"] += 1
+        c["active"] += b.get("status") in ACTIVE_STATUSES
+        c["failed"] += b.get("status") == "failed"
+        c["done"] += b.get("status") == "done"
+        c["videos"] += (b.get("videos") or 0) + (b.get("renders") or 0)
+    return c
+
+
+def episode_label(ep, project, projects, registry):
+    if ep == SHARED:
+        return SHARED_LABEL
+    e = (projects.get(project) or {}).get("episodes", {}).get(ep)
+    return (e or {}).get("label") or registry_label(registry, "episode", ep) or ep
+
+
+def project_label(pid, projects, registry):
+    if pid == NO_PROJECT:
+        return NO_PROJECT_LABEL
+    p = projects.get(pid)
+    return (p or {}).get("label") or registry_label(registry, "project", pid) or slug_label(pid)
+
+
+def asset_label(slug, project, projects, registry):
+    a = (projects.get(project) or {}).get("assets", {}).get(slug)
+    return (a or {}).get("label") or registry_label(registry, "subject", slug) or slug_label(slug)
+
+
+def tree_of(builds, projects, pipelines, registry=None, archived=False):
+    """/api/tree: projects -> episodes (+ Dùng chung) -> sections -> items, with status counts per node and the
+    archive count per project. archived: archived builds are counted in their nodes too."""
+    sec_labels = dict(pipelines.get("sections") or [])
+    order = [s for s, _ in pipelines.get("sections") or []]
+    by = {}
+    for b in builds:
+        pl = b["place"]
+        by.setdefault(pl["project"], []).append(b)
+    out = []
+    for pid, bs in by.items():
+        live = [b for b in bs if archived or not b.get("archived")]
+        eps = {}
+        for b in live:
+            pl = b["place"]
+            eps.setdefault(pl["episode"], {}).setdefault(pl["section"], {}).setdefault(pl["item"], []).append(b)
+        episodes, shared = [], None
+        for ep, secs in eps.items():
+            sections = []
+            for sec in sorted(secs, key=lambda x: (order.index(x) if x in order else 99, x)):
+                items = []
+                for item, ibs in sorted(secs[sec].items(), key=lambda kv: -max(x["updated"] for x in kv[1])):
+                    label = (asset_label(item, pid, projects, registry) if sec in ASSET_SECTIONS
+                             else item.upper() if SHOT_ID.match(item) else (ibs[0].get("name") or item)
+                             if len(ibs) == 1 and item == ibs[0]["id"] else item)
+                    items.append({"id": item, "label": label, "counts": _counts(ibs),
+                                  "updated": max(x["updated"] for x in ibs), "builds": [x["id"] for x in ibs]})
+                allb = [x for ibs in secs[sec].values() for x in ibs]
+                sections.append({"id": sec, "label": sec_labels.get(sec, slug_label(sec)), "counts": _counts(allb),
+                                 "items": items})
+            allb = [x for s_ in secs.values() for ibs in s_.values() for x in ibs]
+            meta = (projects.get(pid) or {}).get("episodes", {}).get(ep) or {}
+            node = {"id": ep, "label": episode_label(ep, pid, projects, registry), "order": meta.get("order", 999),
+                    "counts": _counts(allb), "updated": max(x["updated"] for x in allb), "sections": sections}
+            if ep == SHARED:
+                shared = node
+            else:
+                episodes.append(node)
+        episodes.sort(key=lambda e: (e["order"], e["id"]))
+        p = projects.get(pid) or {}
+        cover = p.get("cover") or next((b.get("thumb") for b in sorted(live, key=lambda x: -x["updated"])
+                                        if b.get("thumb")), None)
+        out.append({"id": pid, "label": project_label(pid, projects, registry), "order": p.get("order", 999),
+                    "cover": cover, "updated": max(x["updated"] for x in bs), "counts": _counts(live),
+                    "episodes": episodes, "shared": shared,
+                    "archive": {"count": sum(1 for b in bs if b.get("archived"))}})
+    out.sort(key=lambda p: (p["id"] == NO_PROJECT, p["order"], -p["updated"]))
+    return {"projects": out, "sections": [list(x) for x in pipelines.get("sections") or []]}
+
+
+def _pipe_of(asset, place_pipe, project, projects, pipelines):
+    a = (projects.get(project) or {}).get("assets", {}).get(asset) or {}
+    pipe = a.get("pipeline") or place_pipe
+    return pipe if pipe in (pipelines.get("pipelines") or {}) else None
+
+
+def _step_asset(label, asset_ids):
+    """An old concept-_edits build: the asset of a step from its label prefix ('huy_e1_s1717' -> 'huy')."""
+    low = fold(label)
+    for slug in sorted(asset_ids, key=len, reverse=True):
+        if low == slug or low.startswith(slug + "_") or low.startswith(slug + "-"):
+            return slug
+    m = re.match(r"^([a-z0-9]+(?:-[a-z0-9]+)*?)_e\d", low)
+    return m.group(1) if m else None
+
+
+def asset_rows(store, project, episode=None):
+    """Every item of every asset of a project: {asset: {"pipeline", "episodes", "builds": {id}, "items": {step:
+    [item]}, "running": {step: progress}}} from steps (asset/pstep or the build's), renders and videos."""
+    projects, pipelines = store.projects.get(), store.pipelines.get()
+    builds = [b for b in store.builds() if b["place"]["project"] == project and not b.get("archived")
+              and (episode is None or b["place"]["episode"] in (episode, SHARED))]
+    known = set(known_assets(projects, store.registry)) | {b["place"]["asset"] for b in builds if b["place"]["asset"]}
+    assets = {}
+
+    def slot(asset, b):
+        a = assets.setdefault(asset, {"pipeline": None, "episodes": set(), "builds": set(), "items": {},
+                                      "running": {}, "updated": 0})
+        a["builds"].add(b["id"])
+        if b["place"]["episode"] != SHARED:
+            a["episodes"].add(b["place"]["episode"])
+        a["pipeline"] = a["pipeline"] or _pipe_of(asset, b["place"]["pipeline"], project, projects, pipelines)
+        a["updated"] = max(a["updated"], b["updated"])
+        return a
+
+    for b in builds:
+        pl = b["place"]
+        per_step = infer_place(fold(f"{b['id']} {b.get('title') or ''}"), pipelines).get("per_step_asset")
+        steps = store.rows("steps", b["id"])
+        renders = store.rows("renders", b["id"])
+        videos = store.videos(b["id"])
+        job = b.get("job") or {}
+        running = b.get("status") in ACTIVE_STATUSES or job.get("status") == "running"
+        prog = job.get("progress") if job.get("status") == "running" else b.get("progress")
+        touched = set()
+        for s in steps:
+            asset = s.get("asset") or (_step_asset(s["label"], known) if per_step else None) or pl["asset"]
+            pstep = s.get("pstep") or pl["step"]
+            if not asset or not pstep:
+                continue
+            a = slot(asset, b)
+            a["items"].setdefault(pstep, []).append({"build": b["id"], "n": s["n"], "label": s["label"],
+                                                     "image": s.get("image"), "glb": s.get("glb"),
+                                                     "original": s.get("original"), "t": s["t"]})
+            touched.add((asset, pstep))
+        for r in [x for x in renders if x.get("video") or x.get("image")] + videos:
+            asset = r.get("asset") or pl["asset"]
+            pstep = r.get("pstep") or pl["step"]
+            if not asset or not pstep:
+                continue
+            a = slot(asset, b)
+            a["items"].setdefault(pstep, []).append({"build": b["id"], "label": r["label"], "video": r.get("video"),
+                                                     "image": r.get("poster") or r.get("image"), "t": r["t"]})
+            touched.add((asset, pstep))
+        if pl["asset"] and pl["step"]:
+            slot(pl["asset"], b)
+            touched.add((pl["asset"], pl["step"]))
+        if running:
+            for asset, pstep in touched or set():
+                assets[asset]["running"][pstep] = prog
+    return assets, projects, pipelines
+
+
+def cell_of(items, mark, running):
+    items = sorted(items or [], key=lambda x: x["t"])
+    last_img = next((x.get("image") for x in reversed(items) if x.get("image")), None)
+    last_glb = next((x.get("glb") for x in reversed(items) if x.get("glb")), None)
+    return {"status": step_status(items, mark, running is not False),
+            "versions": len(items), "t": items[-1]["t"] if items else (mark or {}).get("t"),
+            "thumb": (mark or {}).get("file") if ((mark or {}).get("file") or "").lower().endswith(
+                (".png", ".jpg", ".jpeg", ".webp")) else last_img,
+            "glb": last_glb,
+            "progress": running if isinstance(running, (int, float)) and not isinstance(running, bool) else None}
+
+
+def asset_grid(store, project, episode=None):
+    """/api/assets?project=P[&episode=E]: one row per asset, one cell per pipeline step (status, versions, time, thumb,
+    progress); steps outside the asset's pipeline go to `extra`."""
+    assets, projects, pipelines = asset_rows(store, project, episode)
+    marks = {}
+    for m in store.marks():
+        if m.get("project") == project and m.get("asset"):
+            marks.setdefault(m["asset"], {})[m["step"]] = m
+            if m["asset"] not in assets and episode is None:
+                assets[m["asset"]] = {"pipeline": _pipe_of(m["asset"], None, project, projects, pipelines),
+                                      "episodes": set(), "builds": set(), "items": {}, "running": {}, "updated": m["t"]}
+    rows = []
+    for slug, a in assets.items():
+        pipe = a["pipeline"] or "creature-blender"
+        ids = [s["id"] for s in pipelines.get("pipelines", {}).get(pipe, {}).get("steps", [])]
+        cells = {sid: cell_of(a["items"].get(sid), marks.get(slug, {}).get(sid), a["running"].get(sid, False)
+                              if sid in a["running"] else False) for sid in ids}
+        extra = {k: cell_of(v, None, False) for k, v in a["items"].items() if k not in ids}
+        rows.append({"id": slug, "label": asset_label(slug, project, projects, store.registry), "pipeline": pipe,
+                     "episodes": sorted(a["episodes"]), "updated": a["updated"], "cells": cells, "extra": extra,
+                     "builds": sorted(a["builds"])})
+    rows.sort(key=lambda r: (r["pipeline"], r["label"]))
+    return {"project": project, "episode": episode, "pipelines": public_pipelines(pipelines), "assets": rows}
+
+
+def public_pipelines(pipelines):
+    return {"sections": pipelines.get("sections") or [], "pipelines": pipelines.get("pipelines") or {}}
+
+
+def asset_page(store, project, asset):
+    """/api/assets/<project>/<asset>: the stepper (every step of the asset's pipeline with its items and mark), the
+    builds and videos of the asset, the approved concept and model, the marks."""
+    assets, projects, pipelines = asset_rows(store, project)
+    a = assets.get(asset) or {"pipeline": _pipe_of(asset, None, project, projects, pipelines), "episodes": set(),
+                              "builds": set(), "items": {}, "running": {}, "updated": 0}
+    marks = {m["step"]: m for m in store.marks() if m.get("project") == project and m.get("asset") == asset}
+    if not a["builds"] and not marks:
+        return None
+    pipe = a["pipeline"] or "creature-blender"
+    steps = []
+    defs = pipelines.get("pipelines", {}).get(pipe, {}).get("steps", [])
+    for st in defs + [{"id": k, "label": slug_label(k), "gate": False, "extra": True}
+                      for k in a["items"] if k not in {d["id"] for d in defs}]:
+        items = sorted(a["items"].get(st["id"]) or [], key=lambda x: x["t"])
+        run = a["running"].get(st["id"], False) if st["id"] in a["running"] else False
+        cell = cell_of(items, marks.get(st["id"]), run)
+        last = items[-1] if items else {}
+        link = None
+        if last.get("glb"):
+            link = f"#/model/{last['build']}"
+        elif last.get("video"):
+            link = f"#/videos?build={last['build']}"
+        elif last.get("image"):
+            link = f"#/images/{last['build']}"
+        elif last:
+            link = f"#/build/{last['build']}"
+        steps.append(dict(st, **cell, link=link, items=items[-50:], mark=marks.get(st["id"])))
+    summaries = [b for b in store.builds() if b["id"] in a["builds"]]
+    videos = [v for v in video_rows(store, summaries) if (v.get("asset") or asset) == asset]
+
+    def approved(step_ids, want):
+        for sid in step_ids:
+            m = marks.get(sid)
+            if m and m["status"] == "approved" and m.get("file"):
+                return m["file"]
+        for sid in step_ids:
+            m = marks.get(sid)
+            if m and m["status"] == "approved":
+                for x in reversed(sorted(a["items"].get(sid) or [], key=lambda x: x["t"])):
+                    if x.get(want):
+                        return x[want]
+        return None
+    concept_steps = ["duyet-concept", "sua-concept", "concept"] if pipe == "creature-blender" else ["duyet", "style-frame"]
+    return {"asset": {"id": asset, "label": asset_label(asset, project, projects, store.registry), "project": project,
+                      "project_label": project_label(project, projects, store.registry), "pipeline": pipe,
+                      "pipeline_label": pipelines.get("pipelines", {}).get(pipe, {}).get("label", pipe),
+                      "episodes": sorted(a["episodes"])},
+            "steps": steps, "builds": summaries, "videos": videos,
+            "approved": {"concept": approved(concept_steps, "image"),
+                         "model": approved(["duyet-model", "turntable", "lookdev"], "glb")},
+            "marks": list(marks.values())}
+
+
+VERSION_RE = re.compile(r"_v(\d{1,4})(?![0-9])")
+SHOT_IN_NAME = re.compile(r"(?:^|[_/-])(s\d{2,3})(?=[_.-]|$)")
+
+
+def legacy_kind(b, r):
+    name = fold(f"{r.get('label') or ''} {r.get('video') or ''}")
+    kinds = (b.get("tags") or {}).get("kind") or []
+    if "turntable" in name or "turntable" in kinds:
+        return "turntable"
+    for k in ("draft", "final", "motion"):
+        if re.search(rf"(?<![a-z]){k}(?![a-z])", name):
+            return k
+    if re.search(r"preview|playblast", name):
+        return "preview"
+    if b.get("kind") == "clip" or re.search(r"(?<![a-z0-9])h3|seedance|comfy", name):
+        return "clip"
+    return "render"
+
+
+def engine_slug(text):
+    t = fold(text or "")
+    for pat, val in ENGINE_RULES:
+        if re.search(pat, t):
+            return val
+    return slugify(t)[:40] if slugify(t) else None
+
+
+def video_rows(store, builds, f=None):
+    """/api/videos rows: the videos table plus the legacy renders that carry a video (legacy: true; kind, shot and
+    version guessed), never twice for the same file. f: filters project, episode, shot, asset, build, kind."""
+    f = f or {}
+    marks = {m["video"]: m for m in store.marks() if m.get("video")}
+    out = []
+    for b in builds:
+        pl = b["place"]
+        tags = b.get("tags") or {}
+        rows = store.videos(b["id"])
+        have = {r["video"] for r in rows}
+        for r in rows:
+            name = r["video"]
+            r.update({"legacy": False, "build_title": b.get("name") or b.get("title"), "tags": tags,
+                      "project": r.get("project") or pl["project"], "episode": r.get("episode") or pl["episode"],
+                      "asset": r.get("asset") or pl["asset"], "mark": marks.get(name)})
+            if not r.get("shot"):
+                m = SHOT_IN_NAME.search(os.path.basename(name).lower())
+                r["shot"] = m.group(1) if m else ((tags.get("shot") or [None])[0])
+            out.append(r)
+        for r in store.rows("renders", b["id"]):
+            if not r.get("video") or r["video"] in have:
+                continue
+            base = os.path.basename(r["video"]).lower()
+            m = SHOT_IN_NAME.search(base)
+            v = VERSION_RE.search(base)
+            out.append({"id": f"r{r['id']}", "build": b["id"], "label": r["label"], "video": r["video"],
+                        "proxy": None, "poster": r.get("image"), "project": pl["project"], "episode": pl["episode"],
+                        "shot": m.group(1) if m else ((tags.get("shot") or [None])[0]),
+                        "video_kind": legacy_kind(b, r), "engine": engine_slug(r.get("engine")) or
+                        ((tags.get("engine") or [None])[0]), "version": int(v.group(1)) if v else None,
+                        "asset": pl["asset"], "pstep": pl["step"], "pipeline_step": pl["step"],
+                        "duration": r.get("duration"), "width": None, "height": None, "fps": r.get("fps"),
+                        "frames": r.get("frames"), "status": "done", "progress": None, "source": {}, "t": r["t"],
+                        "legacy": True, "build_title": b.get("name") or b.get("title"), "tags": tags,
+                        "mark": marks.get(r["video"])})
+    keep = []
+    for r in out:
+        if any(f.get(k) and str(r.get(k) or "") != f[k] for k in ("project", "episode", "shot", "asset", "build")):
+            continue
+        if f.get("kind") and r.get("video_kind") != f["kind"]:
+            continue
+        keep.append(r)
+    keep.sort(key=lambda r: (r.get("shot") or "~", -(r.get("version") or 0), -r["t"]))
+    return keep
+
+
+def media_files(media, bid):
+    """Every allow-listed media file under <media>/<bid>/ (no links, no dot files, nothing outside): [{path, name,
+    size, type, t}] sorted by path."""
+    root = resolve_under(media, bid)
+    out = []
+    if not root or not os.path.isdir(root) or os.path.islink(os.path.join(media, bid)):
+        return out
+    for cur, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(cur, d)))
+        for n in sorted(names):
+            full = os.path.join(cur, n)
+            ext = os.path.splitext(n)[1].lower()
+            if n.startswith(".") or ext not in MEDIA_TYPES or os.path.islink(full):
+                continue
+            rel = bid + "/" + os.path.relpath(full, root).replace(os.sep, "/")
+            if resolve_under(media, rel) is None:
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            typ = MEDIA_TYPES[ext].split("/")[0]
+            out.append({"path": rel, "name": n, "size": st.st_size, "t": round(st.st_mtime, 2),
+                        "type": {"model": "model", "video": "video", "image": "image", "audio": "audio"}.get(
+                            typ, "data")})
+    return out
+
+
+def download_disposition(full):
+    """Content-Disposition of ?dl=1: an ASCII-safe filename plus the RFC 5987 UTF-8 one (never CR/LF or quotes)."""
+    name = os.path.basename(full)
+    safe = "".join(c if (c.isascii() and (c.isalnum() or c in "._-")) else "_" for c in name) or "file"
+    return f"attachment; filename=\"{safe}\"; filename*=UTF-8''{urllib.parse.quote(name, safe='')}"
+
+
+class _ZipOut:
+    """The socket as a write-only, unseekable stream for zipfile (it then writes data descriptors)."""
+
+    def __init__(self, wfile):
+        self.wfile = wfile
+
+    def write(self, b):
+        self.wfile.write(b)
+        return len(b)
+
+    def flush(self):
+        self.wfile.flush()
+
+    def tell(self):
+        raise OSError("unseekable")
+
+    def seekable(self):
+        return False
 
 
 # ------------------------------------------------------------------ HTTP
@@ -1287,9 +2187,16 @@ OVERLAY_TAGS = "_tags.json"        # in the media root: project labels (never a 
 
 class App:
     def __init__(self, db, media, web, host="0.0.0.0", public_port=8790, ingest_port=8791, quiet=False,
-                 ingest_hosts=(), tags=None):
+                 ingest_hosts=(), tags=None, pipelines=None):
         self.registry = Registry(tags or DEFAULT_TAGS, os.path.join(os.path.abspath(media), OVERLAY_TAGS))
-        self.store = Store(db, self.registry)
+        self.projects = FileTable(os.path.join(os.path.abspath(media), PROJECTS_FILE), read_projects)
+        self.pipelines = FileTable(pipelines or DEFAULT_PIPELINES, read_pipelines)
+        self.store = Store(db, self.registry, self.projects, self.pipelines)
+        self.zips = threading.BoundedSemaphore(MAX_ZIPS)
+        try:
+            self.zip_max = max(1, int(float(os.environ.get("REVIEW_ZIP_MAX_MB") or ZIP_MAX_MB))) * 2 ** 20
+        except ValueError:
+            self.zip_max = ZIP_MAX_MB * 2 ** 20
         self.hub = Hub()
         self.reaper = Reaper()
         self.ingest_hosts = {h.strip().lower() for h in ingest_hosts if h.strip()}
@@ -1439,7 +2346,8 @@ class PublicHandler(Base):
             url = urllib.parse.urlsplit(self.path)
             raw = url.path
             if raw.startswith("/media/"):
-                dl = "dl" in urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                qs = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                dl = any(k in qs and (qs[k][-1] or "1").lower() not in ("0", "no", "false") for k in ("dl", "download"))
                 return self.serve_media(raw[len("/media/"):], download=dl)
             if raw == "/api/stream":
                 return self.stream()
@@ -1451,6 +2359,16 @@ class PublicHandler(Base):
 
     # --- API
     def api(self, path, qs):
+        try:
+            return self._api(path, qs)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            raise
+        except Exception as e:                      # a bug must not drop the connection without an answer
+            if not self.app.quiet:
+                sys.stderr.write(f"api /{path}: {type(e).__name__}: {e}\n")
+            return self.send_json({"error": f"server error ({type(e).__name__})"}, 500)
+
+    def _api(self, path, qs):
         store = self.app.store
         parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/")]
         if parts == ["health"]:
@@ -1480,7 +2398,47 @@ class PublicHandler(Base):
                 b = builds.get(r["build"]) or {}
                 r["build_title"] = b.get("title")
                 r["project"] = b.get("project")
+            have = {(r["build"], r.get("video")) for r in rows}
+            for v in store.videos():                # video rows in the render shape: the timeline library sees them
+                if (v["build"], v["video"]) in have:
+                    continue
+                b = builds.get(v["build"]) or {}
+                rows.append({"id": f"v{v['id']}", "build": v["build"], "label": v["label"],
+                             "video": v.get("proxy") or v["video"], "original": v["video"], "image": v.get("poster"),
+                             "frames": v.get("frames"), "fps": v.get("fps"), "duration": v.get("duration"),
+                             "engine": v.get("engine"), "seconds_per_frame": None, "t": v["t"],
+                             "build_title": b.get("title"), "project": b.get("project"), "video_row": True})
+            rows.sort(key=lambda r: r["t"])
             return self.send_json({"renders": rows})
+        if parts == ["tree"]:
+            arch = (qs.get("archived") or ["0"])[0] in ("1", "true", "yes")
+            return self.send_json(tree_of(store.builds(), self.app.projects.get(), self.app.pipelines.get(),
+                                          self.app.registry, archived=arch))
+        if parts == ["projects"]:
+            return self.send_json({"projects": public_projects(self.app.projects.get())})
+        if parts == ["pipelines"]:
+            return self.send_json(public_pipelines(self.app.pipelines.get()))
+        if parts == ["assets"]:
+            project = (qs.get("project") or [""])[0]
+            episode = (qs.get("episode") or [None])[0]
+            if not (TAG_VALUE.match(project) or project == NO_PROJECT) or (episode and not TAG_VALUE.match(episode)
+                                                                           and episode != SHARED):
+                return self.send_json({"error": "project (and episode) must be slugs"}, 400)
+            return self.send_json(asset_grid(store, project, episode))
+        if len(parts) == 3 and parts[0] == "assets":
+            if not all(TAG_VALUE.match(x) or x == NO_PROJECT for x in parts[1:]):
+                return self.send_json({"error": "project and asset must be slugs"}, 400)
+            page = asset_page(store, parts[1], parts[2])
+            if page is None:
+                return self.send_json({"error": "no such asset"}, 404)
+            return self.send_json(page)
+        if parts == ["videos"]:
+            f = {k: (qs.get(k) or [""])[0] for k in ("project", "episode", "shot", "asset", "build", "kind")}
+            if any(v and not (TAG_VALUE.match(v) or v in (NO_PROJECT, SHARED) or BUILD_ID.match(v))
+                   for v in f.values()):
+                return self.send_json({"error": "filters must be slugs"}, 400)
+            builds = [b for b in store.builds() if not f["build"] or b["id"] == f["build"]]
+            return self.send_json({"videos": video_rows(store, builds, f)})
         if len(parts) >= 2 and parts[0] == "builds" and BUILD_ID.match(parts[1]):
             b = store.build(parts[1])
             if not b:
@@ -1488,10 +2446,55 @@ class PublicHandler(Base):
             if len(parts) == 2:
                 return self.send_json({"build": b, "steps": store.rows("steps", parts[1]),
                                        "renders": store.rows("renders", parts[1]),
-                                       "jobs": store.rows("jobs", parts[1])})
+                                       "jobs": store.rows("jobs", parts[1]),
+                                       "videos": video_rows(store, [b])})
             if len(parts) == 3 and parts[2] in ("steps", "renders", "jobs"):
                 return self.send_json({parts[2]: store.rows(parts[2], parts[1])})
+            if len(parts) == 3 and parts[2] == "videos":
+                return self.send_json({"videos": video_rows(store, [b])})
+            if len(parts) == 3 and parts[2] == "files":
+                files = media_files(self.app.media, parts[1])
+                return self.send_json({"build": parts[1], "files": files, "total": sum(x["size"] for x in files),
+                                       "zip_max": self.app.zip_max})
+            if len(parts) == 3 and parts[2] == "zip":
+                return self.send_zip(parts[1])
         return self.send_json({"error": "not found"}, 404)
+
+    def send_zip(self, bid):
+        """The whole build as a ZIP (stored, zip64, streamed: no temp file, no Content-Length). At most MAX_ZIPS at
+        once (503 + Retry-After), at most zip_max bytes of media (413)."""
+        files = media_files(self.app.media, bid)
+        total = sum(x["size"] for x in files)
+        if total > self.app.zip_max:
+            return self.send_json({"error": f"build is {total / 2 ** 20:.0f} MB, more than the "
+                                            f"{self.app.zip_max / 2 ** 20:.0f} MB zip limit: download files one by one",
+                                   "total": total, "zip_max": self.app.zip_max}, 413)
+        if not self.app.zips.acquire(blocking=False):
+            return self.send_json({"error": "too many zip downloads at once, try again soon"}, 503,
+                                  {"Retry-After": "30"})
+        try:
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", download_disposition(bid + ".zip"))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.common_headers()
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            self.connection.settimeout(SEND_TIMEOUT)
+            with zipfile.ZipFile(_ZipOut(self.wfile), "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for x in files:
+                    full = resolve_under(self.app.media, x["path"])
+                    if not full or not os.path.isfile(full):
+                        continue
+                    with open(full, "rb") as src, zf.open(x["path"], "w", force_zip64=True) as dst:
+                        for chunk in iter(lambda: src.read(CHUNK), b""):
+                            dst.write(chunk)
+            self.wfile.flush()
+        finally:
+            self.app.zips.release()
 
     # --- SSE
     def stream(self):
@@ -1564,11 +2567,8 @@ class PublicHandler(Base):
         ext = os.path.splitext(full)[1].lower()
         if ext not in MEDIA_TYPES or not os.path.isfile(full):
             return self.send_json({"error": "not found"}, 404)
-        disp = None
-        if download:   # ?dl=1: save instead of playing inline (phones open mp4 in the player otherwise)
-            name = os.path.basename(full)
-            safe = "".join(c if (c.isascii() and (c.isalnum() or c in "._-")) else "_" for c in name)
-            disp = f"attachment; filename=\"{safe}\"; filename*=UTF-8''{urllib.parse.quote(name)}"
+        # ?dl=1 (or ?download=1): save instead of playing inline (phones open mp4 in the player otherwise)
+        disp = download_disposition(full) if download else None
         return self.send_file(full, MEDIA_TYPES[ext], "public, max-age=300", ranges=True, disposition=disp)
 
     def send_file(self, full, ctype, cache, ranges, disposition=None):
@@ -1710,9 +2710,12 @@ def main(argv=None):
     p.add_argument("--ingest-host", action="append", default=(os.environ.get("REVIEW_INGEST_HOSTS") or "").split(","),
                    help="another accepted Host of the ingest port (host:port), e.g. when it is published on another "
                         "port; 127.0.0.1|localhost|[::1]:<ingest port> are always accepted")
+    p.add_argument("--pipelines", default=os.environ.get("REVIEW_PIPELINES", DEFAULT_PIPELINES),
+                   help="pipelines.json (default next to server.py): tree sections, asset steps, inference rules")
     a = p.parse_args(argv)
     mimetypes.init()
-    app = App(a.db, a.media, a.web, a.host, a.public_port, a.ingest_port, a.quiet, a.ingest_host, a.tags).start()
+    app = App(a.db, a.media, a.web, a.host, a.public_port, a.ingest_port, a.quiet, a.ingest_host, a.tags,
+              a.pipelines).start()
     print(f"film-lab-review {VERSION}: public :{app.public_port} (read-only) · ingest :{app.ingest_port} · "
           f"db {a.db} · media {a.media}", flush=True)
     try:

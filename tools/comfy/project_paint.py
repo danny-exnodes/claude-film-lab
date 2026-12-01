@@ -9,7 +9,7 @@ baked into the UV atlas -> the texels no view saw are filled. The process of the
         cameras fitted to the mesh (numpy, tools/blender/projmath.py) -> <work>/views.json
   python tools/comfy/project_paint.py uv <model> --work <dir> [--margin 0.002]
         Blender (CPU, no render): Smart UV Project on the full-detail mesh -> <work>/<name>_uv.blend
-  python tools/comfy/project_paint.py clay <model> --work <dir> [--samples 24] [--cpu]
+  python tools/comfy/project_paint.py clay <model> --work <dir> [--samples 24]
         Blender, Cycles (GPU lock): one RGBA clay render per view -> <work>/clay/<view>.png
   python tools/comfy/project_paint.py paint <model> --work <dir> --ref concept.png --prompt-file F.txt
                                        [--prompt-head F] [--prompt-legs F] [--seed 1717] [--lightning 8]
@@ -24,8 +24,8 @@ baked into the UV atlas -> the texels no view saw are filled. The process of the
         (<work>/masks/<view>.png), check.json (views under --min-iou are left out of the bake unless --keep-low),
         paint_sheet.png
   python tools/comfy/project_paint.py bake <model> --work <dir> [--seed 1717] [--size 8192] [--power 3]
-                                       [--margin 24] [--thr 0.12] [--reach 28] [--cpu]
-        Blender, Cycles EMIT bake (GPU lock unless --cpu): tex/albedo_raw.png, coverage_raw.png, island.png,
+                                       [--margin 24] [--thr 0.12] [--reach 28]
+        Blender, Cycles EMIT bake (GPU lock; no CPU render, #115/#160): tex/albedo_raw.png, coverage_raw.png, island.png,
         bake_report.json (seams = disagreement of the views); then the fill (numpy/scipy): uncovered texels take the
         nearest covered one within --reach px, else the mean of their UV island -> tex/albedo.png + fill_report.json
   python tools/comfy/project_paint.py run <model> --work <dir> --ref ... --prompt-file ... --ledger L [...]
@@ -241,11 +241,11 @@ def step_clay(a, p):
         print("clay: every view is rendered")
         return 0
     cmd = blender_cmd(p["uv"], "clay", ["--work", p["work"], "--views", p["views"], "--samples", str(a.samples),
-                                         "--only", ",".join(todo)] + (["--cpu"] if a.cpu else []))
+                                         "--only", ",".join(todo)])
     if a.dry_run:
         print(show(cmd))
         return 0
-    with gpu_turn(f"project_paint clay {p['name']}", not a.cpu):
+    with gpu_turn(f"project_paint clay {p['name']}"):
         run_blender(cmd, p["work"], a.timeout)
     return 0
 
@@ -442,13 +442,12 @@ def step_bake(a, p):
     if not os.path.exists(raw):
         cmd = blender_cmd(p["uv"], "bake", ["--work", p["work"], "--views", p["views"], "--use", ",".join(use),
                                              "--seed", str(a.seed), "--size", str(a.tex_size),
-                                             "--power", f"{a.power:g}", "--margin", str(a.bake_margin)]
-                          + (["--cpu"] if a.cpu else []))
+                                             "--power", f"{a.power:g}", "--margin", str(a.bake_margin)])
         if a.dry_run:
             print(show(cmd))
             print(f"then (CPU): fill --thr {a.thr:g} --reach {a.reach} -> {os.path.join(p['tex'], 'albedo.png')}")
             return 0
-        with gpu_turn(f"project_paint bake {p['name']}", not a.cpu):
+        with gpu_turn(f"project_paint bake {p['name']}"):
             run_blender(cmd, p["work"], a.timeout)
     elif a.dry_run:
         print(f"bake done; then (CPU): fill -> {os.path.join(p['tex'], 'albedo.png')}")
@@ -543,7 +542,6 @@ def parser():
     ap.add_argument("--size", default="1664x928", help="plan: view size WxH (default 1664x928)")
     ap.add_argument("--margin", type=float, default=0.002, help="uv: island margin (default 0.002)")
     ap.add_argument("--samples", type=int, default=24, help="clay: Cycles samples (default 24)")
-    ap.add_argument("--cpu", action="store_true", help="clay/bake: Cycles on the CPU (no GPU lock; slow)")
     ap.add_argument("--ref", default=None, help="paint: the approved concept (Picture 2)")
     ap.add_argument("--prompt-file", default=None, help="paint: UTF-8 prompt for the views")
     ap.add_argument("--prompt-head", default=None, help="paint: prompt for the head close-ups")

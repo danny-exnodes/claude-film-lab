@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### V2 đợt 1 (2026-12-01)
+- `docs/knowledge/`: 190 luật kỹ thuật, 167 lỗi đã gặp, số đo V1 có nguồn (#125, PR #144).
+- Review WIP round 4: 13 lỗi sửa – zip review không lẫn trang lỗi và liệt kê file không đọc được (`_MISSING.txt`), LOD
+  đường bay đo đúng không gian, màu/UV GLB chuẩn hoá, `env.py`/`web_glb.py` từ chối đầu ra trên C:, viewer lùi về GLB đầy
+  đủ (#122, PR #150).
+- Cycles chỉ chạy GPU (`tools/blender/gpudevice.py`): bỏ mọi đường lùi CPU, từ chối trước khoá khi không có GPU,
+  `render.json` ghi CPU thì không nhận, mesh-prep/mesh-clean làm phần CPU ngoài khoá, `gpu_run.py` cảnh báo GPU nhàn (#115,
+  PR #158).
+- `blender.py bench-scene`: cảnh benchmark chuẩn bench-v2 (CC0, 120 khung, S/M/L = 10k/100k/300k instance) + mốc V1 trong
+  `docs/knowledge/bench-v2.md` (#127, PR #161).
+- `comfy.py run pixal3d` (1 ảnh hoặc 2–4 góc, MIT, node lõi), bộ lock `pixal3d`/`pixal3d-mv`, khoá `tools` trong
+  `comfy.lock.json`, mẫu `templates/v2-lab/STAGE-CARD.md`; `project_paint.py` bỏ `--cpu` (#134, #160, PR #166).
+
 ### V2 – thiết kế (2026-12-01)
 - Spec V2 đã duyệt: `docs/superpowers/specs/2026-12-01-film-lab-v2-design.md` – ba nhánh (Pipeline Engineering, Cinematic
   Production, Visual Intelligence), audit lõi sau round 4, kiến trúc module dùng chung (Pass Contract v2, Compositing API,

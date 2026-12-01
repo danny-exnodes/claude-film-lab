@@ -93,3 +93,17 @@ Displacement/Normal (0) · 3. AutoRemesher 1.0 CLI (MIT, [CXM] cỡ) · 4. Insta
 Giấy phép Tencent (không áp dụng EU/Anh/Hàn), OpenRAIL++-M có hạn chế cách dùng, MeshAnything V2 / ManifoldPlus / weights
 Material Anything chưa rõ; PartUV kéo theo PartField phi thương mại; extension CUDA (`cubvh`, PyTorch3D, nvdiffrast) phải tự
 build cho sm_120; VRAM: Paint 2.1 21 GB, TRELLIS.2 gốc 24 GB, SAM 3D 32 GB; SSS Random Walk hỏng trên lưới hở/chồng mặt.
+
+## Cập nhật phiên bản model (kiểm 2026-12-01, chỉ đọc web + máy lab)
+| Model đang có | Bản mới hơn | Kết luận |
+|---|---|---|
+| TRELLIS.2 int8 (Comfy-Org) | không có checkpoint mới; **Pixal3D** (TencentARC, MIT, nền TRELLIS.2, bám ảnh tốt hơn theo [blog Comfy](https://blog.comfy.org/p/trellis2-and-pixal3d-are-now-native)), có bản nhiều góc (≤ 4 view). ComfyUI 0.43.1 trên máy **đã có** node `Pixal3DConditioning` và `Pixal3DMultiViewConditioning` | thử (E1 phôi): 1 ảnh ~6,8 GB, + nhiều góc 5,6 GB |
+| Hunyuan3D 2.1 | 2.5/3.0/3.1 chỉ có API, không có trọng số mở | giữ |
+| MoGe-3 ViT-L | MoGe-3 **ViT-g** (1,25 tỷ tham số, `moge_3_vitg_fp16`, MIT) | thử khi cần hình học từ ảnh: 2,5 GB |
+| DA3 Mono-Large | bản 1.1 chỉ cho Giant/Large/Nested và là CC BY-NC | giữ |
+| Hunyuan3D-Part, Omni | không có bản mới; spconv vẫn chưa có wheel cu128/cu130 chính thức | giữ; Part vẫn chặn trên sm_120 (#102) |
+| UniRig | **SkinTokens** (VAST, MIT, kế nhiệm: xương + skin một chuỗi, tác giả báo skin tốt hơn 98–133 %) – cần flash-attn, ≥ 14 GB VRAM | thử ở R05 (E5.2): 1,6 GB + venv riêng; rủi ro flash-attn trên Windows/sm_120 |
+| Qwen-Image 2512 / Edit 2511 + LoRA | **Qwen-Image 2.1** (07/2026→09/2026, gộp t2i + edit, alpha) nhưng **giấy phép Qwen Research: cấm thương mại** | giữ 2512/2511 (Apache-2.0); không dùng 2.1 cho phim |
+| Mới, native Comfy | **UltraTex** (PBR cho lưới có sẵn, nền FLUX.2-klein) – giấy phép flux-non-commercial → loại; **Idol** (ảnh → Gaussian splat, Apache-2.0) – không ra lưới, ít hợp Blender | không dùng |
+Gói tải đề xuất khi tới lượt thí nghiệm (in kế hoạch `comfy.py models --fetch` cho chủ lab duyệt): Pixal3D đủ bộ ~12,4 GB
+(+ `moge_2_vitl_normal` 0,66 GB, `birefnet`), MoGe-3 ViT-g 2,5 GB, SkinTokens 1,6 GB → ~16,5 GB trên C:.

@@ -266,6 +266,23 @@ class TestRun(JobsCase):
         rc, out, _ = self.cli("check", self.job)
         self.assertEqual(rc, 0, out)
 
+    def test_killed_run_is_journaled_as_abandoned(self):
+        self.plan()
+        j = self.jobs.Job(self.job)
+        (self.job / "seg" / "s01_v01" / "beauty").mkdir(parents=True)          # what a killed run leaves
+        (self.job / "seg" / "s01_v01" / "beauty" / "0001.png").write_bytes(make_png(32, 18, 9)[:40])
+        j.log("seg-start", seg="s01", v=1, frames=[1, 3])
+        rc, out, err = self.cli("run", self.job)
+        self.assertEqual(rc, 0, out + err)
+        ab = self.events("seg-abandoned")
+        self.assertEqual((ab[0]["seg"], ab[0]["v"]), ("s01", 1))
+        self.assertEqual(self.jobs.Job(self.job).current("s01")[0], 2)
+        rc, out, _ = self.cli("run", self.job, "--dry-run")
+        self.assertEqual(len(self.events("seg-abandoned")), 1)
+        self.assertEqual(self.events("run-start")[-1]["pid"], self.events("run-start")[0]["pid"],
+                         "a dry run writes no journal")
+        self.assertEqual(len(self.events("run-start")), 1)
+
     def test_corrupt_png_invalidates_version(self):
         self.plan()
         self.cli("run", self.job)
@@ -334,6 +351,8 @@ class TestRun(JobsCase):
         self.plan()
         j = self.jobs.Job(self.job)
         with j_lock(self.jobs, j):
+            with open(self.job / "run.lock", encoding="utf-8") as f:     # the pid stays readable (Windows too)
+                self.assertEqual(f.readline().strip(), str(os.getpid()))
             rc, _, err = self.cli("run", self.job)
         self.assertEqual(rc, 2)
         self.assertIn("another jobs.py run", err)

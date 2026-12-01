@@ -4,7 +4,7 @@ render them one at a time with tools/blender/blender.py (called as a CLI; it tak
 cleanly, resume, redo a segment as a new _v<NN>, check, encode and concat with decoded frame counts.
 
   python tools/jobs/jobs.py plan <job> (--spec S.json | --scene F.blend[#Cam] | both) (--every N | --cuts A,B,..)
-                                 [--frames A:B] [--name N] [--min-free-gb 5] [--gpu-wait 3600] [-- <render flags>]
+                                 [--frames A:B] [--name N] [--min-free-gb 5] [--gpu-wait 3600] [-- <render flags, e.g. --preset cycles-fast>]
   python tools/jobs/jobs.py run <job> [--encode] [--dry-run]       render every segment without a valid version
   python tools/jobs/jobs.py redo <job> <seg> [<seg> ...]          render these again into new _v<NN> folders
   python tools/jobs/jobs.py status <job>
@@ -54,7 +54,11 @@ GPU_DEVICE = re.compile(r"^(OPTIX|CUDA)\b")
 # render flags a plan may pass to blender.py render; the job sets --out/--frames/--no-mp4/--scene itself
 DENY_FLAGS = {"--out", "--frames", "--scene", "--no-mp4", "--segment", "--delete-frames", "--dry-run", "--preview",
               "--review"}
+# the usual ones (blender.py render checks them; others pass with a warning)
+PASS_FLAGS = ("--preset", "--engine", "--samples", "--look", "--passes", "--camera-path", "--lod-mode", "--mist",
+              "--timeout", "--min-free-gb", "--bench")
 STOPPED, REFUSED, FAILED = 3, 2, 1
+LOCK_BYTE = 1 << 20             # run.lock: the byte Windows locks (the pid at offset 0 stays readable)
 
 
 def blender_py():
@@ -129,26 +133,32 @@ def free_bytes(path):
 
 @contextlib.contextmanager
 def file_lock(path):
-    """An exclusive byte lock on path (released by the OS when the process dies): one `run` per job."""
+    """An exclusive byte lock on path (released by the OS when the process dies): one `run` per job. The pid is
+    written at the start of the file and stays readable (Windows locks one byte far past it), so the run can be
+    found and its tree killed: `taskkill /T /F /PID <pid>`."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
+    locked = False
     try:
         try:
             if os.name == "nt":
                 import msvcrt
+                os.lseek(fd, LOCK_BYTE, 0)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
         except OSError:
             raise Refused(f"another jobs.py run holds {path}; wait for it or stop it (STOP)") from None
         os.ftruncate(fd, 0)
+        os.lseek(fd, 0, 0)
         os.write(fd, f"{os.getpid()}\n".encode())
         yield
     finally:
         with contextlib.suppress(OSError):
-            if os.name == "nt":
+            if os.name == "nt" and locked:
                 import msvcrt
-                os.lseek(fd, 0, 0)
+                os.lseek(fd, LOCK_BYTE, 0)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         os.close(fd)
 
@@ -444,6 +454,8 @@ def cmd_plan(a, render_args):
     for flag in render_args:
         if flag.split("=")[0] in DENY_FLAGS:
             raise Refused(f"render flag {flag}: the job sets it itself (or it changes the frame numbering)")
+        if flag.startswith("--") and flag.split("=")[0] not in PASS_FLAGS:
+            say(f"warning: render flag {flag} is passed to blender.py render as is (not one of {', '.join(PASS_FLAGS)})")
     src = {"spec": None, "spec_sha256": None, "scene": None, "scene_file": None, "scene_file_sha256": None}
     size = fps = None
     if a.spec:
@@ -542,7 +554,7 @@ class Runner:
         env.setdefault("FILM_GPU_WAIT", str(int(j.data.get("gpu_wait") or 3600)))
         env.setdefault("PYTHONIOENCODING", "utf-8")
         logp = j.p("logs", f"{sid}_v{v:02d}.log")
-        j.log("seg-start", seg=sid, v=v, frames=[seg["f0"], seg["f1"]], dir=os.path.relpath(out, j.dir))
+        j.log("seg-start", seg=sid, v=v, frames=[seg["f0"], seg["f1"]], dir=os.path.relpath(out, j.dir).replace(os.sep, "/"))
         say(f"{sid} v{v:02d}: frames {seg['f0']}..{seg['f1']} -> {out}")
         t0 = time.time()
         text = []
@@ -577,9 +589,11 @@ class Runner:
         ok, why, info = j.validate(sid, v)
         if rc == 0 and ok:
             r = info["render"]
-            j.log("seg-done", seg=sid, v=v, seconds=wall, spf=r.get("mean_seconds_per_frame"),
+            j.log("seg-done", seg=sid, v=v, seconds=wall, render_seconds=r.get("total_seconds"),
+                  spf=r.get("mean_seconds_per_frame"),
                   device=r.get("device"), size=r.get("size"))
-            say(f"{sid} v{v:02d}: OK, {seg['n']} frames in {wall} s ({r.get('mean_seconds_per_frame')} s/frame, "
+            say(f"{sid} v{v:02d}: OK, {seg['n']} frames in {wall} s incl. the GPU wait, render "
+                f"{r.get('total_seconds')} s ({r.get('mean_seconds_per_frame')} s/frame, "
                 f"{r.get('device')})")
             return True
         j.log("seg-fail", seg=sid, v=v, rc=rc, why=why or f"blender.py exit {rc}", seconds=wall)
@@ -618,11 +632,29 @@ class Runner:
                 self.child.kill()
 
 
+def abandoned(job):
+    """Journal the renders a killed run left open (seg-start without seg-done/seg-fail/stopped) as seg-abandoned."""
+    open_ = {}
+    for r in job.journal():
+        key = (r.get("seg"), r.get("v"))
+        if r.get("event") == "seg-start":
+            open_[key] = r
+        elif r.get("event") in ("seg-done", "seg-fail", "stopped", "wait-timeout", "refused", "seg-abandoned"):
+            open_.pop(key, None)
+    for (sid, v), r in sorted(open_.items()):
+        ok, why, _ = job.validate(sid, v, deep=False)
+        job.log("seg-abandoned", seg=sid, v=v, started=r.get("t"), why=why or "run killed after the render ended")
+        say(f"{sid} v{v:02d}: left open by a killed run ({why or 'complete'})")
+
+
 def run_queue(a, segs_for, force_ids=()):
     job = Job(a.job)
     job.source_check()
+    if a.dry_run:
+        job.log = lambda *_a, **_k: None                    # a dry run leaves no trace in the journal
     with file_lock(job.p("run.lock")):
-        if os.path.exists(job.p("STOP-DISK")):
+        abandoned(job)
+        if os.path.exists(job.p("STOP-DISK")) and not a.dry_run:
             os.remove(job.p("STOP-DISK"))
             job.log("stop-disk-cleared", why="re-checked before each segment")
             say("STOP-DISK removed: the free space is checked again before each segment")
@@ -1107,11 +1139,10 @@ def main(argv=None):
     q.add_argument("--name", default=None, help="name of the joined film (default: the spec/scene stem)")
     q.add_argument("--min-free-gb", type=float, default=5.0, help="STOP-DISK below this free space (default 5)")
     q.add_argument("--gpu-wait", type=int, default=3600, help="FILM_GPU_WAIT per segment, seconds (default 3600)")
-    for name, hlp in (("run", "render every segment without a valid version"),
-                      ("redo", "render these segments again into new _v<NN> folders")):
-        q = sp.add_parser(name, help=hlp)
+    for q in (sp.add_parser("run", help="render every segment without a valid version"),
+              sp.add_parser("redo", help="render these segments again into new _v<NN> folders")):
         q.add_argument("job")
-        if name == "redo":
+        if q.prog.endswith("redo"):
             q.add_argument("segs", nargs="+", metavar="SEG")
         q.add_argument("--encode", action="store_true", help="encode each segment after it renders (outside the lock)")
         q.add_argument("--dry-run", action="store_true", help="print the blender.py commands, render nothing")

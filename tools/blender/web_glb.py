@@ -903,7 +903,7 @@ def cmd_export(a, runner=subprocess.run):
     if a.review:
         gs = _load_glbstep()
         client = gs.load_client()
-        rv = client.Review(a.review, None, "model")
+        rv = client.Review(a.review, None, "model", append=True)
         ok = gs.publish_glb(rv, a.label or _stem(src), full if full and os.path.isfile(full) else out,
                             preview=out if budgeted else None,
                             sidecar=sidecar if sidecar and os.path.isfile(sidecar) else None,

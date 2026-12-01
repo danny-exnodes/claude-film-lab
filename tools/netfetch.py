@@ -15,6 +15,9 @@ tests/test_assets.py); it never needs the real network to be tested.
 """
 import email.utils, hashlib, http.client, json, os, sys, time, urllib.error, urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from textio import utf8_stdio  # noqa: E402,F401  (assets.py, refs_fetch.py call netfetch.utf8_stdio())
+
 USER_AGENT = "film-lab-fetch/1.0 (python-urllib; reference and CC0 asset fetcher)"
 RETRY_STATUS = {429, 500, 502, 503, 504}
 READ_ERRORS = (http.client.HTTPException, ConnectionError, TimeoutError)
@@ -44,15 +47,6 @@ def retry_after(value, now=None):
         return None
     now = time.time() if now is None else now
     return max(0.0, when.timestamp() - now)
-
-
-def utf8_stdio():
-    """A Windows console or pipe (cp1252) must not crash on a Vietnamese note or an author's name."""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-        except (AttributeError, ValueError):
-            pass
 
 
 def md5_file(path):

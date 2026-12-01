@@ -38,6 +38,19 @@
 
 -
 
+## Bối cảnh đối chiếu
+
+<!-- Tập method blender (khâu 3/5, issue #94): mỗi bối cảnh (E-<slug> trong shots.csv) dựng TỪ cảnh của style frame đã
+     duyệt (out/<project>/locations/<slug>/<slug>_style.blend) và tự so với style frame TRƯỚC khi trình chủ dự án:
+       python3 tools/styleframes.py compare review/styleframes/<khung sf>.png <render bối cảnh ở camera của sf>.png --board review/styleframes/<id>_<slug>_vs-sf_v01.png --label <slug>
+     Một dòng mỗi bối cảnh. Style frame: id/file của bảng "## Khung", hoặc `không có sf` (bối cảnh không có khung: Lý do
+     ghi vì sao dựng từ đầu). Bảng so: file --board trong review/styleframes/. Kết quả: ok | DRIFT (DRIFT: ghi lý do
+     hoặc không nộp). check_episode.py WARN dòng thiếu bảng so/lý do, và từ khâu 4 bối cảnh chưa có dòng; status.py in
+     "locations vs style frame". Không phải điều kiện cổng: chủ dự án vẫn nhìn bằng mắt. -->
+
+| Bối cảnh | Style frame | Bảng so | Kết quả | Lý do (khi DRIFT) | Ngày |
+|---|---|---|---|---|---|
+
 ## Khung chuẩn đã duyệt
 
 <!-- Đạo diễn ghi SAU khi chủ dự án chọn (cổng 3b, trong hội thoại). Vai: `không khí` (một khung cho không khí cả tập)

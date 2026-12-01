@@ -844,7 +844,7 @@ class TestCli(unittest.TestCase):
     def test_help_lists_commands(self):
         code, out, _ = run_main(ds.main, ["--help"])
         self.assertEqual(code, 0)
-        self.assertRegex(out, r"\{save,snapshot,pulled,plan,record\}")
+        self.assertRegex(out, r"\{save,snapshot,pulled,plan,record,pack,unpack\}")
 
 
 class TestManifestErrors(DriveSyncCase):

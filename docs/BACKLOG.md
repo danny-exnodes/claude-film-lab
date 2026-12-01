@@ -96,7 +96,7 @@ Sinh từ báo cáo của đội agent (11 lượt kiểm toán, 10 gói triển
 
 ### episode-status
 - tools/status.py read_budget / shots_section: an empty budget.yaml loads as 'no caps' with no note and passes the G1 line `budget.yaml present and loadable (ok)`; an empty shots.csv gives an empty SHOTS section with no note. Both mirror what ark.load_budget accepts today and the spec does not ask for more; the other package that makes load_budget stricter will turn the first into a note. Not fixed.
-- tools/status.py:552 print: with PYTHONIOENCODING=ascii the Vietnamese stage name raises UnicodeEncodeError (traceback). LANG=C / LC_ALL=C works (Python coerces to UTF-8). Contrived and shared by the other tools; not fixed.
+- ~~tools/status.py:552 print: with PYTHONIOENCODING=ascii the Vietnamese stage name raises UnicodeEncodeError (traceback).~~ Đã sửa (#103): `tools/textio.py` `utf8_stdio()` ở đầu `main()` của status, check_episode, drive_sync, bundle, styleframes, rename_episode, ark; test `tests/test_textio.py`.
 
 ### seedance-clip-layer
 - tools/layers/matte_seq.py main loop (around line 296-303): when a frame fails mid-run (unreadable, or a size different from the first frame) the frames keyed so far stay in OUT_DIR and with --overwrite the previous keyed set is already deleted; the rerun then needs --overwrite. Keyed frames are derived data (the paid .mp4 and raw/ are never touched), so I left it; the message now says so.
@@ -412,3 +412,18 @@ Sinh từ báo cáo của đội agent (11 lượt kiểm toán, 10 gói triển
   ghi theo tài liệu ComfyUI, chưa kiểm với Hugging Face (sai thì `--fetch --yes` dừng trước khi tải). `minimax-h3` và
   `qwen-image` chưa có nguồn `hf`. `--fetch` chưa kiểm thử với Hugging Face thật (chỉ server giả).
 - **#75** `--inventory` không biết `extra_model_paths` có thư mục tuyệt đối riêng cho từng loại (chỉ đọc `base_path`).
+
+<!-- r4:process -->
+## Round 4 – process (#85, #94, #103, #104): việc còn lại
+
+- **#94** Chưa có tập thử thật với bảng so sf cho mỗi bối cảnh: cần dựng bối cảnh trong Blender và render trên GPU ở
+  máy chủ lab. Mã, mẫu, brief và kiểm tra đã có (`styleframes.py compare --board`, `## Bối cảnh đối chiếu`).
+- **#104** Chưa tải dữ liệu thật (cần chủ lab đồng ý): `georef.py fetch` chỉ chạy với server giả trong test; `plan --probe`
+  chưa chạy với host thật. Bộ đọc GeoTIFF đã đọc đúng từng bit một ô Copernicus GLO-30 có sẵn trên máy (predictor 3,
+  deflate) so với Pillow; ô WorldCover và TCI Sentinel-2 thật chưa thử (định dạng theo đặc tả). Việc đầu tiên của issue
+  (sa bàn thử "Vân Long – sông Đáy" so với sa bàn thủ tục v1.2 bằng `layers_report.py`, % vách, ảnh cùng góc) cần tải +
+  render Blender: để chủ lab.
+- **#104** `build` chưa nhận vùng rộng hơn 40 km (hệ equirect cục bộ) và chưa ghép ô DEM có độ rộng khác nhau (trên 50° vĩ).
+  Mỏ đá chỉ được đổi lớp trong bản đồ vùng; mặt cắt của mỏ trên DEM chưa được làm mượt.
+- **#85** `plan` vẫn băm mọi file của thư mục đã gói mỗi lần (để báo STALE): thư mục rất lớn (nhiều GB `.blend`) làm `plan`
+  chậm; có thể thêm bộ nhớ đệm mtime/size sau.

@@ -363,3 +363,21 @@ Chỉ máy chủ lab. Chi tiết: `tools/review/README.md`.
 | doctor: `WARN setup-script no stamp …` hoặc `the environment ran setup script vN, the repo has vM` | Môi trường chạy setup script cũ (trước khi có dấu `/opt/film-lab/setup-script.version`) | Dán lại `docs/setup-script.sh` vào Setup script của môi trường (claude.ai: menu môi trường cloud → Edit), mở phiên mới |
 | doctor (đầy đủ): `FAIL chrome-launch headless launch failed` | Chrome qua `CHROME_PATH` không mở được trang: thiếu thư viện, chạy root không `--no-sandbox` | Chạy tay `"$CHROME_PATH" --headless=new --dump-dom about:blank` để xem lỗi; root thì `CHROME_PATH=<repo>/tools/compose/chrome-root.sh`; thiếu thư viện thì chạy lại setup script |
 | hook: `linked git worktree - pip install skipped and stamp kept` | Phiên chạy trong git worktree có `requirements.txt` hoặc hook khác bản đã cài; hook không cài từ worktree (đó là việc của bản chính) | Bình thường. Cần thử gói mới: `python3 -m pip install -r requirements.txt` bằng tay |
+
+<!-- r4:process -->
+## drive_sync trên máy chủ lab, gói thư mục làm việc, bối cảnh so style frame, georef (#103, #85, #94, #104)
+
+| Triệu chứng | Nguyên nhân | Xử lý |
+|---|---|---|
+| `UnicodeEncodeError: 'charmap' codec can't encode character '→'` khi chạy một CLI của lab trên console Windows | stdout cp1252 | Đã sửa (#103): CLI gọi `tools/textio.py` `utf8_stdio()` ở đầu `main()`. CLI mới cũng phải gọi; lỗi còn ở CLI cũ thì thêm dòng đó |
+| `plan` in hàng nghìn file, hàng chục thư mục `MISSING` cuối phiên dài | Script đội 3D, `.blend`, ảnh soi, log được lập từng file | Cuối phiên: `python3 tools/drive_sync.py plan projects/<project> --state` (≤ 20 file trạng thái). Thư mục làm việc: `drive_sync.py pack projects/<project> --dir <thư mục>` (một zip mỗi thư mục); file bỏ đi: `projects/<project>/.drivesyncignore` |
+| `save` từ chối: `local copy is newer than the Drive file` / `Drive file not modified since the last pull` / `this file was pushed from here as <ID>` | Phiên local giữ bản mới hơn Drive; bản Drive vừa tải cũ hơn | Đẩy bản local trước (`plan --state`), không kéo đè. Chắc chắn muốn bản Drive: lưu cạnh để so (`--to <file>.orig`) hoặc `--force` |
+| `!!! STALE PACK <zip>: N changed, M new file(s)` | Thư mục đã đổi sau lần gói | Gói lại đúng lệnh in kèm, rồi `plan` đẩy zip mới (bản cũ vào `99_LuuTru/` như mọi file) |
+| `unpack` từ chối: `N local file(s) differ from the pack` | Container đã có bản khác của file trong gói | Đẩy hoặc chuyển file local trước; chỉ `--force` khi chắc bỏ bản local |
+| `pack` từ chối: `holds state/core files` | Gói cả thư mục tập (có `EPISODE.md`…) | Gói thư mục con làm việc (`film3d-blender/`, `wip/`); file trạng thái luôn đẩy riêng |
+| `bundle.py --asset <slug>`: `no approval line in ASSETS.md` | Dòng của model chưa có `DUYỆT`, hoặc `~~DUYỆT…~~ RÚT LẠI` | Chủ dự án duyệt trước; dòng bị rút lại không gói |
+| `check_episode.py`: `location(s) not compared with their style frame` | Bối cảnh `E-<slug>` chưa có dòng trong `## Bối cảnh đối chiếu` của `STYLE-FRAMES.md` | Render ở camera của style frame, `styleframes.py compare … --board <tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png`, ghi dòng (DRIFT có lý do) trước khi trình |
+| `georef.py fetch`: `HTTP 404` cho ô DEM/WorldCover | Đường dẫn AWS Open Data đổi | Kiểm trang registry của bộ dữ liệu; đặt `FILM_GEOREF_DEM_URL` / `FILM_GEOREF_WORLDCOVER_URL` sang gốc mới (mã giữ tên ô), ghi vào đây |
+| `georef.py fetch`: `no Sentinel-2 scene with <= 20 % cloud` | Vùng nhiều mây (miền Bắc mùa xuân) | `--max-cloud 40`, nới `--s2-dates`, hoặc chọn cảnh trên trình duyệt STAC rồi `--s2-item <id>`; Sentinel-2 chỉ là màu tham chiếu, bỏ lớp `s2` cũng dựng được |
+| `georef.py fetch`: `FAILED osm: HTTP 429` / `gave up` / `not JSON` | Overpass bận hoặc giới hạn tần suất | Chạy lại sau vài phút (file đã có được giữ, chỉ lớp thiếu được tải); `FILM_GEOREF_OVERPASS_URL` sang máy chủ Overpass khác |
+| `georef.py`: `compression N is not supported` / `BigTIFF is not supported` | File GeoTIFF dùng nén khác (JPEG, LERC, ZSTD) hoặc BigTIFF | Bộ đọc chỉ có none/LZW/deflate, TIFF thường; ghi tên file vào đây, chuyển đổi bằng công cụ khác (hỏi chủ lab trước khi cài) |

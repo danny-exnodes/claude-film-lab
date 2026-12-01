@@ -207,3 +207,58 @@ giấy phép `Tencent Hunyuan 3D 2.1 Community` (`docs/MODELS.md`, `THIRD_PARTY.
 **Giới hạn đã biết:** lưới "súp tam giác" 137k–1M, 18k–56k cạnh non-manifold, 119–473 cạnh hở; vây là tấm dày, tóc/bờm vỡ
 thành ~100 mảnh bay, gạc mất nhánh; tỉ lệ trôi 10–15 % với con nhiều chi; không có vảy nổi. QuadriFlow lỗi thì
 `mesh-prep` tự giảm mặt (decimate) và ghi vào cảnh báo.
+
+## Bối cảnh từ style frame
+
+Bài học Q1·T3 (2026-11-27, #94): đội dựng lại bối cảnh từ đầu cho ba cảnh và kết quả kém hơn chính cảnh Blender thô của
+style frame đã duyệt – vách đỏ Đan Hà thành "trụ hồng", dãy núi răng cưa thành hình nón Phú Sĩ, vách đá như tháp gạch, vòm
+hang là một thẻ phẳng – trong khi cảnh gốc của style frame vẫn còn nguyên. Vì vậy:
+
+1. **Điểm xuất phát là cảnh của style frame:** `out/<project>/locations/<slug>/<slug>_style.blend` + script đã dựng nó
+   (cột "Cách làm" của `STYLE-FRAMES.md`). Mở, lưu thành `<slug>_v<NN>.blend`; `_style.blend` chỉ đọc.
+2. **Mở rộng ra camera các shot** dùng bối cảnh (`E-<slug>` trong `shots.csv`, `shots3d/s<NN>.json`): thêm phần cảnh
+   máy quay thấy, giữ nguyên bố cục và ánh sáng đã duyệt.
+3. **Nâng chi tiết sau cùng:** khe nứt, vật liệu scan CC0 (`tools/assets.py`), matte cho chân trời xa. Dựng từ đầu chỉ khi
+   bối cảnh không có style frame (ghi lý do vào `NOTES.md` và cột Lý do của bảng đối chiếu).
+4. **Cổng tự kiểm trước khi trình:** render ở camera của style frame,
+   `python3 tools/styleframes.py compare <tập>/review/styleframes/<khung sf>.png <render>.png --board <tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png --label <slug>`,
+   một dòng trong bảng `## Bối cảnh đối chiếu` của `STYLE-FRAMES.md` (mẫu `templates/episode/STYLE-FRAMES.md`). `DRIFT`
+   = lệch độ nhạt, tương phản, bão hoà hay bảng màu: ghi lý do (cố ý) hoặc sửa rồi so lại; không nộp ảnh `DRIFT` không lý
+   do. Số đo không thay mắt: chủ dự án vẫn duyệt bằng ảnh, bảng so chỉ đặt cạnh.
+
+Lỗi đã gặp, soi trước khi nộp:
+
+| Lỗi | Dấu hiệu | Cách tránh |
+|---|---|---|
+| Lưới Hunyuan đè máy quay | khối đá chắn ống kính, mặt trong lộ ra ở shot gần | đặt phôi theo camera của shot, cắt phần trong frustum gần |
+| Chân khối cắt phẳng | đường cắt thẳng ở chân vách, khối "đặt lên" mặt đất | chôn chân khối xuống nền, phủ đá vụn/cỏ, sương chân núi |
+| Đá mịn như đất nặn | bề mặt không vân, bóng đều | displacement + vật liệu scan, khe nứt theo hướng phân lớp |
+| Thẻ matte lặp | cùng một dải núi xa lặp lại, mép thẻ thấy được | nhiều thẻ khác nhau, xoay/lật, sương che mép, một thẻ một độ xa |
+| Sai hình thể địa chất | "trụ hồng" thay vách Đan Hà, nón Phú Sĩ thay dãy răng cưa | so silhouette với style frame và ảnh tham chiếu (`LOCATION-REFS.md`) trước khi tô |
+
+Ví dụ trong dự án (dữ liệu dự án, không nằm trong repo): công thức bối cảnh đàn tế, file LOCATION-RECIPE.md trong thư mục
+film3d-blender/dan-te của tập Q1·T3 – thứ tự dựng, camera, vật liệu, matte, số đo so với style frame.
+
+## Bố cục từ địa lý thật (`tools/georef.py`)
+
+Sa bàn (bối cảnh rộng: dãy trùng điệp, sông, ruộng, làng) có thể lấy **bố cục** từ một vùng có thật bằng dữ liệu mở
+(#104), thay cho dựng tay từ đầu. Dữ liệu quyết định bố cục (dãy, thung lũng, lòng sông, làng, đường); công cụ của lab
+quyết định **hình vách và đỉnh**: DEM 30 m quá mềm (thử nghiệm 2026-11-28: 11–18 % diện tích dốc hơn 45° so với 31 % ở sa
+bàn dựng tay) nên `build` dựng vách bằng `--steep`, `--cliff`, chi tiết ridged, lọc xói mòn `--erosion`, rồi Hunyuan cho
+khối đá chính khi cần.
+
+1. `python3 tools/georef.py plan --center <lat>,<lon> --size-km 6 --out out/<project>/georef/<slug>` – không gọi mạng: ô
+   DEM/WorldCover, cửa sổ, dung lượng ước lượng, dòng credit. Báo chủ lab dung lượng, **hỏi trước khi tải**.
+2. `python3 tools/georef.py fetch … --yes` chỉ sau khi chủ lab đồng ý (đọc cửa sổ bằng range request: vài MB mỗi lớp).
+   Ô DEM đã có trên máy: `--dem-file <tile.tif>` (không tải, không cần `--yes` cho lớp đó).
+3. `python3 tools/georef.py build --out out/<project>/georef/<slug> --grid 1280 --cliff 0.85 --erosion 12 --preview` →
+   `build_v<NN>/terrain.npz` (khoá như `k3_terrain.npz`: `height` float32, hàng 0 = bắc, `size_m`, `river`,
+   `water_level`), `region/region.npz` (`cls` 0 rừng · 1 ruộng lúa · 2 làng · 3 sông · 4 bãi cát · 5 đá · 6 cỏ, `names`),
+   `region/layout.json` (làng, đường, nhà từ OSM), `vectors.json`, `s2_rgb.png` + `palette.json` (màu tham chiếu),
+   `georef.json` (gốc toạ độ = tâm, x đông, y bắc, cùng hệ với `route.json` của flycam). Mỏ đá / khu công nghiệp gần vách
+   (WorldCover xây dựng/đất trống cạnh dốc > 35°) được thay bằng đá/rừng (`--keep-quarries` để giữ).
+4. Ghi credit vào `ASSETS.md`: `python3 tools/georef.py credits --out out/<project>/georef/<slug> --markdown`.
+
+**Ảnh Google Maps/Earth, Bing, Esri, Mapbox không bao giờ là đầu vào dựng** (điều khoản cấm thu thập tự động và tạo nội
+dung từ ảnh của họ): chỉ làm tham chiếu tinh thần cho người xem, như ảnh sách của chủ dự án. Nguồn, giấy phép, định dạng:
+`tools/geo/README.md`.

@@ -102,3 +102,23 @@ Luật:
 - Không hỏi người dùng, không tự qua cổng, không in hay tìm API key, không tải lên Drive.
 
 Trả về tối đa 10 dòng: file đã viết, thư mục render, phút GPU, lỗi `blender.py check` hoặc render (nguyên văn dòng cuối).
+
+**Bối cảnh (khâu 3/5) – bắt đầu từ cảnh của style frame đã duyệt (#94):** bối cảnh có style frame được duyệt thì không
+dựng từ đầu. Thứ tự:
+1. Mở `out/<project>/locations/<slug>/<slug>_style.blend` cùng script đã dựng nó (cột "Cách làm" của bảng `## Khung`
+   trong `STYLE-FRAMES.md`), lưu thành `<slug>_v<NN>.blend` (không bao giờ sửa `_style.blend`).
+2. Mở rộng ra camera của mọi shot dùng bối cảnh đó (`shots3d/s<NN>.json`, lớp `E-<slug>` trong `shots.csv`).
+3. Rồi mới nâng chi tiết: khe nứt, vật liệu scan CC0 (`tools/assets.py`), matte cho chân trời xa. Chỉ dựng từ đầu khi
+   bối cảnh không có style frame; ghi lý do vào `NOTES.md` của bối cảnh.
+
+**Tự kiểm trước khi nộp ảnh bối cảnh:** render bối cảnh ở đúng camera của style frame, rồi
+`python3 tools/styleframes.py compare <tập>/review/styleframes/<khung sf>.png <render>.png --board <tập>/review/styleframes/<id>_<slug>_vs-sf_v<NN>.png --label <slug>`;
+ghi một dòng vào bảng `## Bối cảnh đối chiếu` của `STYLE-FRAMES.md` (style frame, bảng so, `ok`/`DRIFT`, lý do, ngày;
+trong đội song song: ghi vào `NOTES.md`, đạo diễn chép vào bảng). `DRIFT` → ghi lý do cụ thể hoặc không nộp; bảng so
+đặt cạnh ảnh trong báo cáo. Lỗi đã gặp (Q1·T3, 2026-11-27), tự soi trước khi nộp: lưới Hunyuan đè lên máy quay, chân
+khối cắt phẳng lộ mép, đá mịn như đất nặn, thẻ matte lặp thấy rõ, vách Đan Hà thành "trụ hồng", dãy răng cưa thành hình
+nón Phú Sĩ, vách đá như tháp gạch, vòm hang là một thẻ phẳng (`blender-method.md`, mục "Bối cảnh từ style frame").
+
+**Script làm việc của đội 3D:** để trong `<tập>/film3d-blender/<nhóm>/` (không rải ở gốc thư mục tập hay `demo-*/`);
+file tạm, log, `.blend1` không cần dọn tay (`.drivesyncignore` bỏ qua). Đạo diễn gói cả thư mục khi đẩy
+(`drive_sync.py pack`); agent không tải lên Drive.

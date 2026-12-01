@@ -211,6 +211,8 @@ P2–P6). Bench cả chất lượng (SSIM so full-volume, chủ lab xem) và hi
 sương, tia sáng xuyên sương. Mặc định theo loại shot, không theo cái nhanh nhất.
 
 ### 5.3 Câu hỏi nghiên cứu sinh vật (bám benchmark Chúc Long, mục 8.2)
+Mở rộng thành nhánh **V2-B1 High-Fidelity Creature Production** (R01–R07, thang 10 công đoạn Chúc Long):
+`docs/superpowers/specs/2026-12-01-v2-b1-creature-research.md` (đề xuất, chờ duyệt).
 - Phôi: TRELLIS.2 vs Hunyuan hi cho sinh vật dài; ảnh vào nhìn ngang đủ thân; sửa sRGB; trôi dáng.
 - Topology: weight thẳng trên súp tam giác vs retopo có vòng cạnh cho mặt/khớp – đo giãn và chất lượng cận cảnh.
 - Micro-detail/displacement: shader vảy thủ tục vs bake từ phôi hi; chi phí render cận.

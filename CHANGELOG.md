@@ -9,6 +9,10 @@
   Production, Visual Intelligence), audit lõi sau round 4, kiến trúc module dùng chung (Pass Contract v2, Compositing API,
   storage/GPU guard, FX library, critic độc lập), benchmark `bench-v2` thủ tục CC0 5 giây + benchmark điện ảnh Chúc Long,
   milestone M0–M5 với tiêu chí nghiệm thu. Chưa có thay đổi mã.
+- Nhánh nghiên cứu V2-B1 High-Fidelity Creature Production đã duyệt: `docs/superpowers/specs/2026-12-01-v2-b1-creature-research.md`
+  (R01–R07, kiến trúc hero / production / proxy / khối cứng / groom / vi hình học, thang 10 công đoạn Chúc Long, 33 thí
+  nghiệm, ma trận tự động hoá, kho mẫu miễn phí có giấy phép, quy tắc model trên C: đăng ký tập trung trong
+  `comfy.lock.json`); nghiên cứu nền `docs/superpowers/research/2026-12-01-v2-b1-*.md`.
 
 ## [1.6.0] - 2026-11-27
 

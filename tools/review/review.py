@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
 """Run the Film Lab review web app (Docker) and publish files to it. Standard library only; Windows and Linux.
 
-  python tools/review/review.py up [--tunnel ngrok|tailscale|cloudflared] [--no-ngrok] [--no-monitor]
-                                   [--comfy-log PATH] [--dry-run]
-                                    # vendor check -> docker compose up -d --build -> monitor.py (detached) -> tunnel
-  python tools/review/review.py down                           # stop monitor + container (the volume stays) + our tunnel
+  python tools/review/review.py up [--tunnel ngrok|tailscale|cloudflared] [--no-ngrok] [--no-monitor] [--no-watch]
+                                   [--watch PROJECT ...] [--watch-episode EP] [--comfy-log PATH] [--dry-run]
+                                    # vendor check -> docker compose up -d --build -> monitor.py + one watch.py per
+                                    # project of out/ (detached; on by default) -> tunnel
+  python tools/review/review.py down [--keep-watch]            # stop monitor, watchers, container (the volume stays),
+                                                               # our tunnel
   python tools/review/review.py monitor [--stop|--restart] [--comfy-log PATH] [--interval S]   # only monitor.py
   python tools/review/review.py watch <project> [--episode q01t03] [--stop|--restart] [--once]  # watch.py, detached
   python tools/review/review.py url                            # the public URL of port 8790
   python tools/review/review.py status                         # builds, media mount, monitor, watchers, tunnel
-  python tools/review/review.py publish-video <mp4> --build ID --label L [--title T] [--project P] [--open]
+  python tools/review/review.py publish-video <mp4> --build ID --label L [--shot sNN] [--engine E] [--version N]
+                [--video-kind K] [--asset A] [--episode EP] [--folder F] [--source K=V ...] [--no-poster] [--no-proxy]
+                [--title T] [--project P] [--open]                # a row of the project's Video section (#82)
   python tools/review/review.py publish-model <glb> --build ID [--label L] [--title T] [--project P] [--open]
+  python tools/review/review.py publish-image <png|jpg|webp> --build ID --label L [--asset A] [--pipeline-step S]
+                [--folder F] [--title T] [--project P] [--tag G=V] [--open]   # 4K image / sheet: preview + original
+  python tools/review/review.py archive <build ...> | --older-than 14d | --project P [--dry-run]   # #80, no file deleted
+  python tools/review/review.py unarchive <build ...> | --project P [--dry-run]
+  python tools/review/review.py tree [--project P]             # the project tree with counts (read-only)
+  python tools/review/review.py mark --project P --asset A --step S (--approved [FILE] | --redo | --running | --done
+                | --clear) [--note T]      # the director's approval on the asset page (#81)
+  python tools/review/review.py mark --project P --from-episode projects/<P>/<episode>   # concepts duyệt in EPISODE.md
+  python tools/review/review.py mark-video <build>/<file.mp4> --status approved|rejected|clear [--note T]
 
 The public URL shows everything that was published, to anyone who has the link (no login: the owner's choice).
 Only files under the media folder are served: FILM_REVIEW_MEDIA, else out/_review/media of the lab's MAIN checkout
@@ -61,6 +74,9 @@ MONITOR_PID = os.path.join(STATE, "monitor.pid")
 MONITOR_LOG = os.path.join(STATE, "monitor.log")
 MONITOR = os.path.join(HERE, "monitor.py")
 WATCH = os.path.join(HERE, "watch.py")
+OUT = client.lab_out()                              # out/ of the main checkout: one watcher per project folder
+WATCH_MARKERS = ("characters", "locations")
+WATCH_EP_DIRS = ("renders3d", "concepts", "clips", "hunyuan3d-tests", "style-frames", "renders")
 PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DETACHED = 0x00000008 | 0x00000200                 # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
@@ -442,6 +458,73 @@ def watchers():
     return out
 
 
+def watch_projects(root=None):
+    """The project folders of out/ a watcher is started for by `up`: directly under out/ (main checkout), not
+    _- or .-prefixed, a valid name, holding characters/, locations/ or <episode>/renders3d|concepts|clips|... ."""
+    root = root or OUT
+    out = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for name in names:
+        d = os.path.join(root, name)
+        if name.startswith(("_", ".")) or not PROJECT.match(name) or not os.path.isdir(d) or os.path.islink(d):
+            continue
+        if any(os.path.isdir(os.path.join(d, m)) for m in WATCH_MARKERS):
+            out.append(name)
+            continue
+        try:
+            subs = [e for e in os.listdir(d) if not e.startswith((".", "_")) and os.path.isdir(os.path.join(d, e))]
+        except OSError:
+            continue
+        if any(os.path.isdir(os.path.join(d, e, x)) for e in subs for x in WATCH_EP_DIRS):
+            out.append(name)
+    return out
+
+
+def watch_args(project, episode=None):
+    """A `watch` Namespace with the defaults (what `up` starts for one project)."""
+    return argparse.Namespace(project=project, episode=episode, interval=None, blender=None, since=None,
+                              max_glb_mb=None, decimate=None, dir=None, no_glb=False, once=False)
+
+
+def start_watch(project, episode=None):
+    """Start the watcher of project unless ours runs already (pid checked as `watch` does). -> 0 ok, 1 not started."""
+    pid_file, log_file = watch_files(project)
+    state, pid = pid_check(pid_file, is_watch, f"watcher of {project}")
+    if state == OURS:
+        say(f"the watcher of {project} already runs (pid {pid})")
+        return 0
+    if state == UNKNOWN:
+        err(f"watcher of {project} not started: pid {pid} in {pid_file} may still be our watcher")
+        return 1
+    start_detached(watch_cmd(watch_args(project, episode)), pid_file, log_file, f"watcher of {project}")
+    return 0
+
+
+def up_watch_projects(a):
+    """The projects `up` watches: --watch (repeatable), else every project of watch_projects(); none with
+    --no-watch."""
+    if getattr(a, "no_watch", False):
+        return []
+    return list(dict.fromkeys(a.watch)) if getattr(a, "watch", None) else watch_projects()
+
+
+def stop_watchers():
+    """Stop every watcher with a pid file (verified). -> False when one could not be verified."""
+    ok = True
+    try:
+        names = sorted(os.listdir(STATE))
+    except OSError:
+        return ok
+    for name in names:
+        m = re.fullmatch(r"watch-(.+)\.pid", name)
+        if m:
+            ok = stop_watch(m.group(1)) and ok
+    return ok
+
+
 # ------------------------------------------------------------------ tunnels
 def public_url(tunnels):
     """The https public URL of a tunnel to port 8790 in ngrok's /api/tunnels answer, else None."""
@@ -678,6 +761,13 @@ def current_url():
 
 # ------------------------------------------------------------------ commands
 def cmd_up(a):
+    for project in a.watch or []:
+        if not PROJECT.match(project):
+            err(f"refused: --watch {project!r} must be a folder name under out/")
+            return 2
+    if a.watch_episode and not PROJECT.match(a.watch_episode):
+        err("refused: --watch-episode must be a folder name like q01t03 or ep01")
+        return 2
     tunnel = "none" if a.no_ngrok else a.tunnel
     problems = vendor_three.verify()
     if problems:
@@ -695,6 +785,9 @@ def cmd_up(a):
         print(show(up))
         if not a.no_monitor:
             print(show(monitor_cmd(a)) + "   # detached; pid in " + MONITOR_PID)
+        for project in up_watch_projects(a):
+            print(show(watch_cmd(watch_args(project, a.watch_episode))) + "   # detached; pid in "
+                  + watch_files(project)[0])
         if tunnel != "none":
             print(show(tunnel_cmd(tunnel)) + ("   # detached" if tunnel != "tailscale" else "   # background funnel"))
         say("dry-run: nothing started")
@@ -732,6 +825,13 @@ def cmd_up(a):
         return 1
     if not a.no_monitor:
         start_monitor(a)
+    else:
+        say("monitor not started (--no-monitor): the dashboard shows 'monitor chưa chạy'")
+    projects = up_watch_projects(a)
+    for project in projects:
+        start_watch(project, a.watch_episode)
+    if not projects and not a.no_watch:
+        say(f"no project folder to watch under {OUT} (python tools/review/review.py watch <project> later)")
     if tunnel == "none":
         active = active_tunnels()
         if active:
@@ -766,8 +866,12 @@ def cmd_down(a):
     cmd = compose_cmd("down")
     if a.dry_run:
         print(show(cmd))
+        if not a.keep_watch:
+            say("dry-run: would stop every watcher with a pid file in " + STATE)
         return 0
     stop_monitor()
+    if not a.keep_watch:
+        stop_watchers()
     rc = 0
     if shutil.which("docker"):
         say(show(cmd))
@@ -806,13 +910,22 @@ def cmd_status(a):
     if builds == []:
         say("no builds yet")
     say_media()
-    pid = monitor_pid()
-    say(f"monitor: running (pid {pid})" if pid else "monitor: not running (python tools/review/review.py monitor)")
-    for project, wpid in watchers():
-        say(f"watch: {project} (pid {wpid})")
+    metrics = comfy = None
     if builds is not None:
         try:
-            say_machine(get_json(PUBLIC + "/api/metrics?window=10m"), get_json(PUBLIC + "/api/comfy"))
+            metrics, comfy = get_json(PUBLIC + "/api/metrics?window=10m"), get_json(PUBLIC + "/api/comfy")
+        except Exception:
+            pass
+    pid = monitor_pid()
+    say(monitor_line(pid, metrics))
+    ws = watchers()
+    for project, wpid in ws:
+        say(f"watch: {project} (pid {wpid})")
+    if not ws:
+        say("watch: none -> python tools/review/review.py watch <project> (or review.py up)")
+    if metrics is not None:
+        try:
+            say_machine(metrics, comfy or {})
         except Exception:
             pass
     urls = [(k, u) for k, u in current_urls() if u]
@@ -822,7 +935,22 @@ def cmd_status(a):
         say("WARNING more than one public tunnel is active; `down` stops them all")
     if not urls:
         say("no public tunnel (local only)")
+    say(f"running: monitor {'yes' if pid else 'no'}, watch {len(ws)}, tunnel "
+        f"{', '.join(k for k, _ in urls) or 'none'}")
     return 0 if builds is not None else 1
+
+
+def monitor_line(pid, metrics):
+    """`status`: is monitor.py running, and does the server get its samples (live / stale / none)."""
+    if not pid:
+        return "monitor: NOT running -> python tools/review/review.py monitor"
+    if not metrics or metrics.get("age") is None:
+        state = "no samples"
+    elif metrics.get("online"):
+        state = f"live {metrics['age']:g} s ago"
+    else:
+        state = f"stale ({metrics['age']:g} s without a sample)"
+    return f"monitor: running (pid {pid}) · server: {state}"
 
 
 def say_media():
@@ -945,27 +1073,300 @@ def parse_tags(items):
 
 
 def _review(a, kind):
-    """An existing build keeps its title and kind unless --title is given; a new one is named after the label."""
+    """An existing build keeps its title and kind unless --title is given; a new one is named after the label.
+    --folder / --asset / --pipeline-step (publish-video, publish-image) go with the build (#80 #81)."""
     tags = parse_tags(a.tag) or None
+    extra = {k: getattr(a, k, None) for k in ("folder", "asset", "pipeline_step") if getattr(a, k, None)}
     if a.title or not build_exists(a.build):
-        return client.Review(a.build, a.title or a.label or a.build, kind, project=a.project, tags=tags)
-    return client.Review(a.build, None, None, project=a.project, tags=tags)
+        return client.Review(a.build, a.title or a.label or a.build, kind, project=a.project, tags=tags, **extra)
+    return client.Review(a.build, None, None, project=a.project, tags=tags, **extra)
+
+
+def parse_kv(items, what="--source"):
+    """['seed=42', 'workflow=h3-i2v'] -> {key: value} (numbers as numbers)."""
+    out = {}
+    for it in items or []:
+        k, sep, v = str(it).partition("=")
+        if not sep or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", k.strip()):
+            client.warn_once(f"{what} {it!r} is not key=value: ignored")
+            continue
+        v = v.strip()
+        out[k.strip()] = int(v) if re.fullmatch(r"-?\d{1,15}", v) else float(v) if re.fullmatch(
+            r"-?\d+\.\d+", v) else v
+    return out
+
+
+def bad_folder(f):
+    return f is not None and not client.FOLDER_RE.match(f)
 
 
 def cmd_publish_video(a):
     if not os.path.isfile(a.mp4):
         err(f"refused: no such file {a.mp4}")
         return 2
+    if bad_folder(a.folder):
+        err("refused: --folder must be <episode>/<section>[/<item>] in lower case (e.g. q01t03/video/s21)")
+        return 2
+    if a.shot and not re.fullmatch(r"s\d{2,3}", a.shot):
+        err("refused: --shot must look like s21")
+        return 2
+    if a.video_kind and a.video_kind not in client.VIDEO_KINDS:
+        err(f"refused: --video-kind must be one of {', '.join(client.VIDEO_KINDS)}")
+        return 2
     rv = _review(a, "clip")
-    dur = mp4_duration(a.mp4)
-    ok = rv.render(a.label, video=a.mp4, duration=dur, fps=a.fps, frames=round(dur * a.fps) if dur and a.fps else None,
-                   engine=a.engine)
+    info = client.mp4_info(a.mp4) or {}
+    dur = info.get("duration") or mp4_duration(a.mp4)
+    fps = info.get("fps") or a.fps
+    ok = rv.video(a.mp4, a.label, shot=a.shot, engine=a.engine, version=a.version, video_kind=a.video_kind,
+                  asset=a.asset, episode=a.episode, source=parse_kv(a.source) or None, duration=dur, fps=fps,
+                  frames=info.get("frames") or (round(dur * fps) if dur and fps else None),
+                  make_poster=not a.no_poster, make_proxy=not a.no_proxy)
     if ok and not a.open:
         ok = rv.done()
     if not ok:
         err(f"not delivered ({rv.last_error}); is the server up? python tools/review/review.py up --no-ngrok")
         return 1
     say(f"published {a.mp4} -> build {a.build} ({a.label}{f', {dur:g} s' if dur else ''})")
+    return 0
+
+
+def cmd_publish_image(a):
+    """A 4K image or a sheet as one step: the gallery shows the JPEG preview, ⤓ Bản gốc downloads the untouched
+    original (#106)."""
+    if not os.path.isfile(a.image):
+        err(f"refused: no such file {a.image}")
+        return 2
+    if os.path.splitext(a.image)[1].lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+        err("refused: publish-image takes .png, .jpg or .webp")
+        return 2
+    if bad_folder(a.folder):
+        err("refused: --folder must be <episode>/<section>[/<item>] in lower case")
+        return 2
+    rv = _review(a, "image")
+    size = client.image_size(a.image)
+    stats = {"bytes": os.path.getsize(a.image)}
+    meta = {}
+    if size:
+        meta = {"width": size[0], "height": size[1]}
+        stats.update(meta)
+    ok = rv.step(a.label, image=a.image, original=a.image, stats=stats, meta=meta, asset=a.asset,
+                 pipeline_step=a.pipeline_step)
+    if ok and not a.open:
+        ok = rv.done()
+    if not ok:
+        err(f"not delivered ({rv.last_error}); is the server up? python tools/review/review.py up --no-ngrok")
+        return 1
+    say(f"published {a.image} -> build {a.build} ({a.label}{f', {size[0]}x{size[1]}' if size else ''})")
+    return 0
+
+
+# ------------------------------------------------------------------ archive, tree, marks (#80 #81 #82)
+def parse_age(text):
+    """'14d' | '36h' | '90m' -> seconds, else None."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([dhm])\s*", str(text or ""))
+    if not m:
+        return None
+    return float(m.group(1)) * {"d": 86400, "h": 3600, "m": 60}[m.group(2)]
+
+
+def all_builds():
+    """/api/builds of the local server, or None (error printed)."""
+    try:
+        return get_json(PUBLIC + "/api/builds", timeout=5).get("builds", [])
+    except Exception as e:
+        err(f"the review server does not answer at {PUBLIC} ({type(e).__name__}); start it: "
+            f"python tools/review/review.py up")
+        return None
+
+
+def cmd_archive(a, flag=True):
+    what = "archive" if flag else "unarchive"
+    age = None
+    if getattr(a, "older_than", None):
+        age = parse_age(a.older_than)
+        if age is None:
+            err("refused: --older-than takes 14d, 36h or 90m")
+            return 2
+    if not (a.builds or a.project or age):
+        err(f"refused: {what} <build ...> | --project P" + (" | --older-than 14d" if flag else ""))
+        return 2
+    for b in a.builds:
+        if not client.BUILD_ID.match(b):
+            err(f"refused: {b!r} is not a build id")
+            return 2
+    builds = all_builds()
+    if builds is None:
+        return 1
+    now = time.time()
+    pick = []
+    for b in builds:
+        if bool(b.get("archived")) == flag:
+            continue
+        if a.builds and b["id"] not in a.builds:
+            continue
+        if a.project and (b.get("place") or {}).get("project") != a.project and b.get("project") != a.project:
+            continue
+        if age is not None and (b.get("updated") or now) > now - age:
+            continue
+        if flag and not a.builds and b.get("status") in ("queued", "building", "rendering"):
+            continue                                   # a running build is never archived by a filter
+        pick.append(b)
+    missing = [x for x in a.builds if x not in {b["id"] for b in builds}]
+    for x in missing:
+        say(f"no build {x} on the server: skipped")
+    if not pick:
+        say(f"nothing to {what}")
+        return 0
+    for b in pick:
+        say(f"{'dry-run: would ' if a.dry_run else ''}{what} {b['id']} ({b.get('name') or b.get('title')})")
+    if a.dry_run:
+        return 0
+    failed = [b["id"] for b in pick if not client.Review(b["id"], announce=False).archive(flag)]
+    if failed:
+        err(f"not delivered: {', '.join(failed)}")
+        return 1
+    say(f"{len(pick)} build(s) {'archived' if flag else 'back from the archive'} (files are never deleted)")
+    return 0
+
+
+def cmd_unarchive(a):
+    a.older_than = None
+    return cmd_archive(a, flag=False)
+
+
+def cmd_tree(a):
+    try:
+        tree = get_json(PUBLIC + "/api/tree" + ("?archived=1" if a.archived else ""), timeout=5)
+    except Exception as e:
+        err(f"the review server does not answer at {PUBLIC} ({type(e).__name__}); start it: "
+            f"python tools/review/review.py up")
+        return 1
+
+    def counts(c):
+        parts = [f"{c.get('builds', 0)} build"]
+        for k, label in (("active", "đang chạy"), ("failed", "lỗi"), ("videos", "video")):
+            if c.get(k):
+                parts.append(f"{c[k]} {label}")
+        return " · ".join(parts)
+    shown = 0
+    for p in tree.get("projects") or []:
+        if a.project and p["id"] != a.project:
+            continue
+        shown += 1
+        print(f"{p['label']} [{p['id']}]  {counts(p['counts'])}" +
+              (f"  · lưu trữ {p['archive']['count']}" if p["archive"]["count"] else ""))
+        for ep in (p.get("episodes") or []) + ([p["shared"]] if p.get("shared") else []):
+            print(f"  {ep['label']} [{ep['id']}]  {counts(ep['counts'])}")
+            for sec in ep["sections"]:
+                print(f"    {sec['label']}  {counts(sec['counts'])}")
+                for it in sec["items"]:
+                    print(f"      {it['label']}  {counts(it['counts'])}")
+    if not shown:
+        say("no project" + (f" {a.project}" if a.project else ""))
+    return 0
+
+
+def load_check_episode():
+    import importlib.util
+    path = os.path.join(LAB, "tools", "check_episode.py")
+    spec = importlib.util.spec_from_file_location("film_check_episode_for_review", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def concept_file(text):
+    """'duyệt 2026-11-26 out/p/characters/huy/concept/huy_a_v01.png' -> an existing file (absolute, or relative to a
+    lab checkout), else None."""
+    m = re.match(r"^\S+\s+\d{4}-\d{2}-\d{2}\s+(.+)$", str(text or "").strip())
+    if not m:
+        return None
+    rel = m.group(1).strip().strip("`")
+    cands = [rel] if os.path.isabs(rel) else [os.path.join(r, rel) for r in client.lab_roots()]
+    return next((c for c in cands if os.path.isfile(c)), None)
+
+
+def cmd_mark(a):
+    if not client.slug(a.project or "") or client.slug(a.project) != a.project:
+        err("refused: --project must be a slug (the folder under out/)")
+        return 2
+    if a.from_episode:
+        return mark_from_episode(a)
+    status = [k for k in ("approved", "redo", "running", "done", "clear") if getattr(a, k) not in (None, False)]
+    if len(status) != 1 or not a.asset or not a.step:
+        err("refused: mark --project P --asset A --step S and exactly one of --approved [FILE] | --redo | --running "
+            "| --done | --clear")
+        return 2
+    steps = {sid for ids in client.pipeline_steps().values() for sid in ids}
+    if a.step not in steps:
+        err(f"refused: --step {a.step!r} is not a step of tools/review/pipelines.json ({', '.join(sorted(steps))})")
+        return 2
+    if client.slug(a.asset) != a.asset:
+        err("refused: --asset must be a slug (characters/<slug>/)")
+        return 2
+    file = a.approved if isinstance(a.approved, str) and a.approved else None
+    if file and not os.path.isfile(file):
+        err(f"refused: no such file {file}")
+        return 2
+    bid = f"{a.project}-{a.asset}"
+    if not client.BUILD_ID.match(bid):
+        err("refused: <project>-<asset> is too long for a build id")
+        return 2
+    rv = client.Review(bid, announce=False)
+    if not rv.mark(a.project, a.asset, a.step, status[0], file=file, note=a.note):
+        err(f"not delivered ({rv.last_error}); is the server up (and rebuilt: review.py up)?")
+        return 1
+    say(f"mark {a.project}/{a.asset} {a.step}: {status[0]}" + (f" ({os.path.basename(file)})" if file else ""))
+    return 0
+
+
+def mark_from_episode(a):
+    """Every creature of the episode's `## Sinh vật của tập` whose concept is `duyệt <date> <file>` -> duyet-concept
+    approved (the file published when it exists in the lab). EPISODE.md is read through tools/check_episode.py."""
+    ep_md = os.path.join(a.from_episode, "EPISODE.md")
+    try:
+        ce = load_check_episode()
+        with open(ep_md, encoding="utf-8") as f:
+            table = ce.read_creatures(f.read())
+    except OSError:
+        err(f"refused: no {ep_md}")
+        return 2
+    if not table or not table["rows"]:
+        say(f"{ep_md}: no creature rows in '## Sinh vật của tập': nothing to mark")
+        return 0
+    n, failed = 0, []
+    for row in table["rows"]:
+        if row.get("concept") != "approved" or not client.slug(row["slug"]):
+            continue
+        file = concept_file(row.get("concept_text"))
+        if a.dry_run:
+            say(f"dry-run: would mark {a.project}/{row['slug']} duyet-concept approved"
+                + (f" ({os.path.basename(file)})" if file else " (file not found: mark only)"))
+            n += 1
+            continue
+        rv = client.Review(f"{a.project}-{row['slug']}", announce=False)
+        if rv.mark(a.project, row["slug"], "duyet-concept", "approved", file=file, note=row.get("concept_text")):
+            n += 1
+        else:
+            failed.append(row["slug"])
+    if failed:
+        err(f"not delivered: {', '.join(failed)}")
+        return 1
+    say(f"{n} concept(s) marked approved from {ep_md}")
+    return 0
+
+
+def cmd_mark_video(a):
+    rel = a.video.replace("\\", "/").strip("/")
+    bid = rel.split("/", 1)[0]
+    if "/" not in rel or not client.BUILD_ID.match(bid) or ".." in rel.split("/"):
+        err("refused: mark-video <build>/<file.mp4> (the path shown on the Video page)")
+        return 2
+    rv = client.Review(bid, announce=False)
+    if not rv.mark_video(rel, a.status, note=a.note):
+        err(f"not delivered ({rv.last_error}); is the server up (and rebuilt: review.py up)?")
+        return 1
+    say(f"mark {rel}: {a.status}")
     return 0
 
 
@@ -1001,6 +1402,10 @@ def main(argv=None):
     q.add_argument("--dry-run", action="store_true", help="print the commands, start nothing")
     q.add_argument("--comfy-log", default=None, help="ComfyUI log for monitor.py (default: comfy.py start's log)")
     q.add_argument("--interval", type=float, default=None, help="monitor.py interval (default 2 s)")
+    q.add_argument("--no-watch", action="store_true", help="do not start watchers (watch.py)")
+    q.add_argument("--watch", action="append", default=None, metavar="PROJECT",
+                   help="watch only this project of out/ (repeatable; default: every project folder of out/)")
+    q.add_argument("--watch-episode", default=None, metavar="EP", help="--episode for every watcher (e.g. q01t03)")
     q = sp.add_parser("monitor", help="start (or --stop) only monitor.py, detached; pid in out/_review/monitor.pid")
     q.add_argument("--stop", action="store_true")
     q.add_argument("--restart", action="store_true", help="stop the running monitor first (new options)")
@@ -1023,8 +1428,9 @@ def main(argv=None):
     q.add_argument("--stop", action="store_true")
     q.add_argument("--restart", action="store_true")
     q.add_argument("--dry-run", action="store_true")
-    q = sp.add_parser("down", help="docker compose down (keeps the database volume) and stop our tunnel")
+    q = sp.add_parser("down", help="docker compose down (keeps the database volume), stop monitor, watchers, tunnel")
     q.add_argument("--dry-run", action="store_true")
+    q.add_argument("--keep-watch", action="store_true", help="leave the watchers running")
     sp.add_parser("url", help="the public URL (ngrok API, cloudflared metrics or the tailscale funnel)")
     sp.add_parser("status", help="builds, media mount, monitor, watchers, tunnel")
     pv = sp.add_parser("publish-video", help="publish a .mp4 to a build (marks the build done unless --open)")
@@ -1041,12 +1447,64 @@ def main(argv=None):
         if arg == "mp4":
             q.add_argument("--fps", type=float, default=24.0)
             q.add_argument("--engine", default=None, help="e.g. blender, comfy:h3-i2v")
+    pv.add_argument("--shot", default=None, help="sNN (default: from the file name)")
+    pv.add_argument("--version", type=int, default=None, help="_vNN (default: from the file name)")
+    pv.add_argument("--video-kind", default=None, help="render|clip|turntable|preview|motion|draft|final|other")
+    pv.add_argument("--asset", default=None, help="asset slug (the asset page lists the video)")
+    pv.add_argument("--episode", default=None, help="episode (default: from the path)")
+    pv.add_argument("--folder", default=None, help="<episode>/<section>[/<item>] of the project tree")
+    pv.add_argument("--source", action="append", default=None, metavar="KEY=VALUE",
+                    help="source panel: shot3d=, keyframe=, seed=, workflow=, vo= ... (repeatable)")
+    pv.add_argument("--no-poster", action="store_true", help="no ffmpeg poster frame")
+    pv.add_argument("--no-proxy", action="store_true", help="no 720p proxy for a taller video")
+    q = sp.add_parser("publish-image", help="publish a 4K image or a sheet: JPEG preview + untouched original")
+    q.add_argument("image")
+    q.add_argument("--build", required=True, help="build id ([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+    q.add_argument("--label", required=True)
+    q.add_argument("--title", default=None, help="build title (default: the label)")
+    q.add_argument("--project", default=None)
+    q.add_argument("--tag", action="append", default=None, metavar="GROUP=VALUE")
+    q.add_argument("--asset", default=None, help="asset slug (asset page)")
+    q.add_argument("--pipeline-step", default=None, help="pipeline step id (tools/review/pipelines.json)")
+    q.add_argument("--folder", default=None, help="<episode>/<section>[/<item>] of the project tree")
+    q.add_argument("--open", action="store_true", help="leave the build open (do not mark it done)")
+    for name, flag in (("archive", True), ("unarchive", False)):
+        q = sp.add_parser(name, help=("move builds to the project's Lưu trữ (hidden from the board; files stay)"
+                                      if flag else "bring builds back from Lưu trữ"))
+        q.add_argument("builds", nargs="*", default=[])
+        q.add_argument("--project", default=None, help="every build of this project")
+        if flag:
+            q.add_argument("--older-than", default=None, help="builds not updated for 14d | 36h | 90m")
+        q.add_argument("--dry-run", action="store_true")
+    q = sp.add_parser("tree", help="print the project tree with counts (read-only)")
+    q.add_argument("--project", default=None)
+    q.add_argument("--archived", action="store_true", help="count archived builds too")
+    q = sp.add_parser("mark", help="the director's approval of an asset step (asset page)")
+    q.add_argument("--project", required=True)
+    q.add_argument("--asset", default=None)
+    q.add_argument("--step", default=None, help="a step id of tools/review/pipelines.json (e.g. duyet-concept)")
+    q.add_argument("--approved", nargs="?", const="", default=None, metavar="FILE",
+                   help="approved (with the chosen image/model, published into build <project>-<asset>)")
+    q.add_argument("--redo", action="store_true")
+    q.add_argument("--running", action="store_true")
+    q.add_argument("--done", action="store_true")
+    q.add_argument("--clear", action="store_true")
+    q.add_argument("--note", default=None)
+    q.add_argument("--from-episode", default=None, metavar="DIR",
+                   help="projects/<project>/<episode>: mark every concept 'duyệt' in EPISODE.md")
+    q.add_argument("--dry-run", action="store_true")
+    q = sp.add_parser("mark-video", help="approve / reject a published video (Video section)")
+    q.add_argument("video", help="<build>/<file.mp4> as shown on the Video page")
+    q.add_argument("--status", required=True, choices=("approved", "rejected", "clear"))
+    q.add_argument("--note", default=None)
     a = p.parse_args(argv)
     if getattr(a, "build", None) and not client.BUILD_ID.match(a.build):
         err("refused: --build must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         return 2
     fn = {"up": cmd_up, "down": cmd_down, "monitor": cmd_monitor, "watch": cmd_watch, "url": cmd_url,
-          "status": cmd_status, "publish-video": cmd_publish_video, "publish-model": cmd_publish_model}[a.cmd]
+          "status": cmd_status, "publish-video": cmd_publish_video, "publish-model": cmd_publish_model,
+          "publish-image": cmd_publish_image, "archive": cmd_archive, "unarchive": cmd_unarchive, "tree": cmd_tree,
+          "mark": cmd_mark, "mark-video": cmd_mark_video}[a.cmd]
     return fn(a)
 
 

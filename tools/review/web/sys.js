@@ -172,7 +172,8 @@ export function systemPanels(live) {
     const a = lastT ? Date.now() / 1000 + skew - lastT : null;
     const off = a == null || a > STALE;
     machine.classList.toggle('offline', off);
-    age.textContent = a == null ? 'chưa có số liệu (monitor.py chưa chạy)' : off ? `mất tín hiệu ${fmtDur(a)}` : 'trực tiếp';
+    age.textContent = a == null ? 'monitor.py chưa chạy: review.py up hoặc review.py monitor'
+      : off ? `mất tín hiệu ${fmtDur(a)} (monitor.py dừng? review.py monitor --restart)` : 'trực tiếp';
     age.className = 'age ' + (off ? 'off' : 'ok');
     comfyCard.classList.toggle('offline', !comfyAt || Date.now() / 1000 + skew - comfyAt > STALE);
   }
@@ -216,7 +217,7 @@ export function systemPanels(live) {
     if (!c) {
       cChip.className = 'chip s-queued'; cChip.textContent = 'chưa rõ';
       cQueue.textContent = '';
-      cBody.replaceChildren(h('p', { class: 'muted', text: 'Chưa có số liệu (monitor.py chưa chạy).' }));
+      cBody.replaceChildren(h('p', { class: 'muted', text: 'Chưa có số liệu: monitor.py chưa chạy (review.py up hoặc review.py monitor).' }));
       cHist.replaceChildren();
       return;
     }

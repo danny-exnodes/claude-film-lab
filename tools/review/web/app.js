@@ -1,10 +1,13 @@
 // Film Lab Review: router + dashboard. Views with three.js load on demand (blueprint.js, viewer.js, timeline.js);
-// the image gallery (gallery.js) needs no three.js.
-import { h, chip, bar, api, mediaUrl, fmtDur, ago, Live, STATUS_VI, JOB_VI, mergeBuilds } from './lib.js';
+// the image gallery (gallery.js), the project tree (tree.js), asset pages (asset.js), the Video section (videos.js)
+// and the files page (files.js) need no three.js. A visit without a hash opens the project tree (#/p); #/ stays the
+// flat board. The query of a hash (#/model/<id>?step=3&ab=1) is passed to every view untouched (location.hash).
+import { h, api, Live, mergeBuilds } from './lib.js';
 import { makeRouter, parseRoute } from './route.js';
 import { systemPanels } from './sys.js';
-import { loadTags, tagChip, tagChips, groupLabel, groupColor, matches, facets, groupBuilds, parseState,
+import { loadTags, tagChip, groupLabel, groupColor, matches, facets, groupBuilds, parseState,
          stateQuery, own, tagValues, emptySel } from './tags.js';
+import { ACTIVE, buildCard, fillCard, tickCard } from './cards.js';
 
 const view = document.getElementById('view');
 const live = new Live(document.getElementById('live'));
@@ -19,11 +22,17 @@ const ROUTES = {
   model: () => import('./viewer.js'),
   timeline: () => import('./timeline.js'),
   images: () => import('./gallery.js'),
+  p: () => import('./tree.js'),
+  asset: () => import('./asset.js'),
+  videos: () => import('./videos.js'),
+  files: () => import('./files.js'),
 };
 
 function route() {
+  if (!location.hash || location.hash === '#') history.replaceState(null, '', '#/p');   // the project tree first
   const r = parseRoute(location.hash, Object.keys(ROUTES));
-  for (const a of document.querySelectorAll('.tabs a')) a.classList.toggle('on', a.dataset.route === r.key);
+  const tab = ['asset', 'videos', 'files'].includes(r.key) ? 'p' : r.key;      // pages inside a project
+  for (const a of document.querySelectorAll('.tabs a')) a.classList.toggle('on', a.dataset.route === tab);
   return router.go(ROUTES[r.key], r.args, live).then((v) => {
     if (v && r.error && view.firstElementChild) view.firstElementChild.prepend(h('p', { class: 'empty', text: r.error }));
     return v;
@@ -34,23 +43,14 @@ route();
 
 // ------------------------------------------------------------------ dashboard
 const FILTERS = [['all', 'Tất cả'], ['active', 'Đang chạy'], ['done', 'Xong'], ['failed', 'Lỗi']];
-const ACTIVE = new Set(['queued', 'building', 'rendering']);
-const IMAGE_KINDS = new Set(['image', 'concept']);
 const EMPTY = 'Chưa có build nào. Chạy một bản dựng có --review hoặc review.py publish-video.';
 
-// Where a card's thumbnail leads: the gallery for image builds, the blueprint for models, else the timeline.
-function mainLink(b) {
-  const id = encodeURIComponent(b.id);
-  if (IMAGE_KINDS.has(b.kind) && b.images) return `#/images/${id}`;
-  if (b.last_glb) return `#/build/${id}`;
-  if (b.images && !b.renders && b.images === b.steps) return `#/images/${id}`;
-  if (b.steps) return `#/build/${id}`;
-  return `#/timeline/${id}`;
-}
-
 function dashboard(root, _args, live, alive = () => true) {
-  // Filters live in the hash (#/?st=active&t=kind:model,episode:q01t03&g=episode): a link shares them.
-  const state = parseState(parseRoute(location.hash, Object.keys(ROUTES)).query);
+  // Filters live in the hash (#/?st=active&t=kind:model,episode:q01t03&g=episode&ar=1): a link shares them.
+  // Archived builds (review.py archive) are hidden unless ar=1 (button "Lưu trữ (N)").
+  const query = parseRoute(location.hash, Object.keys(ROUTES)).query;
+  const state = parseState(query);
+  let showArchived = /(?:^|&)ar=1(?:&|$)/.test(query);
   const cards = new Map();
   const builds = new Map();
   const count = h('span', { class: 'count' });
@@ -63,14 +63,15 @@ function dashboard(root, _args, live, alive = () => true) {
     })));
   const groupSel = h('select', { 'aria-label': 'Gom nhóm theo', onchange: () => { state.group = groupSel.value; changed(); } });
   const tagbar = h('div', { class: 'tagbar', role: 'group', 'aria-label': 'Lọc theo chip' });
+  const archBtn = h('button', { type: 'button', class: 'arch-btn', onclick: () => { showArchived = !showArchived; changed(); } });
   const sys = systemPanels(live);
   root.append(h('section', { class: 'dash' }, sys.el,
     h('div', { class: 'dash-head' }, h('h1', { text: 'Bảng theo dõi' }), count, filters,
-      h('label', { class: 'groupby' }, 'Gom theo ', groupSel)),
+      h('label', { class: 'groupby' }, 'Gom theo ', groupSel), archBtn),
     tagbar, grid, empty));
 
   function changed() {
-    const q = stateQuery(state);
+    const q = [stateQuery(state), showArchived ? 'ar=1' : ''].filter(Boolean).join('&');
     history.replaceState(null, '', '#/' + (q ? '?' + q : ''));      // shareable; no hashchange, no re-render
     paint();
   }
@@ -82,54 +83,9 @@ function dashboard(root, _args, live, alive = () => true) {
     return true;
   }
 
-  function card(b) {
-    const el = h('article', { class: 'card' });
-    el.dataset.id = b.id;
-    fill(el, b);
-    return el;
-  }
-
-  function fill(el, b) {
-    const name = b.name || b.title;
-    const id = encodeURIComponent(b.id);
-    const thumb = h('a', { class: 'thumb', href: mainLink(b), 'aria-label': name });
-    if (b.thumb) thumb.append(h('img', { src: mediaUrl(b.thumb), alt: '', loading: 'lazy' }));
-    else thumb.append(h('div', { class: 'ph', text: b.last_glb ? '3D · GLB' : (b.renders ? 'VIDEO' : (b.images ? 'ẢNH' : 'FILM LAB')) }));
-    thumb.append(chip(b.status));
-    const steps = b.expected_steps ? `Bước ${b.steps}/${b.expected_steps}` : (b.steps ? `${b.steps} bước` : '');
-    const job = b.job;
-    const actions = h('nav', { class: 'actions' });
-    if (b.last_glb || b.steps > (b.images || 0)) actions.append(h('a', { href: `#/build/${id}`, text: 'Bản vẽ dựng' }));
-    if (b.last_glb) actions.append(h('a', { href: `#/model/${id}`, text: 'Xem model' }));
-    if (b.images) actions.append(h('a', { href: `#/images/${id}`, text: `Ảnh (${b.images})` }));
-    if (b.renders) actions.append(h('a', { href: `#/timeline/${id}`, text: `Video (${b.renders})` }));
-    const running = job && job.status === 'running';
-    const detail = running ? (job.items ? ` · ảnh ${job.item || 0}/${job.items}` : '') +
-      (job.steps ? ` · bước ${job.step || 0}/${job.steps}` : '') : '';
-    el.className = `card st-${b.status}`;
-    el.replaceChildren(thumb, h('div', { class: 'body' },
-      h('h3', { text: name, title: b.title }),
-      tagChips(b.tags),
-      h('div', { class: 'meta', text: b.id }),
-      bar(b.status, b.progress),
-      h('div', { class: 'row' }, h('span', { class: 'cur', text: b.current || b.message || STATUS_VI[b.status] }),
-        h('span', { class: 'mono', text: `${Math.round(100 * (b.progress || 0))}%` })),
-      h('div', { class: 'row small' }, h('span', { text: steps || ago(b.updated) }),
-        h('span', { class: 'mono elapsed', title: 'Thời gian chạy' })),
-      job ? h('div', { class: `job ${job.status}`, text: `${job.label || job.tool} · ${JOB_VI[job.status] || job.status}` +
-        (running && job.progress != null ? ` · ${Math.round(job.progress * 100)}%` : '') + detail +
-        (job.gpu_s ? ` · ${fmtDur(job.gpu_s)} GPU` : '') + (job.message ? ` · ${job.message}` : '') }) : null,
-      b.status === 'failed' && b.message ? h('div', { class: 'msg', text: b.message }) : null,
-      actions));
-    tick(el, b);
-  }
-
-  function tick(el, b) {
-    const e = el.querySelector('.elapsed');
-    if (!e) return;
-    const end = b.finished || (ACTIVE.has(b.status) ? Date.now() / 1000 : b.updated);
-    e.textContent = '⏱ ' + fmtDur(end - b.started);
-  }
+  const card = buildCard;
+  const fill = fillCard;
+  const tick = tickCard;
 
   function toggle(g, v) {
     const s = own(state.sel, g) || (state.sel[g] = new Set());
@@ -166,7 +122,12 @@ function dashboard(root, _args, live, alive = () => true) {
   }
 
   function paint() {
-    const list = [...builds.values()].sort((a, b) => b.updated - a.updated);
+    const all = [...builds.values()].sort((a, b) => b.updated - a.updated);
+    const archived = all.filter((b) => b.archived).length;
+    archBtn.textContent = showArchived ? `Ẩn lưu trữ (${archived})` : `Lưu trữ (${archived})`;
+    archBtn.classList.toggle('on', showArchived);
+    archBtn.hidden = !archived && !showArchived;
+    const list = all.filter((b) => showArchived || !b.archived);
     const shown = list.filter((b) => visibleStatus(b) && matches(b, state.sel));
     const want = new Set(shown.map((b) => b.id));
     for (const [id, el] of cards) if (!want.has(id)) { el.remove(); cards.delete(id); }

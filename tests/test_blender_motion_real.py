@@ -91,7 +91,7 @@ class TestPoseOnlyAndRotation(helpers.TmpDirCase, unittest.TestCase):
         cmd = [BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "-P",
                str(helpers.TOOLS / "blender" / "scene.py"), "--", "--spec", str(spec_path), "--out",
                str(self.tmp / "out"), *extra]
-        env = dict(os.environ, FILM_BLENDER_DEVICE="CPU")
+        env = {k: v for k, v in os.environ.items() if k != "FILM_BLENDER_DEVICE"}   # pose only: no device set up
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8",
                               errors="replace", env=env)
 

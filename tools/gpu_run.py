@@ -52,6 +52,14 @@ VRAM falls under LIGHT_VRAM_FLOOR GB. `status` shows both slots.
 Light jobs queue like every job (their ticket says light); a light job not first in the queue may take slot 2 only
 when every ticket ahead of it is light too, so it never jumps a waiting heavy job.
 
+IDLE HOLDER WARNING (#115, 2026-11-30: a Blender started with --factory-startup and no OptiX rendered on the CPU
+while it held the lock and blocked four agents): while a job holds a slot, gpu_lock() samples the GPU utilisation
+(nvidia-smi --query-gpu=utilization.gpu) every IDLE_SAMPLE s. When it stays under IDLE_UTIL % for FILM_GPU_IDLE_WARN
+seconds (default IDLE_WARN = 60; 0 = off) it prints "gpu: WARNING the GPU is idle ..." on stderr and writes
+"idle_s" (seconds idle so far) and "util" (last %) into the holder's owner file; `status` shows a WARNING line under
+the holder. Nothing is stopped: the holder may be loading a big scene, or rendering on the CPU (a bug: find out
+which). The fields go away when the GPU works again. No nvidia-smi: no samples, no warning.
+
 Queue (FIFO, #90): a job that finds the lock taken (or other jobs waiting) writes a ticket into queue/ next to the
 lock, named <time_ns>-<pid>-<hex>.ticket (O_EXCL), JSON {"label", "pid", "since", "priority", "host"}, and keeps an OS
 lock on one byte far past the JSON while it waits (so readers can still read it). Only the first ticket in order tries
@@ -68,7 +76,7 @@ temp files never at the root of C:; FILM_BLENDER_GUARD=0 turns that off). Other 
 Env: FILM_GPU_LOCK (another lock file; gpu.owner and queue/ go next to it), FILM_GPU_QUEUE=0 (no lock at all: gpu_run
 runs the command at once, gpu_lock() does nothing), FILM_GPU_WAIT (default seconds to wait in blender.py/comfy.py),
 FILM_GPU_PRIORITY (high|normal for in-process callers), FILM_GPU_PRIORITY_CAP (seconds, default 1200),
-FILM_GPU_LIGHT=<GB> (in-process callers are light jobs), FILM_GPU_HELD (set by the holder for its children; never
+FILM_GPU_LIGHT=<GB> (in-process callers are light jobs), FILM_GPU_IDLE_WARN (seconds, 0 = off), FILM_GPU_HELD (set by the holder for its children; never
 set it by hand), FILM_GIT_BASH, FILM_BLENDER_GUARD.
 Exit codes: the command's own; 75 the wait ran out (nothing was run); 2 bad arguments or a refused command (nothing
 was run, no ticket, no lock); 128+N stopped by signal N.
@@ -90,6 +98,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,6 +122,10 @@ TICKET_BYTE = 1 << 30           # the byte of a ticket a waiter keeps locked (fa
 PRIORITY_CAP = 1200.0           # a normal ticket older than this (s) ranks with the high-priority ones
 TICKET_NAME = re.compile(r"^(\d{1,20})-(\d+)-([0-9a-f]+)\.ticket$")
 PATHGUARD = os.path.join(HERE, "blender", "pathguard.py")
+IDLE_UTIL = 5.0                 # % GPU utilisation under which the holder counts as idle (#115)
+IDLE_WARN = 60.0                # seconds idle before the warning (FILM_GPU_IDLE_WARN; 0 = off)
+IDLE_SAMPLE = 10.0              # seconds between utilisation samples (shorter when the warning window is short)
+GPU_LINE = re.compile(r"^GPU \d+: ([^(\n]+)", re.M)
 
 if os.name == "nt":
     import msvcrt
@@ -188,6 +201,116 @@ def gpu_query():
         return free / 1024.0, total / 1024.0, temp
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None
+
+
+def gpu_util():
+    """GPU utilisation in % (the highest over the GPUs) from nvidia-smi, or None when it cannot be read.
+    FILM_GPU_FAKE_UTIL=<percent> replaces nvidia-smi in tests."""
+    fake = os.environ.get("FILM_GPU_FAKE_UTIL")
+    try:
+        if fake:
+            return float(fake)
+        r = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+        vals = [float(x) for x in r.stdout.split() if x.strip()]
+        return max(vals) if r.returncode == 0 and vals else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def gpu_list():
+    """GPU names from `nvidia-smi -L`: a list ([] when nvidia-smi runs but lists no GPU, e.g. the driver is down), or
+    None when nvidia-smi cannot be started (not installed: cannot tell). FILM_GPU_FAKE_LIST="none" | "name,name"
+    replaces it in tests."""
+    fake = (os.environ.get("FILM_GPU_FAKE_LIST") or "").strip()
+    if fake:
+        return [] if fake.lower() == "none" else [n.strip() for n in fake.split(",") if n.strip()]
+    try:
+        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    names = [m.group(1).strip() for m in GPU_LINE.finditer(r.stdout or "")]
+    return names if r.returncode == 0 else []
+
+
+def idle_window():
+    """FILM_GPU_IDLE_WARN seconds (default IDLE_WARN); 0 or less = no idle watch."""
+    try:
+        v = float(os.environ.get("FILM_GPU_IDLE_WARN") or IDLE_WARN)
+    except ValueError:
+        return IDLE_WARN
+    return max(0.0, v)
+
+
+class IdleWatch:
+    """While a job holds a slot: sample gpu_util(); after `window` s under IDLE_UTIL % warn once on stderr and keep
+    "idle_s"/"util" in the owner file (status shows them); busy again -> the fields go. Never stops the job."""
+
+    def __init__(self, owner_file, label, window=None):
+        self.path, self.label = owner_file, label
+        self.window = idle_window() if window is None else window
+        self.step = min(IDLE_SAMPLE, max(0.05, self.window / 4))
+        self.stop = threading.Event()
+        self.thread = None
+        self.warned = False
+
+    def start(self):
+        if self.window > 0:
+            self.thread = threading.Thread(target=self._run, name="gpu-idle-watch", daemon=True)
+            self.thread.start()
+        return self
+
+    def close(self):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout=15)
+
+    def _owner(self, idle=None, util=None):
+        """Add (idle given) or drop the idle fields of our own owner file; never after close() was asked for."""
+        data = read_owner(path=self.path)
+        if not data or data.get("pid") != os.getpid():
+            return
+        if idle is None:
+            if "idle_s" not in data:
+                return
+            data.pop("idle_s", None)
+            data.pop("util", None)
+        else:
+            data["idle_s"], data["util"] = round(idle), round(util, 1)
+        tmp = f"{self.path}.{os.getpid()}.idle.tmp"
+        with contextlib.suppress(OSError):
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f)
+                f.write("\n")
+            if not self.stop.is_set():
+                os.replace(tmp, self.path)
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+    def _run(self):
+        low_since = None
+        while not self.stop.wait(self.step):
+            util = gpu_util()
+            if util is None:
+                if low_since is None and not self.warned:
+                    return                  # no nvidia-smi: nothing to watch
+                continue
+            now = time.monotonic()
+            if util < IDLE_UTIL:
+                low_since = now if low_since is None else low_since
+                idle = now - low_since + self.step          # the first low sample stands for the step before it
+                if idle >= self.window:
+                    if not self.warned:
+                        self.warned = True
+                        print(f"gpu: WARNING the GPU is idle ({util:.0f} % < {IDLE_UTIL:g} %) for {idle:.0f} s while "
+                              f"'{self.label}' holds it: loading a scene, or rendering on the CPU? (#115; nothing "
+                              "is stopped)", file=sys.stderr, flush=True)
+                    self._owner(idle, util)
+            else:
+                if self.warned:
+                    print(f"gpu: the GPU works again ({util:.0f} %) for '{self.label}'", file=sys.stderr, flush=True)
+                    self._owner()
+                low_since, self.warned = None, False
 
 
 def light_gate(vram, lock=None):
@@ -642,9 +765,11 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=
         prev = os.environ.get(HELD_ENV)
         os.environ[HELD_ENV] = str(os.getpid())
         _depth += 1
+        watch = IdleWatch(owner2_path(lock) if slot == 2 else owner_path(lock), label).start()
         try:
             yield owner
         finally:
+            watch.close()
             _depth -= 1
             if prev is None:
                 os.environ.pop(HELD_ENV, None)
@@ -949,6 +1074,10 @@ def print_status(as_json=False):
         print(f"slot 2: {describe(owner2)}")
     if not free and owner and owner.get("eta"):
         print(f"  estimate: ~{_minutes(owner['eta'])} of GPU (the job's own estimate)")
+    for o, held in ((owner, not free), (owner2, not free2)):
+        if held and o and o.get("idle_s") is not None:
+            print(f"  WARNING: GPU idle ({o.get('util')} % < {IDLE_UTIL:g} %) for {_minutes(o['idle_s'])} while "
+                  f"{o.get('label', '?')} holds it: loading, or rendering on the CPU? (#115; not stopped)")
     if q:
         print(f"queue ({len(q)}):")
         for n, t in enumerate(q, 1):

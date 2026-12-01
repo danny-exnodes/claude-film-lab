@@ -518,6 +518,9 @@ if argv == ["--version"]:
 if os.environ.get("FAKE_BLENDER_FAIL") == "early":
     print("Error: Python: Traceback ... spec problem", flush=True)
     sys.exit(1)
+if os.environ.get("FAKE_BLENDER_FAIL") == "nogpu":          # tools/blender/gpudevice.py no_gpu() (#115)
+    print("film-blender: no GPU: Cycles found no OPTIX device (fake)", flush=True)
+    sys.exit(4)
 rest = argv[argv.index("--") + 1:]
 opt = {}
 i = 0

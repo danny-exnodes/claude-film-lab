@@ -10,6 +10,8 @@ samples, bounces, motion blur, size and mist recipe. --camera-path keys the came
 points, samples or a shot3d.json; tools/blender/lodpath.py) and sets the frame range to it. Frames render one by one
 with frame_set + render(write_still=True) (EEVEE motion blur stays cheap), beauty/NNNN.png (frame numbers of the
 .blend) + render.json. File Output nodes of the file's compositor are muted (they could write anywhere).
+A Cycles file renders on the GPU only (tools/blender/gpudevice.py, #115): OptiX, CUDA by FILM_BLENDER_DEVICE=CUDA; no
+GPU or FILM_BLENDER_DEVICE=CPU -> exit 4 before any frame. render.json "device" is the device used.
 Progress lines start with "film-blender:" (same protocol as scene.py). Exit code 1 (via --python-exit-code) on error.
 """
 import argparse
@@ -39,6 +41,7 @@ spec = _load("spec")
 rp = _load("render_presets")
 lodpath = _load("lodpath")
 mist = _load("mist")
+gpudevice = _load("gpudevice")
 
 
 def say(msg):
@@ -81,25 +84,9 @@ def parse_frames(text, first, last):
 
 
 def pick_device(sc):
-    """Cycles on the GPU (OptiX, CUDA) when there is one (FILM_BLENDER_DEVICE as in scene.py), else CPU."""
-    want = os.environ.get("FILM_BLENDER_DEVICE", "auto").upper()
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    if want in ("AUTO", "GPU", "OPTIX", "CUDA"):
-        for kind in (("OPTIX", "CUDA") if want in ("AUTO", "GPU") else (want,)):
-            try:
-                prefs.compute_device_type = kind
-            except TypeError:
-                continue
-            prefs.get_devices()
-            gpus = [d for d in prefs.devices if d.type == kind]
-            if gpus:
-                for d in prefs.devices:
-                    d.use = d.type == kind
-                sc.cycles.device = "GPU"
-                return f"{kind}: {gpus[0].name}"
-    prefs.compute_device_type = "NONE"
-    sc.cycles.device = "CPU"
-    return "CPU"
+    """Cycles on the GPU only (tools/blender/gpudevice.py, #115): OptiX set explicitly, CUDA by
+    FILM_BLENDER_DEVICE=CUDA; no such GPU -> "film-blender: no GPU: ..." and exit 4, never the CPU. -> device label."""
+    return gpudevice.use_gpu(sc, say=say)
 
 
 def key_camera(sc, cam, path):
@@ -156,6 +143,10 @@ def mist_box(sc, cam, path, far):
 
 def main():
     a = parse(sys.argv)
+    try:                                  # FILM_BLENDER_DEVICE=CPU (or junk) stops here, before anything is set up
+        gpudevice.wanted()
+    except gpudevice.DeviceError as e:
+        gpudevice.no_gpu(str(e))
     sc = bpy.context.scene
     blend = bpy.data.filepath
     out = os.path.abspath(a.out)

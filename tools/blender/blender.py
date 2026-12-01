@@ -23,7 +23,7 @@
         non-manifold edges, loose parts), voxel remesh + loose debris removed + QuadriFlow quads (or decimate) ->
         <name>_prep.glb + <name>_prep.blend (raw mesh kept hidden as bake source) + prep.json, a clay turntable of it
         (turntable/), silhouettes from the concept's view and their IoU against --concept, compare.png,
-        mesh_report.json. Blender runs (meshprep.py, then the turntable) under one GPU turn.
+        mesh_report.json. meshprep.py is CPU work (no GPU lock); only the turntable takes the GPU lock.
   python tools/blender/blender.py mesh-check <mesh.glb> [--concept concept.png] [--view front|side|back]
                                          [--sheet compare.png] [--json report.json]
         the same mesh report and silhouette IoU without Blender or GPU (numpy + Pillow, tools/blender/meshcheck.py)
@@ -46,8 +46,14 @@ Blender: $FILM_BLENDER, else `blender` on PATH, else the newest C:\\Program File
 else /Applications/Blender.app/Contents/MacOS/Blender, else /usr/bin/blender. It runs as
   blender -b --factory-startup --python-exit-code 1 -P tools/blender/scene.py -- --spec S --out D [...]
 EEVEE needs a GPU session (a logged-in desktop); when an EEVEE render fails after the scene was built and wrote no frame,
-the render runs again with Cycles (OptiX, CUDA, else CPU) and render.json says so. beauty.mp4: ffmpeg when it is on PATH,
+the render runs again with Cycles on the GPU and render.json says so. beauty.mp4: ffmpeg when it is on PATH,
 else Blender's own FFmpeg encoder (--no-mp4 skips it).
+
+GPU only, never the CPU (#115, tools/blender/gpudevice.py): Cycles uses OptiX, set explicitly in every run
+(--factory-startup would otherwise leave Cycles on the CPU); FILM_BLENDER_DEVICE=CUDA picks CUDA; CPU or any other
+value is refused (exit 2) before the GPU lock, and so is a PC whose nvidia-smi lists no GPU. A Blender that finds no
+GPU of that kind prints "no GPU: ..." and exits 4 before any frame; blender.py then exits 2 (nothing rendered).
+render.json "device" is the device used ("OPTIX: NVIDIA GeForce RTX 5070 Ti"; EEVEE: "GPU: <renderer>").
 
 GPU queue: render, still, turntable, keyframes and lookbook hold the lab's GPU lock (tools/gpu_run.py) while Blender
 runs, waiting while another job holds it (never for --dry-run, check, find). FILM_GPU_WAIT=S gives up after S seconds
@@ -142,6 +148,18 @@ def _load_gpu():
 
 
 gpu = _load_gpu()
+
+
+def _load_gpudevice():
+    """tools/blender/gpudevice.py (no bpy needed for wanted()): the GPU-only device rule (#115)."""
+    sp = importlib.util.spec_from_file_location("film_blender_gpudevice", os.path.join(HERE, "gpudevice.py"))
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
+
+
+gpudevice = _load_gpudevice()
+_GPUS_SEEN = None               # nvidia-smi's GPU list, read once per process (None = not read / cannot tell)
 
 
 class Refused(Exception):
@@ -324,7 +342,7 @@ def run_blender(cmd, timeout=None, hook=None, on_frame=None, cwd=None):
     """Run Blender, echo its film-blender: lines. -> (returncode, scene built?, tail of the output).
     hook: a review JobHook told about each `frame F (i/n)` line (it throttles itself); on_frame(frame, i, n) is
     called for the same lines (fastcli: the segment encoder)."""
-    tail, built = [], False
+    tail, built, no_gpu = [], False, None
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 encoding="utf-8", errors="replace")
@@ -334,6 +352,8 @@ def run_blender(cmd, timeout=None, hook=None, on_frame=None, cwd=None):
         for line in proc.stdout:
             line = line.rstrip("\n")
             tail = (tail + [line])[-40:]
+            if line.startswith(gpudevice.MARK):
+                no_gpu = line[len(gpudevice.MARK):].strip()
             if line.startswith("film-blender: "):
                 msg = line[len("film-blender: "):]
                 built = built or msg.startswith("scene built")
@@ -351,6 +371,8 @@ def run_blender(cmd, timeout=None, hook=None, on_frame=None, cwd=None):
     except BaseException:           # Ctrl+C, SIGTERM (Interrupted), a hook error: Blender never outlives the GPU lock
         stop_process(proc)
         raise
+    if no_gpu is not None:
+        raise Refused(f"Blender found no GPU: {no_gpu} (exit {rc}; renders never fall back to the CPU, #115)")
     return rc, built, tail
 
 
@@ -390,10 +412,29 @@ def gpu_label(a):
     return gpu.clean_label(f"{agent + ': ' if agent else ''}blender {a.cmd} {what}")
 
 
+def gpu_preflight():
+    """Before the GPU lock (#115): FILM_BLENDER_DEVICE must name a GPU backend (OPTIX, CUDA; CPU is refused) and
+    nvidia-smi, when it can be run, must list a GPU. Refused (exit 2: no ticket, no lock, nothing rendered) otherwise.
+    Without nvidia-smi the Blender script decides (gpudevice.use_gpu: exit 4 -> Refused). -> 'OPTIX' | 'CUDA'."""
+    global _GPUS_SEEN
+    try:
+        kind = gpudevice.wanted()
+    except gpudevice.DeviceError as e:
+        raise Refused(f"{e}; nothing rendered")
+    if _GPUS_SEEN is None:
+        _GPUS_SEEN = gpu.gpu_list()
+    if _GPUS_SEEN == []:
+        raise Refused("nvidia-smi lists no GPU (driver down?): renders run on the GPU only, never the CPU (#115); "
+                      "nothing rendered. Check `nvidia-smi` and `python tools/gpu_health.py report --hours 2`")
+    return kind
+
+
 @contextlib.contextmanager
 def gpu_turn(a, hook=None):
     """Hold the lab's GPU lock (tools/gpu_run.py) for a Blender run; Refused (exit 2, nothing rendered) when it stays
-    busy for FILM_GPU_WAIT seconds. Re-entrant: lookbook holds it across its looks, a gpu_run.py parent is honoured."""
+    busy for FILM_GPU_WAIT seconds, or before any wait when gpu_preflight() finds no GPU or a CPU device asked for.
+    Re-entrant: lookbook holds it across its looks, a gpu_run.py parent is honoured."""
+    gpu_preflight()
     def waiting(owner):
         who = gpu.clean_label((owner or {}).get("label") or "another job")
         print(f"blender: waiting for the GPU (held by {who})", flush=True)
@@ -407,7 +448,7 @@ def gpu_turn(a, hook=None):
 
 
 def render_into(spec_path, out, extra, engine, a, keep=(), hook=None):
-    """Render into an (empty) folder with the EEVEE -> Cycles fallback, holding the GPU lock. -> render.json dict."""
+    """Render into an (empty) folder with the EEVEE -> Cycles (GPU) fallback, holding the GPU lock. -> render.json."""
     blender = blender_or_fail(a.dry_run)
     cmd = command(blender, spec_path, out, extra + ["--engine", engine], scene=getattr(a, "scene", None))
     if a.dry_run:
@@ -1066,31 +1107,30 @@ def cmd_mesh_prep(a):
 def _mesh_prep_claimed(a, mc, cmd, name, look, stills, raw_mesh, concept, tt_out, hook):
     V, F, info, raw = raw_mesh
     tt = None
-    with gpu_turn(a, hook):             # meshprep.py and the turntable under one GPU turn (re-entrant lock)
+    if hook:                            # meshprep.py: CPU work, no GPU lock (#115); the turntable takes the lock
+        hook.update(0.05, "remesh in Blender (CPU)", force=True)
+    rc, _, tail = run_blender(cmd, a.timeout)
+    if rc != 0:
+        raise Failed(f"Blender exited with {rc}:\n" + "\n".join(tail[-15:]))
+    try:
+        with open(os.path.join(a.out, "prep.json"), encoding="utf-8") as f:
+            prep = json.load(f)
+        prep_glb = os.path.join(a.out, prep["files"]["glb"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Failed(f"Blender finished but wrote no readable {os.path.join(a.out, 'prep.json')}")
+    if not a.no_turntable:
         if hook:
-            hook.update(0.05, "remesh in Blender", force=True)
-        rc, _, tail = run_blender(cmd, a.timeout)
-        if rc != 0:
-            raise Failed(f"Blender exited with {rc}:\n" + "\n".join(tail[-15:]))
-        try:
-            with open(os.path.join(a.out, "prep.json"), encoding="utf-8") as f:
-                prep = json.load(f)
-            prep_glb = os.path.join(a.out, prep["files"]["glb"])
-        except (OSError, ValueError, KeyError, TypeError):
-            raise Failed(f"Blender finished but wrote no readable {os.path.join(a.out, 'prep.json')}")
-        if not a.no_turntable:
-            if hook:
-                hook.update(0.3, "clay turntable", force=True)
-            seconds = a.frames / TURNTABLE_FPS if a.frames is not None else 4.0
-            data = turntable_spec(prep_glb, look, seconds, stills=stills, front=a.front, engine=a.engine)
-            errors = spec.validate(data, os.getcwd())
-            if errors:
-                raise Failed("turntable: " + "; ".join(errors))
-            os.makedirs(tt_out)
-            ns = argparse.Namespace(cmd="turntable", asset=prep_glb, out=tt_out, dry_run=False, preview=a.preview,
-                                    size=None, samples=a.samples, timeout=a.timeout)
-            path, extra, ff, mp4 = _turntable_files(ns, data)
-            tt = _turntable_render(ns, look, stills, path, data["engine"], extra, ff, mp4, name + "_prep", None)
+            hook.update(0.3, "clay turntable", force=True)
+        seconds = a.frames / TURNTABLE_FPS if a.frames is not None else 4.0
+        data = turntable_spec(prep_glb, look, seconds, stills=stills, front=a.front, engine=a.engine)
+        errors = spec.validate(data, os.getcwd())
+        if errors:
+            raise Failed("turntable: " + "; ".join(errors))
+        os.makedirs(tt_out)
+        ns = argparse.Namespace(cmd="turntable", asset=prep_glb, out=tt_out, dry_run=False, preview=a.preview,
+                                size=None, samples=a.samples, timeout=a.timeout)
+        path, extra, ff, mp4 = _turntable_files(ns, data)
+        tt = _turntable_render(ns, look, stills, path, data["engine"], extra, ff, mp4, name + "_prep", None)
     try:
         pV, pF, _ = mc.read_glb(prep_glb)
     except mc.GlbError as e:

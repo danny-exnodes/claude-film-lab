@@ -5,13 +5,15 @@
           --model MODEL.blend|.glb --work DIR --name NAME [--margin 0.002]
       Smart UV Project on the FULL-DETAIL mesh (no remesh) -> DIR/<NAME>_uv.blend (+ uv.json); CPU, no render.
   blender -b --factory-startup DIR/<NAME>_uv.blend ... -P paintproj.py -- --mode clay --work DIR --views views.json
-          [--samples 24] [--only v1,v2] [--cpu]
+          [--samples 24] [--only v1,v2]
       one RGBA clay render per view (grey clay, white sky, transparent film) -> DIR/clay/<view>.png; Cycles (GPU).
   blender -b --factory-startup DIR/<NAME>_uv.blend ... -P paintproj.py -- --mode bake --work DIR --views views.json
-          --use v1,v2,... --seed N [--size 8192] [--power 3] [--margin 24] [--cpu]
+          --use v1,v2,... --seed N [--size 8192] [--power 3] [--margin 24]
       per view and vertex: projected image coordinates + weight (visible by BVH ray x facing x pixel density x the mask
       ramp of check), EMIT bake of the weighted blend into the UV atlas -> DIR/tex/albedo_raw.png, coverage_raw.png,
       island.png + DIR/tex/bake_report.json (per view: visible vertices; seams: disagreement of the views).
+Clay and bake run Cycles on the GPU only (tools/blender/gpudevice.py, #115): OptiX, CUDA by FILM_BLENDER_DEVICE=CUDA;
+no GPU -> exit 4 before anything is rendered or baked. --cpu (the old CPU path) is refused (exit 4).
 Armatures are put in their rest position first (a rigged .blend paints in its rest pose). Never overwrites (exit 1).
 Adapted from the owner's trial scripts phuong-hoang-p1/{p1_clay,p1_project,p1_seams}.py (projects/.../film3d-blender/,
 the lab's own code): clay set-up, per-view attributes, the blend material and the bake.
@@ -29,6 +31,7 @@ from mathutils.bvhtree import BVHTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import gpudevice  # noqa: E402
 import projmath as PM  # noqa: E402
 
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
@@ -45,7 +48,8 @@ def say(msg):
 MODE = opt("--mode")
 WORK = os.path.abspath(opt("--work", "."))
 NAME = opt("--name", "creature")
-CPU = "--cpu" in argv
+if "--cpu" in argv:
+    gpudevice.no_gpu("--cpu is refused: clay renders and bakes run on the GPU only (#115); drop --cpu")
 
 
 def refuse_existing(paths):
@@ -124,24 +128,10 @@ def mode_uv():
 
 
 def gpu_cycles(sc, samples):
+    """Cycles on the GPU (gpudevice.use_gpu: OptiX explicitly; no GPU -> exit 4, never the CPU)."""
     sc.render.engine = "CYCLES"
-    cy = sc.cycles
-    cy.samples = samples
-    if not CPU:
-        prefs = bpy.context.preferences.addons["cycles"].preferences
-        for kind in ("OPTIX", "CUDA"):
-            try:
-                prefs.compute_device_type = kind
-                prefs.get_devices()
-                if any(d.type == kind for d in prefs.devices):
-                    for d in prefs.devices:
-                        d.use = d.type == kind
-                    cy.device = "GPU"
-                    break
-            except TypeError:
-                continue
-    else:
-        cy.device = "CPU"
+    sc.cycles.samples = samples
+    return gpudevice.use_gpu(sc, say=say)
 
 
 def load_views():
@@ -332,7 +322,7 @@ def mode_bake():
     me.materials.clear()
     me.materials.append(mat)
     sc = bpy.context.scene
-    gpu_cycles(sc, 1)
+    device = gpu_cycles(sc, 1)
     sc.cycles.use_denoising = False
     sc.cycles.bake_type = "EMIT"
     sc.render.bake.margin, sc.render.bake.margin_type, sc.render.bake.use_clear = margin, "EXTEND", True
@@ -368,7 +358,7 @@ def mode_bake():
     with open(os.path.join(tex, "bake_report.json"), "w", encoding="utf-8") as f:
         json.dump({"tool": "tools/blender/paintproj.py --mode bake", "blender": bpy.app.version_string,
                    "views": use, "power": power, "size": size, "margin": margin, "per_view": rep, "seams": seams,
-                   "seconds": seconds, "device": sc.cycles.device}, f, indent=1)
+                   "seconds": seconds, "device": device}, f, indent=1)
 
 
 if __name__ == "__main__":

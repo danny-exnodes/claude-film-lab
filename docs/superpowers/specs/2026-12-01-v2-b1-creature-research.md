@@ -6,7 +6,7 @@ iconographer → DESIGN-OPTIONS → concept → chủ lab chọn → ảnh sản
 tính không đặt trước; **không mua** công cụ trả phí; GPU: `bench-v2` (#127) trước V2-B1; kit CC0 chỉ tải khi tới lượt, mỗi
 lần in kế hoạch cho chủ lab duyệt.
 Chỉ nghiên cứu, audit, đề xuất. Không đổi pipeline đang chạy.
-Nghiên cứu nền (có nguồn từng mục): `docs/superpowers/research/2026-12-01-v2-b1-geometry-material.md` (R01–R03),
+Nghiên cứu nền (có nguồn từng mục): `docs/superpowers/research/2026-12-01-v2-b1-character-sheet.md` (hợp đồng đầu vào của từng model + chuẩn character sheet), `docs/superpowers/research/2026-12-01-v2-b1-geometry-material.md` (R01–R03),
 `docs/superpowers/research/2026-12-01-v2-b1-groom-rig-motion.md` (R04–R06). Kinh nghiệm V1: `out/_v2-audit/harvest-creature.md`.
 
 ## 0. Mục tiêu và nguyên tắc
@@ -77,7 +77,8 @@ giá chất lượng (chủ lab + bằng chứng số + critic độc lập), gi
 | # | Công đoạn | Đầu vào → đầu ra | Phương pháp ứng viên (native → kho mẫu → AI) | Số đo | Giả thuyết tự động hoá |
 |---|---|---|---|---|---|
 | 1 | Original AI Concept | prompt + chuẩn thiết kế → concept nhìn ngang đủ thân nền trắng + 3/4 + cận mặt | `concept.py` (Qwen-Image), Qwen-Edit | chủ lab duyệt; đếm bộ phận đúng mô tả | bán tự động (chủ lab chọn) |
-| 2 | Raw AI Mesh | concept → phôi | TRELLIS.2 (nhìn ngang), Hunyuan hi; Pixal3D MV (tải 5,58 GB) | IoU bóng ≥ 0,85, số mảnh, kín?, thời gian, VRAM | tự động |
+| 1b | Character sheet (thêm 2026-12-01) | concept đã duyệt → 4 góc front/left/back/right nền trắng, FOV 20°, góc nâng 0°, cùng tỉ lệ + bảng duyệt (3/4, cận chi tiết, biểu cảm) | proxy Blender render clay đúng góc → Qwen-Edit vẽ lại (ref = concept); A/B: bảng t2i nhiều góc | chiều cao bóng lệch ≤ 2 %, IoU front↔back lật / left↔right lật ≥ 0,9, không lỗ trắng, IoU vẽ lại↔clay ≥ 0,85 | bán tự động (duyệt mắt) |
+| 2 | Raw AI Mesh | character sheet → phôi | **Pixal3D-MV** (`--fov 20`, ≥ 2 seed, mặc định); TRELLIS.2 dự phòng cho màng mỏng; Hunyuan hi cho khối đặc (2.1 không nhận nhiều góc) | IoU bóng phối cảnh ≥ 0,85, số mảnh, độ rỗ, kín?, thời gian, VRAM | tự động |
 | 3 | Refined Geometry | phôi → hero kín + production mesh + proxy + khối cứng | Comfy `RemeshMesh solid`/`FillHoles`; Omni `point/bbox` sửa tỉ lệ; AutoRemesher / Instant Meshes / QuadWild / QuadriFlow; SAM 3.1 nhãn bộ phận (1,75 GB); SLIM + UDIM | manifold, self-intersection = 0, giãn UV, Hausdorff hero↔production, vòng cạnh quanh mắt/miệng (đếm), IoU | bán tự động; **sửa giải phẫu tự động: chưa có giải pháp** (giả thuyết) |
 | 4 | Micro Geometry | production mesh → vảy, nếp, chi tiết đa tầng | vảy GN theo (u, v) đường cong thân, lợp chồng, cỡ theo vùng; Bake from Multires (normal/vector disp); adaptive subdiv; nếp nhăn GN | cận 85 mm so V1; s/khung; bộ nhớ; chủ lab xem cận | bán tự động (mật độ/hướng vảy cần duyệt) |
 | 5 | PBR LookDev | → thư viện shader + vật liệu Chúc Long | Principled đa lớp (Random Walk Skin, Coat, Sheen); mắt/răng/sừng/vuốt/ướt; albedo từ texture TRELLIS (sửa sRGB) hoặc Marigold IID (~5 GB); kit Blender Studio CC-BY | turntable dưới ≥ 4 HDRI đi kèm; nhất quán màu so concept (ΔE); nhiễu | cần người (lần đầu), tự động (dùng lại thư viện) |
@@ -87,7 +88,7 @@ giá chất lượng (chủ lab + bằng chứng số + critic độc lập), gi
 | 9 | Lighting & FX | → dàn đèn + không khí + hạt | preset key/rim/kicker cho vảy + SSS; hybrid-local volume; FX loại A | contrast, s/khung; chủ lab xem 3 khung | bán tự động |
 | 10 | Final Composite | → shot 5 s | profile Cycles hi-fi, EXR chọn lọc, Cryptomatte, Light Groups, grade (M2-A) | toàn bộ tiêu chí V2 5.1; critic độc lập; chủ lab xem mù V1 ↔ V2 | bán tự động |
 
-Thứ tự phụ thuộc: 1 → 2 → 3 → (4, 5, 6 song song trên production mesh) → 7 → 8 → 9 → 10. Công đoạn 9–10 dùng kết quả
+Thứ tự phụ thuộc: 1 → 1b → 2 → 3 → (4, 5, 6 song song trên production mesh) → 7 → 8 → 9 → 10. Công đoạn 9–10 dùng kết quả
 M2-A (pass, ghép), không làm lại.
 
 ## 4. Câu hỏi nghiên cứu và thí nghiệm theo nhánh

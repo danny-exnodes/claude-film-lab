@@ -539,6 +539,55 @@ class TestPresetsInBlender(unittest.TestCase):
         self.assertEqual(res["playblast-wb"][0], "BLENDER_WORKBENCH")
         self.assertEqual(res["eevee-fast"][0], "BLENDER_EEVEE")
 
+    def test_path_lod_on_a_moved_host(self):
+        # #122 review: the path points must be measured in the host's space; with transform_space ORIGINAL a host at
+        # x=100 saw the path point on top of its scatter point 100 m away and picked the far LOD
+        script = textwrap.dedent(f"""
+            import importlib.util, json
+            import bpy
+            sp = importlib.util.spec_from_file_location("lp", {str(BL / 'lodpath.py')!r})
+            lp = importlib.util.module_from_spec(sp); sp.loader.exec_module(lp)
+            for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+            col = bpy.context.scene.collection
+            def obj(name, verts, data=None):
+                me = data or bpy.data.meshes.new(name)
+                if data is None: me.from_pydata(verts, [], [])
+                o = bpy.data.objects.new(name, me); col.objects.link(o); return o
+            bpy.ops.mesh.primitive_cube_add(size=0.3); near = bpy.context.object; near.name = "lod_near"
+            cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); col.objects.link(cam)
+            cam.location = (0, 0, 500)
+            host = obj("host", [(0, 0, 0)]); host.location = (100, 0, 0)
+            path = obj("film_lodpath", [(100, 0, 0)])
+            ng = bpy.data.node_groups.new("scatter", "GeometryNodeTree")
+            ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+            ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+            N, L = ng.nodes, ng.links
+            gi, go = N.new("NodeGroupInput"), N.new("NodeGroupOutput")
+            m2p = N.new("GeometryNodeMeshToPoints"); L.new(gi.outputs[0], m2p.inputs["Mesh"])
+            ci = N.new("GeometryNodeObjectInfo"); ci.inputs["Object"].default_value = cam
+            pos = N.new("GeometryNodeInputPosition")
+            vd = N.new("ShaderNodeVectorMath"); vd.operation = "DISTANCE"
+            L.new(pos.outputs["Position"], vd.inputs[0]); L.new(ci.outputs["Location"], vd.inputs[1])
+            lt = N.new("ShaderNodeMath"); lt.operation = "LESS_THAN"; lt.inputs[1].default_value = 8.0
+            L.new(vd.outputs["Value"], lt.inputs[0])
+            ni = N.new("GeometryNodeObjectInfo"); ni.inputs["Object"].default_value = near
+            iop = N.new("GeometryNodeInstanceOnPoints")
+            L.new(m2p.outputs["Points"], iop.inputs["Points"]); L.new(ni.outputs["Geometry"], iop.inputs["Instance"])
+            L.new(lt.outputs[0], iop.inputs["Selection"])
+            ri = N.new("GeometryNodeRealizeInstances"); L.new(iop.outputs["Instances"], ri.inputs[0])
+            L.new(ri.outputs[0], go.inputs[0])
+            host.modifiers.new("gn", "NODES").node_group = ng
+            changed = lp.add_path_lod(ng, path)
+            dg = bpy.context.evaluated_depsgraph_get(); dg.update()
+            print("RESULT " + json.dumps({{"changed": changed, "near_verts": len(host.evaluated_get(dg).data.vertices)}}))
+            """)
+        r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr", script],
+                           capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        res = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("RESULT "))[7:])
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["near_verts"], 8, "the scatter point on the path gets the near LOD (a cube, 8 vertices)")
+
 
 if __name__ == "__main__":
     unittest.main()

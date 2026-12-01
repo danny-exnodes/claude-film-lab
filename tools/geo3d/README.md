@@ -9,7 +9,7 @@ Viết lại 2026-12-01 (#153): bản round 4 của README, `runners/{smoke,unir
 các file còn lại viết lại tối thiểu, **chưa chạy trên máy lab** (venv hy3dpart, unirig bị `cuda_check` từ chối; venv omni chưa có).
 
 ## An toàn GPU (#102, #152)
-- Mọi lần chạy GPU qua `tools/cuda_check.py require`: đọc **mọi** `.pyd`/`.so` của venv (cả thư mục `.pth` thêm vào, vd.
+- Mọi lần chạy GPU qua hàm `require()` của `tools/cuda_check.py`: đọc **mọi** `.pyd`/`.so` của venv (cả thư mục `.pth` thêm vào, vd.
   site-packages của Comfy), của checkout model và `shims/` bằng Python thuần (bảng import PE/ELF, fat binary `.nv_fatb`).
   Từ chối (exit 2): R1 bản build CUDA < 12.8, R2 hai runtime CUDA (vd. `cudart64_12.dll` cạnh torch cu130), R4 extension
   CUDA không đọc được phiên bản, R5 kernel không có SASS `sm_12x` hoặc PTX `compute_120`.

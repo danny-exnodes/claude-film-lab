@@ -1,10 +1,13 @@
 """tools/env/glb.py (#101 sa ban): normalized integer COLOR_0 / TEXCOORD_0 (what trimesh and ComfyUI's SaveGLB
-write) read as 0..1, and the float round trip of env's own writer."""
-import json, struct, unittest
+write) read as 0..1, and the round trip of env's own writer; tools/env/env.py refuses outputs that would land on C:
+(#99, pathsafe) before writing anything."""
+import json, os, shutil, struct, tempfile, unittest
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
-from helpers import TmpDirCase, load
+from helpers import TmpDirCase, load, run_main
 
 glb = load("env/glb.py", "film_env_glb_test")
 
@@ -56,6 +59,35 @@ class TestEnvGlb(TmpDirCase, unittest.TestCase):
         (part,) = glb.read(str(out))
         # write_glb goes through meshcheck.write_glb (normalized uint8 colours): back within one step of 1/255
         np.testing.assert_allclose(part["color"][:, :4], col, atol=1 / 255 + 1e-9)
+
+
+class TestEnvOutputs(TmpDirCase, unittest.TestCase):
+    def test_relative_out_outside_the_lab_is_refused(self):
+        env = load("env/env.py", "film_env_cli_test")
+        elsewhere = tempfile.mkdtemp(prefix="film-test-outside-")
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        cwd = os.getcwd()
+        os.chdir(elsewhere)
+        self.addCleanup(os.chdir, cwd)
+        src = tiny_glb(self.tmp / "in.glb", [0, 0, 0, 255] * 3, [0] * 6)
+        with mock.patch.dict(os.environ, {"FILM_OUT_ROOTS": str(self.tmp)}):
+            code, _, err = run_main(env.main, ["mesh", str(src), "--out", "rel_env_v01.glb"])
+            self.assertEqual(code, env.REFUSED, err)
+            self.assertIn("relative path", err)
+            code, _, err = run_main(env.main, ["kit", "index", "kit_rel"])
+            self.assertEqual(code, env.REFUSED, err)
+            self.assertIsNone(env.check_outputs(env.parser().parse_args(
+                ["mesh", str(src), "--out", str(self.tmp / "ok_env_v01.glb")])), "inside a lab root: allowed")
+        self.assertEqual(os.listdir(elsewhere), [], "nothing written")
+
+
+class TestEnvFreesVram(unittest.TestCase):
+    def test_failures_after_keep_models_free_comfy(self):
+        # a failed first qwen-edit of pano (it carries --keep-models) and a fill whose MoGe GLB cannot be read left
+        # ComfyUI's models in VRAM after the GPU lock was released
+        src = (Path(__file__).resolve().parents[1] / "tools" / "env" / "env.py").read_text(encoding="utf-8")
+        self.assertIn('if calls > 1 or "--keep-models" in argv:', src)
+        self.assertIn("if calls:                    # qwen-edit/moge ran with --keep-models", src)
 
 
 if __name__ == "__main__":

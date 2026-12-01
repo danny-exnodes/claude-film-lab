@@ -211,6 +211,19 @@ else
     esac
   done <<< "$gh_out"
 fi
+# Disk space (#129): the system drive keeps >= 40 GB free, the lab's data drive its margin (FILM_STORAGE_MARGIN_GB).
+# Read-only (tools/storage.py doctor: "STATUS<TAB>name<TAB>message"), never FAIL; renders below the limit are refused.
+if [ ! -f "$LAB/tools/storage.py" ]; then na storage "tools/storage.py not in this checkout"
+else
+  st_out=$(timeout 30 python3 "$LAB/tools/storage.py" doctor 2>/dev/null) || st_out=$(printf 'INFO\tstorage\tstorage.py failed or timed out')
+  while IFS=$'\t' read -r st_st st_name st_msg; do
+    case "$st_st" in
+      OK) ok "$st_name" "$st_msg" ;;
+      WARN) warn "$st_name" "$st_msg" ;;
+      INFO) na "$st_name" "$st_msg" ;;
+    esac
+  done <<< "$st_out"
+fi
 if [ $QUICK = 0 ]; then
   # WebGL2 in headless Chromium (software, SwiftShader): the TOON 3D looks render through it
   v=$(cd "$LAB" && timeout 60 node -e "

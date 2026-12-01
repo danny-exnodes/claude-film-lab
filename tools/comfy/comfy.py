@@ -2502,6 +2502,8 @@ def start_guard(host, port):
         refuse(f"server.json names ComfyUI pid {srv.get('pid')} (started {srv.get('started')} by {srv.get('by')}), "
                f"which still runs: it may still be loading or be hung. Not starting another one ({rb})")
     owner, free = gpu_run.status()
+    if free and hasattr(gpu_run, "status2"):          # a light `comfy run` may hold slot 2 alone
+        owner, free = gpu_run.status2()
     if not free and owner and "comfy run" in str(owner.get("label", "")) and not gpu_run.held_by_parent():
         refuse(f"the GPU is held by {gpu_run.describe(owner)}: that job may be waiting for its server to come back. "
                f"Not restarting under it; wait until `python tools/gpu_run.py status` no longer shows it ({rb})")

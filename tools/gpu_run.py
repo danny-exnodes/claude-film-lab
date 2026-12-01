@@ -208,6 +208,16 @@ def light_gate(vram, lock=None):
     return True, f"free VRAM {free:.1f} GB, {temp:.0f} C"
 
 
+def light_beside_slot2(vram, f2):
+    """A light job that just took slot 1: True when slot 2 is free, or when free VRAM and temperature allow running
+    next to the job in slot 2 (gates 2-3; the slot-2 job is light by construction). f2: an open gpu2.lock handle."""
+    if _try_lock(f2):
+        _unlock(f2)
+        return True
+    q = gpu_query()
+    return bool(q) and q[0] >= vram + LIGHT_VRAM_MARGIN and q[2] < LIGHT_TEMP_MAX
+
+
 def queue_dir(lock=None):
     """The ticket folder: queue/ next to the lock file (out/_gpu/queue of the main checkout by default)."""
     return os.path.join(os.path.dirname(lock or lock_path()), "queue")
@@ -544,17 +554,27 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=
     ticket, held, slot = None, [], 0
     try:
         if not _scan_queue(lock) and _try_lock(f1):             # free and nobody waiting: take it at once
-            held.append(f1)
-            slot = 1
-        else:
+            if light and not light_beside_slot2(vram, f2):        # slot 2 busy and no room next to it: queue up
+                _unlock(f1)
+            else:
+                held.append(f1)
+                slot = 1
+        if not slot:
             ticket = Ticket(lock, label, priority, light=bool(light))
             while True:
                 q = _scan_queue(lock, own=ticket.path)
-                place = next((i for i, t in enumerate(q, 1) if t["path"] == ticket.path), 1)
+                place = next((i for i, t in enumerate(q, 1) if t["path"] == ticket.path), 0)
+                if not place:                       # our ticket vanished (queue/ cleared by hand): take a new one
+                    ticket.close()
+                    ticket = Ticket(lock, label, priority, light=bool(light))
+                    continue
                 if place == 1 and _try_lock(f1):
-                    held.append(f1)
-                    slot = 1
-                    break
+                    if light and not light_beside_slot2(vram, f2):    # gates 2-3 next to a busy slot 2
+                        _unlock(f1)
+                    else:
+                        held.append(f1)
+                        slot = 1
+                        break
                 if light and all(t.get("light") for t in q[:place - 1]):     # never jump a waiting heavy job
                     ok, _why = light_gate(vram, lock)
                     if ok and _try_lock(f2):
@@ -590,16 +610,24 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=
                 ticket = None
             if not light:                         # heavy: also wait for a light job in slot 2 to finish
                 told = False
-                while not _try_lock(f2):
-                    other = read_owner(lock, owner2_path(lock))
-                    if not told and not quiet:
-                        told = True
-                        print(f"gpu: waiting for slot 2 to empty (held by: {describe(other)})",
-                              file=sys.stderr, flush=True)
-                    waited = time.monotonic() - t0
-                    if wait is not None and waited >= wait:
-                        raise GpuBusy(waited, other)
-                    time.sleep(POLL)
+                try:
+                    while not _try_lock(f2):
+                        other = read_owner(lock, owner2_path(lock))
+                        if not told:
+                            told = True
+                            if not quiet:
+                                print(f"gpu: waiting for slot 2 to empty (held by: {describe(other)})",
+                                      file=sys.stderr, flush=True)
+                            if on_wait:
+                                with contextlib.suppress(Exception):
+                                    on_wait(other)
+                        waited = time.monotonic() - t0
+                        if wait is not None and waited >= wait:
+                            raise GpuBusy(waited, other)
+                        time.sleep(POLL if wait is None else max(0.0, min(POLL, wait - waited)))
+                except BaseException:             # gave up (GpuBusy, a stop signal): no owner file left behind
+                    _remove_owner(lock)
+                    raise
                 held.append(f2)
         else:
             owner = _write_owner(lock, label, light, vram, eta, path=owner2_path(lock))
@@ -912,11 +940,11 @@ def print_status(as_json=False):
     owner, free = status()
     owner2, free2 = status2()
     q = queue_list()
-    if as_json:
-        print(json.dumps({"holder": None if free else owner, "free": free, "queue": q,
+    if as_json:                         # free only when both slots are (a light job may run alone in slot 2)
+        print(json.dumps({"holder": None if free else owner, "free": free and free2, "queue": q,
                           "slot2": None if free2 else owner2}, ensure_ascii=False))
         return 0
-    print("free" if free else describe(owner))
+    print(describe(owner) if not free else "free" if free2 else "free slot 1 (a light job runs in slot 2)")
     if not free2 and owner2:            # a heavy job holds slot 2 silently (no gpu2.owner)
         print(f"slot 2: {describe(owner2)}")
     if not free and owner and owner.get("eta"):

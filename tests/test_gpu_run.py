@@ -26,7 +26,7 @@ class GpuCase(helpers.TmpDirCase, unittest.TestCase):
         return env
 
     def cli(self, *args, env=None, timeout=60):
-        return subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True, timeout=timeout,
+        return subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                               env=env or self.child_env())
 
     def py(self, code):
@@ -76,7 +76,7 @@ class TestLock(GpuCase):
         job = ("import sys, time; f = open(sys.argv[1], 'a'); f.write(f'start {sys.argv[2]} {time.time()}\\n'); "
                "f.flush(); time.sleep(0.8); f.write(f'end {sys.argv[2]} {time.time()}\\n'); f.close()")
         procs = [subprocess.Popen([sys.executable, CLI, "--label", f"job {n}", "--", sys.executable, "-c", job,
-                                   str(log), str(n)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   str(log), str(n)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                                   env=self.child_env()) for n in (1, 2)]
         outs = [p.communicate(timeout=60) for p in procs]
         self.assertEqual([p.returncode for p in procs], [0, 0], outs)
@@ -112,7 +112,7 @@ class TestLock(GpuCase):
             code = ("import sys; sys.path.insert(0, sys.argv[1]); import gpu_run\n"
                     "try:\n  with gpu_run.gpu_lock('b', wait=0.2): print('got it')\n"
                     "except gpu_run.GpuBusy as e: print('busy', e.holder['label'])")
-            r = subprocess.run([sys.executable, "-c", code, str(helpers.TOOLS)], capture_output=True, text=True,
+            r = subprocess.run([sys.executable, "-c", code, str(helpers.TOOLS)], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                env=env, timeout=60)
         self.assertEqual(r.stdout.strip(), "busy holder", r.stderr)
 
@@ -189,13 +189,13 @@ class TestStop(GpuCase):
                "open(sys.argv[2], 'w').write('up')\n"
                "time.sleep(60)\n")
         first = subprocess.Popen([sys.executable, CLI, "--label", "render", "--", sys.executable, "-c", job,
-                                  str(log), str(ready)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  str(log), str(ready)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                                  env=self.child_env())
         self.addCleanup(lambda: (first.poll() is None and first.kill(), first.wait()))
         self.wait_for(ready)
         nxt = subprocess.Popen([sys.executable, CLI, "--label", "next", "--", *self.py(
             f"import time; open({str(log)!r}, 'a').write(f'next-start {{time.time()}}\\n')")],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.child_env())
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=self.child_env())
         self.addCleanup(lambda: (nxt.poll() is None and nxt.kill(), nxt.wait()))
         time.sleep(0.5)                                         # the next job is waiting for the GPU
         first.send_signal(signal.SIGTERM)
@@ -211,7 +211,7 @@ class TestStop(GpuCase):
     @unittest.skipUnless(os.name == "posix", "SIGTERM can be ignored on POSIX only")
     def test_stop_child_kills_a_command_that_ignores_terminate(self):
         p = subprocess.Popen(self.py("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                                     "print('up', flush=True); time.sleep(60)"), stdout=subprocess.PIPE, text=True)
+                                     "print('up', flush=True); time.sleep(60)"), stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait(), p.stdout.close()))
         self.assertEqual(p.stdout.readline().strip(), "up")
         t0 = time.monotonic()
@@ -225,7 +225,7 @@ class TestStop(GpuCase):
         ready = self.tmp / "ready"
         job = f"import time; open({str(ready)!r}, 'w').write('up'); time.sleep(60)"
         p = subprocess.Popen([sys.executable, CLI, "--label", "render", "--", *self.py(job)],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.child_env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=self.child_env(),
                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
         self.wait_for(ready)
@@ -255,7 +255,7 @@ class QueueCase(GpuCase):
     def waiter(self, n, log, *opts, env=None):
         job = ("import sys, time; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n'); time.sleep(0.2)")
         p = subprocess.Popen([sys.executable, CLI, "--label", f"w{n}", *opts, "--", sys.executable, "-c", job,
-                              str(log), str(n)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              str(log), str(n)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                              env=env or self.child_env())
         self.addCleanup(lambda: (p.poll() is None and p.kill(), p.communicate()))
         return p
@@ -557,6 +557,42 @@ class TestLightQueue(QueueCase):
                 self.assertIn("slot 2", out[1])
 
 
+class TestSlot2Only(GpuCase):
+    """Review fixes (2026-12-01): slot 2 busy while slot 1 is free."""
+
+    def hold_slot2(self):
+        f2 = gr._open(gr.lock2_path())
+        self.assertTrue(gr._try_lock(f2))
+        gr._write_owner(gr.lock_path(), "clip b", True, 6.0, path=gr.owner2_path())
+        self.addCleanup(lambda: (gr._remove_owner(None, gr.owner2_path()), gr._unlock(f2), f2.close()))
+
+    def test_light_checks_room_before_taking_slot1_next_to_slot2(self):
+        self.hold_slot2()
+        r = self.cli("--light", "--vram", "6", "--wait", "1", "--", *self.py("print('ran')"),
+                     env=self.child_env(FILM_GPU_FAKE_SMI="7000,16303,40"))
+        self.assertEqual(r.returncode, gr.BUSY_EXIT, r.stdout + r.stderr)          # 6.8 GB free < 6 + 3
+        r = self.cli("--light", "--vram", "4", "--wait", "5", "--", *self.py("print('ran')"),
+                     env=self.child_env(FILM_GPU_FAKE_SMI="12000,16303,40"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_heavy_giving_up_on_slot2_leaves_no_owner(self):
+        self.hold_slot2()
+        with self.assertRaises(gr.GpuBusy):
+            with gr.gpu_lock("heavy", wait=0.3, quiet=True):
+                pass
+        self.assertIsNone(gr.read_owner())
+        self.assertTrue(gr.status()[1], "slot 1 is free again")
+
+    def test_status_is_not_free_while_slot2_runs(self):
+        self.hold_slot2()
+        data = json.loads(self.cli("status", "--json").stdout)
+        self.assertFalse(data["free"])
+        self.assertEqual(data["slot2"]["label"], "clip b")
+        out = self.cli("status").stdout.splitlines()
+        self.assertEqual(out[0], "free slot 1 (a light job runs in slot 2)")
+        self.assertTrue(out[1].startswith("slot 2: clip b"))
+
+
 class TestLightSlot(GpuCase):
     """Second slot for light jobs (2026-11-30): gated by holder kind, free VRAM, temperature and declared size."""
 
@@ -598,7 +634,7 @@ class TestLightSlot(GpuCase):
                 env = self.child_env(FILM_GPU_FAKE_SMI="12000,16303,40")
                 code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_run\n"
                         "with gpu_run.gpu_lock('clip b', light=True, vram=4) as o: print('slot', o.get('slot')); time.sleep(3)")
-                p = subprocess.Popen([sys.executable, "-c", code, str(helpers.TOOLS)], stdout=subprocess.PIPE, text=True, env=env)
+                p = subprocess.Popen([sys.executable, "-c", code, str(helpers.TOOLS)], stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
                 time.sleep(1.5)
             # slot 1 is free now but slot 2 is busy: a heavy job must wait for it
             r = self.cli("--wait", "0.8", "--", *self.py("print('heavy ran')"), env=self.child_env())

@@ -1,0 +1,147 @@
+{
+  "id": "pixal3d",
+  "title": "Pixal3D image-to-3D (pixel-aligned TRELLIS.2): a GLB with PBR texture from a subject on white; --views adds left/back/right views (pixal3d-mv)",
+  "source": "https://github.com/Comfy-Org/workflow_templates (MIT, Copyright (c) 2023-present Comfy Org; THIRD_PARTY.md): template 3d_pixal3d_trellis2_image_to_model.json (its Pixal3D branch; no BiRefNet: the alpha comes from the white background locally; no remesh/AO/normal bake, as trellis2), flattened to API format; node classes, input names and wiring from the template and ComfyUI 0.43.1 core node sources (comfy_extras/nodes_trellis2.py), values ours",
+  "verified": false,
+  "kind": "mesh",
+  "module": "pixal3d",
+  "model_set": "pixal3d",
+  "ledger_model": "comfy:pixal3d",
+  "licence": "Pixal3D (TencentARC): MIT (code and weights); DINOv3 ViT-L/16: Meta DINOv3 licence; NAF upsampler (valeoai): Apache-2.0; MoGe-3 (FOV): MIT code, weights per the Comfy-Org/MoGe card",
+  "input": {
+    "size": 1024,
+    "white": 235,
+    "border": 0.02,
+    "border_white": 0.98
+  },
+  "defaults": {
+    "steps": 20,
+    "cfg": 7.5,
+    "voxel_res": 1536,
+    "faces": 200000,
+    "texture_size": 2048
+  },
+  "voxel_res": [
+    1024,
+    1536
+  ],
+  "texture_size": [
+    1024,
+    2048,
+    4096
+  ],
+  "estimate": {
+    "seconds": 300,
+    "note": "Pixal3D int8 on the owner's 16 GB card: first measured 2026-12-01 (see docs/MODELS.md); the first run also loads ~8.9 GB of weights"
+  },
+  "progress_node": "18",
+  "params": {
+    "image": [
+      [
+        "1",
+        "image"
+      ]
+    ],
+    "seed": [
+      [
+        "15",
+        "seed"
+      ],
+      [
+        "18",
+        "seed"
+      ],
+      [
+        "20",
+        "seed"
+      ],
+      [
+        "23",
+        "seed"
+      ]
+    ],
+    "steps": [
+      [
+        "18",
+        "steps"
+      ]
+    ],
+    "cfg": [
+      [
+        "15",
+        "cfg"
+      ],
+      [
+        "18",
+        "cfg"
+      ],
+      [
+        "20",
+        "cfg"
+      ]
+    ],
+    "voxel_res": [
+      [
+        "19",
+        "target_resolution"
+      ]
+    ],
+    "faces": [
+      [
+        "25",
+        "target_face_count"
+      ]
+    ],
+    "texture_size": [
+      [
+        "27",
+        "resolution"
+      ],
+      [
+        "28",
+        "texture_size"
+      ]
+    ],
+    "prefix": [
+      [
+        "30",
+        "filename_prefix"
+      ]
+    ],
+    "fov": [
+      [
+        "5",
+        "camera_angle_x"
+      ]
+    ]
+  },
+  "output": {
+    "node": "30",
+    "type": "mesh",
+    "ext": ".glb"
+  },
+  "multiview": "pixal3d-mv",
+  "fov": {
+    "default": "moge",
+    "min": 1.0,
+    "max": 170.0
+  },
+  "pad": 1.1,
+  "optional": {
+    "moge": {
+      "remove": [
+        "31",
+        "32",
+        "33",
+        "34"
+      ],
+      "drop": [
+        [
+          "5",
+          "camera_angle_x"
+        ]
+      ]
+    }
+  },
+  "fov_node": "34"
+}

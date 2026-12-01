@@ -6,6 +6,12 @@ only (Windows, RTX); each model runs in its own venv from its own checkout (tool
   python tools/geo3d/geo3d.py env [--model parts|unirig|omni|all] [--probe]
         paths found (checkout, venv python, weights of geo3d.lock.json: present / size); --probe runs
         runners/probe.py in the venv (torch, CUDA, GPU, extensions; it creates a CUDA context: GPU lock)
+  python tools/geo3d/geo3d.py models [--migrate [--yes]] [--from DIR] [--to DIR]
+        the weights folder in use and the lock files present; --migrate prints the plan that moves the old store
+        %LOCALAPPDATA%/film-lab-models into the shared Comfy models folder (<FILM_COMFY_MODELS or
+        %LOCALAPPDATA%/Comfy-Desktop/ComfyUI-Shared/models>/geo3d, #143, spec V2-B1 5.1): same drive only, one rename
+        per <org>__<repo> folder, nothing copied, nothing deleted; --yes (after the owner approved the plan) renames,
+        then checks every moved folder (files, bytes) and the lock sizes (sha256 where pinned)
   python tools/geo3d/geo3d.py parts segment <mesh.glb> --out <dir> (--ledger L | --no-ledger) [--point-num 100000]
                               [--prompt-num 400] [--threshold 0.95] [--seed 42] [--device cuda|cpu]
         P3-SAM -> <stem>_parts_all.glb (face colours), parts/<stem>_pNN_<name>.glb, parts.json, aabb.npy, face_ids.npy
@@ -26,9 +32,10 @@ Every model run also takes --dry-run (print the plan, run nothing), --timeout S 
 Safety (issues #98, #102: P3-SAM with spconv-cu126 crashed the RTX 5070 Ti (sm_120) twice): before every GPU run
 tools/cuda_check.py (infra) checks the venv: `cuda_check.require(python, exts=..., smoke=True)` refuses (exit 2) an
 architecture mismatch, two CUDA runtimes in one process, or an environment whose smoke test has not passed; the smoke
-test itself is `--smoke-only --watched` (cuda_check.smoke: the model's runner on a tiny mesh, first run with someone
-watching the machine, never with FILM_AGENT, never with Blender running). No tools/cuda_check.py = every GPU run
-refused. --device cpu (P3-SAM only) skips the CUDA checks and the GPU lock.
+test itself is `--smoke-only --watched` (cuda_check.smoke: runners/smoke.py in the model's venv with the child env
+below, first run with someone watching the machine, never with FILM_AGENT, never with Blender running). The check
+reads every compiled file of the venv, the model's checkout and the shims (#152). No tools/cuda_check.py = every GPU
+run refused. --device cpu (P3-SAM only) skips the CUDA checks and the GPU lock.
 Child env: PYTHONIOENCODING=utf-8 (auto_mask.py prints Chinese: cp1252 crashed), HF_HUB_OFFLINE=1, HF_HOME, TORCH_HOME,
 NUMBA_CACHE_DIR, TMP/TEMP under FILM_GEO3D_CACHE (refused on C:), the lab's pure-torch shims first on PYTHONPATH.
 Outputs never go to C: (except under the weights folder) and never overwrite: --out must be a new or empty folder
@@ -38,8 +45,10 @@ Ledger: a pending row before the child starts and a final row after (tools/ark.p
 local:p3sam | local:xpart | local:unirig | local:omni, usage gpu_s=<wall>, note req=<hex>; seed=<n>; cost 0, no cap.
 Env: FILM_GEO3D_SRC (checkouts, default <main checkout>/../.ai3d/src), FILM_GEO3D_VENVS (default <main
 checkout>/../.venvs: hy3dpart, unirig, omni), FILM_GEO3D_PYTHON_PARTS|_UNIRIG|_OMNI, FILM_GEO3D_MODELS (weights,
-default %LOCALAPPDATA%/film-lab-models), FILM_GEO3D_CACHE (default <main checkout>/../.cache), FILM_GEO3D_SHIMS
-(default tools/geo3d/shims), FILM_LEDGER, FILM_AGENT, FILM_REVIEW_BUILD.
+default <FILM_COMFY_MODELS or %LOCALAPPDATA%/Comfy-Desktop/ComfyUI-Shared/models>/geo3d; the old store
+%LOCALAPPDATA%/film-lab-models is still read, with a warning, while the new folder does not exist), FILM_GEO3D_CACHE
+(default <main checkout>/../.cache), FILM_GEO3D_SHIMS (default tools/geo3d/shims), FILM_LEDGER, FILM_AGENT,
+FILM_REVIEW_BUILD.
 Exit codes: 0 ok · 2 refused locally, nothing ran, no ledger row · 1 the model ran and failed (see its ledger row).
 """
 import argparse
@@ -124,13 +133,57 @@ def lab_parent():
     return os.path.dirname(gpu().main_checkout())
 
 
-def models_root(env=None):
+def comfy_models_dir(env=None):
+    """The shared Comfy models folder, as tools/comfy/comfy.py models_dir() finds it: FILM_COMFY_MODELS, else
+    %LOCALAPPDATA%/Comfy-Desktop/ComfyUI-Shared/models (not imported: tools/comfy is not ours to load here)."""
+    env = os.environ if env is None else env
+    v = (env.get("FILM_COMFY_MODELS") or "").strip()
+    if v:
+        return os.path.abspath(v)
+    la = (env.get("LOCALAPPDATA") or "").strip()
+    return os.path.join(la, "Comfy-Desktop", "ComfyUI-Shared", "models") if la else None
+
+
+def new_models_root(env=None):
+    """Where the geo3d weights belong (#143, spec V2-B1 5.1): <shared Comfy models>/geo3d."""
+    root = comfy_models_dir(env)
+    return os.path.join(root, "geo3d") if root else None
+
+
+def old_models_root(env=None):
+    """The store used before #143: %LOCALAPPDATA%/film-lab-models (read while it is not migrated)."""
+    env = os.environ if env is None else env
+    la = (env.get("LOCALAPPDATA") or "").strip()
+    return os.path.join(la, "film-lab-models") if la else None
+
+
+_WARNED = set()
+
+
+def _has_models(path):
+    try:
+        return any(os.path.isdir(os.path.join(path, n)) for n in os.listdir(path))
+    except OSError:
+        return False
+
+
+def models_root(env=None, warn=True):
+    """The weights folder: FILM_GEO3D_MODELS, else <shared Comfy models>/geo3d; while that holds no model folder and
+    the old store %LOCALAPPDATA%/film-lab-models does, the old store (with a warning: run models --migrate)."""
     env = os.environ if env is None else env
     v = (env.get("FILM_GEO3D_MODELS") or "").strip()
     if v:
         return os.path.abspath(v)
-    la = (env.get("LOCALAPPDATA") or "").strip()
-    return os.path.join(la, "film-lab-models") if la else None
+    new, old = new_models_root(env), old_models_root(env)
+    if new and _has_models(new):
+        return new
+    if old and _has_models(old):
+        if warn and old not in _WARNED:
+            _WARNED.add(old)
+            print(f"geo3d: WARNING: weights read from the old store {old}; their place is {new} (#143): "
+                  "python tools/geo3d/geo3d.py models --migrate (plan), then --yes after approval", file=sys.stderr)
+        return old
+    return new
 
 
 def venv_python(venv):
@@ -299,22 +352,41 @@ def child_env(r, device):
     return env
 
 
-def run_child(cmd, env, cwd, timeout):
-    """-> (return code, seconds); kills the child on timeout (Failed) and on Ctrl+C/SIGTERM (re-raised)."""
-    t0 = time.monotonic()
+def kill_tree(proc):
+    """Kill a child and every process it started (#152: a grandchild must not keep the GPU after the lock is released):
+    taskkill /T on Windows, the child's own process group elsewhere."""
+    if proc.poll() is None:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            import signal
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
     try:
-        proc = subprocess.Popen(cmd, env=env, cwd=cwd)
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def run_child(cmd, env, cwd, timeout):
+    """-> (return code, seconds); kills the child and its children on timeout (Failed) and on Ctrl+C/SIGTERM
+    (re-raised)."""
+    t0 = time.monotonic()
+    kw = {"creationflags": 0x00000200} if os.name == "nt" else {"start_new_session": True}
+    try:
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd, **kw)
     except OSError as e:
         raise Failed(f"cannot start {cmd[0]}: {e}")
     try:
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        raise Failed(f"timeout after {timeout:g} s (killed)")
+        kill_tree(proc)
+        raise Failed(f"timeout after {timeout:g} s (killed with its children)")
     except BaseException:
-        proc.kill()
-        proc.wait()
+        kill_tree(proc)
         raise
     return rc, time.monotonic() - t0
 
@@ -467,15 +539,25 @@ def run_job(a, key):
         if cc is None:
             raise Refused("tools/cuda_check.py missing: GPU runs of model envs outside ComfyUI are refused without "
                           "the CUDA architecture check (#102)")
+        scan = (r["src"], r["shims"])
         if a.smoke_only:
+            smoke_out = os.path.join(r["cache"], "smoke", model)
+            for sub in ("hf", "torch", "numba", "tmp"):
+                os.makedirs(os.path.join(r["cache"], sub), exist_ok=True)
+            os.makedirs(smoke_out, exist_ok=True)
             try:
-                rep = cc.smoke(r["python"], label, cmd=smoke_cmd, timeout=a.smoke_timeout, watched=a.watched)
+                rep = cc.smoke(r["python"], label, cmd=smoke_cmd, timeout=a.smoke_timeout, watched=a.watched,
+                               scan=scan, env=child_env(r, "cuda"), cwd=smoke_out)
             except cc.Refused as e:
                 raise Refused(str(e))
-            print(f"geo3d: smoke test of the {model} env passed ({getattr(rep, 'summary', rep)})")
+            sm = getattr(rep, "smoke", None) or {}
+            if sm.get("status") != "ok":
+                raise Failed(f"smoke test of the {model} env: {sm.get('status')} (exit {sm.get('rc')}) after "
+                             f"{sm.get('seconds')} s; see its output above")
+            print(f"geo3d: smoke test of the {model} env passed in {sm.get('seconds')} s")
             return 0
         try:
-            cc.require(r["python"], exts=MODELS[model]["exts"], smoke=True)
+            cc.require(r["python"], exts=MODELS[model]["exts"], smoke=True, scan=scan)
         except cc.Refused as e:
             raise Refused(str(e))
     elif a.smoke_only:
@@ -608,6 +690,143 @@ def cmd_env(a):
     return FAILED if bad else 0
 
 
+# ------------------------------------------------------------------ models (#143)
+def tree_size(path):
+    """(files, bytes) under path (a file counts as one)."""
+    if os.path.isfile(path):
+        return 1, os.path.getsize(path)
+    n = b = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                b += os.path.getsize(os.path.join(root, f))
+                n += 1
+            except OSError:
+                pass
+    return n, b
+
+
+def _existing(path):
+    while path and not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return path
+
+
+def same_volume(a, b):
+    """True when a and b (or their nearest existing parents) are on one volume: a rename, never a copy."""
+    try:
+        return os.stat(_existing(a)).st_dev == os.stat(_existing(b)).st_dev
+    except OSError:
+        return False
+
+
+def gb(n):
+    return f"{n / 1e9:.2f} GB"
+
+
+def migrate_plan(src, dst):
+    """-> {"src", "dst", "moves": [{name, from, to, files, bytes, state}], "problems": [...]} (reads only).
+    state: move | conflict (the target exists: left alone) ."""
+    plan = {"src": src, "dst": dst, "moves": [], "problems": []}
+    if not src or not os.path.isdir(src):
+        plan["problems"].append(f"old store {src} not found: nothing to move")
+        return plan
+    if not dst:
+        plan["problems"].append("no target (LOCALAPPDATA / FILM_COMFY_MODELS unset)")
+        return plan
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+        plan["problems"].append(f"the old store and the target are the same folder ({src})")
+        return plan
+    if not same_volume(src, dst):
+        plan["problems"].append(f"{src} and {dst} are on different drives: refused (a move there is a copy; the rule is "
+                                "rename on the same drive, #143)")
+    for name in sorted(os.listdir(src)):
+        p = os.path.join(src, name)
+        if not os.path.isdir(p):
+            continue
+        files, size = tree_size(p)
+        target = os.path.join(dst, name)
+        plan["moves"].append({"name": name, "from": p, "to": target, "files": files, "bytes": size,
+                              "state": "conflict" if os.path.exists(target) else "move"})
+    if not plan["moves"]:
+        plan["problems"].append(f"no model folder in {src}")
+    return plan
+
+
+def verify_moved(moves, lock=None):
+    """After the renames: each target has the same files and bytes, and every lock file under it has its size (and
+    sha256 where the lock pins one). -> list of problems."""
+    lock = lock or load_lock()
+    bad = []
+    for m in moves:
+        files, size = tree_size(m["to"]) if os.path.isdir(m["to"]) else (0, 0)
+        if (files, size) != (m["files"], m["bytes"]):
+            bad.append(f"{m['to']}: {files} files / {size} bytes after the move, {m['files']} / {m['bytes']} before")
+        for e in lock["models"]:
+            if e["dir"] != m["name"]:
+                continue
+            p = weight_path(os.path.dirname(m["to"]), e)
+            if not os.path.isfile(p):
+                continue                    # not downloaded: the plan never had it
+            if e.get("size") is not None and os.path.getsize(p) != e["size"]:
+                bad.append(f"{p}: size {os.path.getsize(p)} != lock {e['size']}")
+            elif e.get("sha256") and sha256(p) != e["sha256"]:
+                bad.append(f"{p}: sha256 differs from the lock")
+    return bad
+
+
+def cmd_models(a):
+    new = os.path.abspath(a.to) if a.to else new_models_root()
+    old = os.path.abspath(a.src_from) if a.src_from else old_models_root()
+    if not a.migrate:
+        root = models_root()
+        print(f"weights folder in use: {root}" + (" (FILM_GEO3D_MODELS)" if os.environ.get("FILM_GEO3D_MODELS") else ""))
+        print(f"  place since #143: {new}" + ("" if root == new else "  <- not yet: models --migrate"))
+        for model in MODELS:
+            rows = weight_rows(model, root)
+            print(f"  {model}: {sum(1 for x in rows if x[3])}/{len(rows)} lock files ok")
+        return 0
+    plan = migrate_plan(old, new)
+    print(f"geo3d models --migrate: {old}  ->  {new}")
+    for m in plan["moves"]:
+        verb = "rename" if m["state"] == "move" else "SKIP (target exists)"
+        print(f"  {verb:22} {m['name']:28} {m['files']:6} files {gb(m['bytes']):>10}   {m['from']} -> {m['to']}")
+    todo = [m for m in plan["moves"] if m["state"] == "move"]
+    print(f"total: {len(todo)} folder(s), {gb(sum(m['bytes'] for m in todo))} renamed on the same drive; nothing "
+          f"copied, nothing deleted (the empty {old} stays)")
+    for p in plan["problems"]:
+        print(f"REFUSED: {p}")
+    if plan["problems"]:
+        return REFUSED
+    if not a.yes:
+        print("plan only: run again with --yes after the owner approved it")
+        return 0
+    if (os.environ.get("FILM_AGENT") or "").strip():
+        print(f"REFUSED: --yes moves the owner's models: main session only (FILM_AGENT={os.environ['FILM_AGENT']})")
+        return REFUSED
+    os.makedirs(new, exist_ok=True)
+    done = []
+    for m in todo:
+        try:
+            os.rename(m["from"], m["to"])
+        except OSError as e:
+            print(f"geo3d: rename {m['from']} failed ({e}); stopped (moved so far: {[d['name'] for d in done]})",
+                  file=sys.stderr)
+            return FAILED
+        done.append(m)
+        print(f"  moved {m['name']}")
+    bad = verify_moved(done)
+    for b in bad:
+        print(f"CHECK FAILED: {b}")
+    if bad:
+        return FAILED
+    print(f"checked: {len(done)} folder(s), files and bytes unchanged; lock sizes ok. Weights now in {new}")
+    return 0
+
+
 # ------------------------------------------------------------------ CLI
 def common_run(q, timeout=1800):
     q.add_argument("--out", required=True)
@@ -631,6 +850,11 @@ def parser():
     q = sp.add_parser("env", help="paths, venvs, weights; --probe: torch/CUDA facts in each venv (GPU lock)")
     q.add_argument("--model", choices=list(MODELS) + ["all"], default="all")
     q.add_argument("--probe", action="store_true", help="run runners/probe.py in the venv (creates a CUDA context)")
+    q = sp.add_parser("models", help="the weights folder; --migrate: move the old store into the shared Comfy models")
+    q.add_argument("--migrate", action="store_true", help="print the plan (same-drive renames); --yes to do it")
+    q.add_argument("--yes", action="store_true", help="with --migrate: rename (after the owner approved the plan)")
+    q.add_argument("--from", dest="src_from", default=None, help="the old store (default %%LOCALAPPDATA%%/film-lab-models)")
+    q.add_argument("--to", default=None, help="the target (default <shared Comfy models>/geo3d)")
     parts = sp.add_parser("parts", help="Hunyuan3D-Part: P3-SAM segment, X-Part complete")
     psp = parts.add_subparsers(dest="action", required=True)
     q = psp.add_parser("segment", help="P3-SAM: split a one-piece mesh into parts")
@@ -683,6 +907,8 @@ def main(argv=None):
     try:
         if a.cmd == "env":
             return cmd_env(a)
+        if a.cmd == "models":
+            return cmd_models(a)
         return run_job(a, (a.cmd, a.action))
     except Refused as e:
         print(f"geo3d: refused: {e}", file=sys.stderr)

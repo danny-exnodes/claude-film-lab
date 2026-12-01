@@ -12,6 +12,7 @@ Qwen-Image-Edit 2511 (`qwen-edit`, mục "Sửa ảnh") và **phôi 3D** của s
 | `comfy.py` | CLI (chỉ thư viện chuẩn; Pillow để cắt khung hình): `ping`, `start`, `install`, `models`, `workflows`, `run`, `interrupt` |
 | `hybrid.py` | chuỗi shot lai: khung khoá Blender → Qwen-Image-Edit → kiểm bằng mắt → H3 nối khung → ghép (mục "Chuỗi shot lai"); concept: `tools/concept.py` |
 | `mesh3d.py` | `run` của workflow ảnh → 3D (`hunyuan3d`): kiểm nền, vuông hoá ảnh vào, tải GLB (Pillow + numpy) |
+| `pixal3d.py` | `run pixal3d` / `pixal3d-mv`: một ảnh (FOV từ MoGe-3) hoặc mặt trước + 1–3 góc dựng cùng tỉ lệ (mục "Phôi Pixal3D") |
 | `comfy.lock.json` | ComfyUI portable ghim phiên bản (tuỳ chọn) + tên, thư mục, kích thước các file model theo bộ (`minimax-h3`, `qwen-image`, `qwen-image-edit-2511`, `hunyuan3d-2.1`; sha256 chưa ghim: `null`), nguồn Hugging Face (`hf`) và giấy phép của bộ (`sets`) |
 | `workflows/<id>.json` | graph ComfyUI dạng **API** (không subgraph, không node bị bypass), giá trị mặc định do lab đặt |
 | `workflows/<id>.meta.json` | bản đồ tham số (node → input), luật khung hình/kích thước, phần tuỳ chọn, ref và guide |
@@ -54,6 +55,7 @@ model chung của Desktop. `--offline` chặn các
 | `qwen-t2i` | `comfy:qwen-image` (kind `image`) | chỉ chữ: `--prompt`/`--prompt-file` (file chữ UTF-8), `--negative`, `--size WxH` | `qwen_image_2512_fp8_e4m3fn` (mục "Tạo ảnh concept") |
 | `qwen-edit` | `comfy:qwen-edit` (kind `image`) | `--image` ảnh cần sửa, tuỳ chọn `--ref` (tối đa 2), `--prompt`, `--lightning 4` hoặc `8`, `--denoise`, `--size WxH` | `qwen_image_edit_2511_fp8mixed` (mục "Sửa ảnh") |
 | `hunyuan3d` | `comfy:hunyuan3d` (kind `image`) | `--image` concept nền trắng, `--octree 256\|512`, `--steps`, `--cfg`, `--seed`, `--allow-bg` | `hunyuan_3d_v2.1` (mục "Tạo phôi 3D") |
+| `pixal3d` / `pixal3d-mv` | `comfy:pixal3d` / `comfy:pixal3d-mv` (kind `image`) | `--image` (mặt trước) nền trắng, tuỳ chọn `--views TRÁI,SAU,PHẢI`, `--fov`, `--steps`, `--cfg`, `--seed`, `--voxel-res`, `--faces`, `--texture-size`, `--allow-bg` | `pixal3d_int8_convrot` / `pixal3d_multiview_int8_convrot` + `dino_v3_L_naf_fp32` (mục "Phôi Pixal3D") |
 
 Cả hai dùng chung text encoder `qwen3vl_32b_minimax_h3_nvfp4_awq` (`CLIPLoader` type `minimax`), VAE hình
 `minimax_h3_video_vae_int8_convrot`, VAE tiếng `minimax_h3_audio_vae_fp32`; đầu ra mp4 H.264 có tiếng
@@ -215,7 +217,8 @@ python tools/comfy/comfy.py models --fetch qwen-image-edit-2511 --yes   # sau kh
   khoảng trắng/xuống dòng (có cảnh báo).
 - Bộ có nguồn HF: `qwen-image-edit-2511` (Comfy-Org/Qwen-Image-Edit_ComfyUI + lightx2v/Qwen-Image-Edit-2511-Lightning;
   cần bộ `qwen-image`), `hunyuan3d-2.1` (Comfy-Org/hunyuan3D_2.1_repackaged; giấy phép Tencent Hunyuan Community, không
-  áp dụng EU/UK/Hàn Quốc). Repo/đường dẫn theo tài liệu ComfyUI, chưa kiểm với HF: sai thì `--fetch --yes` dừng ở bước
+  áp dụng EU/UK/Hàn Quốc), `pixal3d` + `pixal3d-mv` (Comfy-Org/Pixal3D, MIT; sha256 ghim = LFS oid; cần bộ `trellis2` cho
+  hai VAE và `geometry` cho MoGe-3). Repo/đường dẫn theo tài liệu ComfyUI, chưa kiểm với HF: sai thì `--fetch --yes` dừng ở bước
   đọc danh sách. `minimax-h3`, `qwen-image` chưa có nguồn trong lock (`--fetch` từ chối).
 
 ## Tạo phôi 3D (`hunyuan3d`)
@@ -254,6 +257,37 @@ python tools/comfy/comfy.py run hunyuan3d --image <concept_trang>.png --seed 7 -
   `docs/MODELS.md`).
 - Graph chưa xác nhận với `/object_info` của server thật (`"verified": false`); script thử của chủ lab chạy được với cùng
   node, cùng giá trị.
+
+## Phôi Pixal3D (`pixal3d`, `pixal3d-mv`)
+
+Pixal3D (TencentARC, MIT, bản int8 của Comfy-Org) là TRELLIS.2 với điều kiện **bám điểm ảnh**: đặc trưng DINOv3 (tăng phân
+giải bằng NAF) được chiếu ngược vào lưới voxel qua một camera, nên mesh bám ảnh vào sát hơn TRELLIS.2. Graph = graph
+`trellis2` (cấu trúc → hình → nâng phân giải → texture, decimate, làm mượt, unwrap, bake PBR) với `Pixal3DConditioning`
+và trọng số Pixal3D; dùng chung hai VAE của TRELLIS.2. Chỉ node lõi (kiểm `python_module` trên `/object_info`).
+
+```bash
+python tools/comfy/comfy.py run pixal3d --image <truoc_trang>.png --seed 7 \
+    --out out/<project>/characters/<c>/<c>_raw_v01.glb --ledger out/<project>/<id>/ledger.csv
+python tools/comfy/comfy.py run pixal3d --image <truoc>.png --views <trai>.png,<sau>.png,<phai>.png --seed 7 \
+    --out out/<project>/characters/<c>/<c>_raw_v02.glb --ledger out/<project>/<id>/ledger.csv
+```
+
+- **Một ảnh**: kiểm nền trắng, cắt, alpha từ nền trắng như `trellis2`; `ImageCropToMask` đệm ×1,1 (vật chiếm 1/1,1 khung,
+  rig của model). FOV ngang của camera do MoGe-3 ước trên ảnh đã cắt (`MoGeGeometryToFOV`, cách của template chính
+  thức; ghi vào sidecar) hoặc `--fov ĐỘ` (render biết ống kính: không nạp MoGe).
+- **Nhiều góc** (`--views`, hoặc `run pixal3d-mv`): `--image` là mặt **trước**, `--views` là các góc **trái, sau, phải**
+  theo thứ tự (ô trống hoặc `_` bỏ một góc: `--views ,sau.png`; ít nhất một), cách nhau 90°, cùng độ cao, nền trắng.
+  Các góc được dựng **cùng một tỉ lệ** tại chỗ (cạnh = 1,1 × kích thước vật lớn nhất của mọi góc, mỗi góc canh giữa vật
+  của nó; template chính thức cắt từng góc riêng nên thân dài bị co khác nhau giữa góc trước và góc bên), ghép lên nền
+  đen, 1024 px, rồi `Pixal3DMultiViewConditioning` với `--fov` (mặc định 20°: render rig gần trực giao, đa số model sinh
+  nhiều góc). Góc "trái" = camera ở bên trái của vật (vật nhìn về phía camera trước).
+- Tham số khác như `trellis2`: `--steps 20`, `--cfg 7.5`, `--voxel-res 1024|1536`, `--faces 200000`, `--texture-size
+  1024|2048|4096`, `--allow-bg`. Không remesh, không bake AO/normal (như `trellis2`); mesh ra **không kín**: qua
+  `python tools/blender/blender.py mesh-prep` trước khi điêu khắc/rig.
+- Đầu ra: `<out>.glb` + `<out>.glb.json` (seed, tham số, `fov` {source, deg}, ảnh vào và các góc: sha256, khung bao, kiểm
+  nền; số đỉnh/tam giác, texture, graph, giây GPU). Ledger `kind image`, `model comfy:pixal3d` hoặc `comfy:pixal3d-mv`,
+  ghi chú `seed; steps; voxel; faces; texture; fov=moge|<độ>[; views=front+left+...]`, chi phí 0.
+- Số đo trên máy chủ lab (RTX 5070 Ti 16 GB, 2026-12-01) và khuyến nghị: `docs/MODELS.md`.
 
 ## Mã thoát và ledger
 
@@ -320,7 +354,10 @@ khung khoá. Bảng chọn denoise và ref: `local-video.md` §8.
 `FILM_COMFY_URL` (mặc định `http://127.0.0.1:8188`) · `FILM_COMFY_HOME` · `FILM_COMFY_MODELS` · `FILM_COMFY_PYTHON`
 (python cho `start`) · `FILM_COMFY_MODEL_PATHS` (yaml extra_model_paths cho `start`; mặc định yaml instance mới nhất trong
 `%APPDATA%\Comfy Desktop\instance-model-paths\`) · `FILM_LEDGER` · `FILM_AGENT` · `FILM_HF_URL` (chỉ `models --fetch`:
-gốc Hugging Face, mặc định `https://huggingface.co`; test trỏ vào server giả). Không cần và không đọc khoá nào; comfy.py
+gốc Hugging Face, mặc định `https://huggingface.co`; test trỏ vào server giả) · `FILM_LAB_TOOLS` (thư mục công cụ CLI
+của lab, mặc định `lab-tools` cạnh thư mục model dùng chung: `%LOCALAPPDATA%\Comfy-Desktop\ComfyUI-Shared\lab-tools`;
+khoá `tools` của `comfy.lock.json` ghi tên, phiên bản, URL, sha256, giấy phép, `exe`; `models --inventory` liệt kê,
+`comfy.py` không bao giờ tải công cụ). Không cần và không đọc khoá nào; comfy.py
 chỉ liên lạc `FILM_COMFY_URL` (trừ `install --portable` và `models --fetch --yes`), không qua proxy.
 
 ## Kiểm thử
@@ -332,6 +369,7 @@ khung/kích thước, cắt ảnh, dry-run, đường thành công (file + sidec
 `interrupted`, `models --verify`, `install --dry-run`, `start`; `tests/test_comfy_ark.py` kiểm luật chi phí 0 và khoá
 ledger khi không có `fcntl` (Windows); `tests/test_comfy_edit.py` kiểm `qwen-edit` (allow list, nối graph theo
 image/ref/lightning/denoise/size, từ chối `--negative` ở cfg 1, không ghi đè, ledger, module node trên server);
-`tests/test_comfy_models.py` kiểm `--inventory`/`--suggest-clean` và `--fetch` với một server Hugging Face giả (kế hoạch
+`tests/test_comfy_pixal3d.py` kiểm `pixal3d`/`pixal3d-mv` (graph, MoGe ↔ `--fov`, `--views`, khung cùng tỉ lệ, sidecar,
+ledger) và schema khoá `tools`; `tests/test_comfy_models.py` kiểm `--inventory`/`--suggest-clean` và `--fetch` với một server Hugging Face giả (kế hoạch
 không liên lạc gì, tải tiếp `Range`, sai hash, không ghi đè, tên có `\r`). Không cần GPU, chạy được trong WSL. Graph thật chỉ được xác nhận khi chạy với
 `/object_info` của server thật (`"verified": false` trong meta cho tới lúc đó).

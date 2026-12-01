@@ -30,8 +30,64 @@
     "trellis2": {
       "license": "TRELLIS.2 (Microsoft): MIT; bộ mã hoá ảnh DINOv3 ViT-L: giấy phép DINOv3 của Meta",
       "note": "workflow trellis2 (tools/comfy/trellis2.py), bản int8 của Comfy-Org (bản fp16 gốc cần 24 GB VRAM; int8 trên 16 GB chưa đo); đã cài trên máy chủ lab 2026-11-27 (chủ dự án duyệt); cỡ lấy từ file đã cài, sha256 chưa ghim (null); đường dẫn HF của hai VAE và DINOv3 suy theo repo Comfy-Org/TRELLIS.2, chưa kiểm (--fetch --yes đọc danh sách HF trước, sai đường dẫn thì dừng, không tải gì)"
+    },
+    "pixal3d": {
+      "license": "Pixal3D (TencentARC): MIT (LICENSE + NOTICE của TencentARC/Pixal3D, kiểm 2026-12-01; trang HF gốc chặn tải từ EU, giấy phép không giới hạn vùng); dino_v3_L_naf_fp32 = DINOv3 ViT-L/16 (giấy phép DINOv3 của Meta) + bộ tăng phân giải NAF (valeoai/NAF, Apache-2.0)",
+      "requires": ["trellis2", "geometry"],
+      "note": "workflow pixal3d (tools/comfy/pixal3d.py, 1 ảnh): bản int8 của Comfy-Org/Pixal3D, dùng lại hai VAE của set trellis2 (cùng tên, cùng cỡ, cùng LFS oid với Comfy-Org/Pixal3D) và MoGe-3 ViT-L của set geometry để ước FOV (template chính thức dùng moge_2_vitl_normal: không tải, cùng node); không cần birefnet (alpha lấy từ nền trắng tại chỗ); chủ lab duyệt tải 2026-12-01; sha256 = LFS oid của Hugging Face"
+    },
+    "pixal3d-mv": {
+      "license": "Pixal3D (TencentARC): MIT, như set pixal3d",
+      "requires": ["pixal3d"],
+      "note": "workflow pixal3d-mv (`comfy.py run pixal3d --views ...`): 2-4 góc trước/trái/sau/phải cách 90 độ, nền trắng; dùng chung DINOv3-NAF và VAE; chủ lab duyệt tải 2026-12-01; sha256 = LFS oid của Hugging Face"
     }
   },
+  "tools": [
+    {
+      "name": "instant-meshes",
+      "version": null,
+      "home": "https://github.com/wjakob/instant-meshes",
+      "url": null,
+      "size": null,
+      "sha256": null,
+      "exe": null,
+      "license": null,
+      "note": "V2-B1 R01 (retopo): chưa chọn bản, chưa tải; giấy phép kiểm trên repo trước khi xin duyệt"
+    },
+    {
+      "name": "quadwild",
+      "version": null,
+      "home": "https://github.com/nicopietroni/quadwild",
+      "url": null,
+      "size": null,
+      "sha256": null,
+      "exe": null,
+      "license": null,
+      "note": "V2-B1 R01 (retopo có ràng buộc vòng cạnh): chưa chọn bản, chưa tải"
+    },
+    {
+      "name": "autoremesher",
+      "version": null,
+      "home": "https://github.com/huxingyi/autoremesher",
+      "url": null,
+      "size": null,
+      "sha256": null,
+      "exe": null,
+      "license": null,
+      "note": "V2-B1 R01 (retopo tứ giác): chưa chọn bản, chưa tải"
+    },
+    {
+      "name": "ftetwild",
+      "version": null,
+      "home": "https://github.com/wildmeshing/fTetWild",
+      "url": null,
+      "size": null,
+      "sha256": null,
+      "exe": null,
+      "license": null,
+      "note": "V2-B1 R01 (làm kín soup): chưa chọn bản, chưa tải"
+    }
+  ],
   "models": [
     {
       "set": "minimax-h3",
@@ -223,7 +279,7 @@
       "set": "geometry",
       "folder": "geometry_estimation",
       "file": "moge_3_vitl_fp16.safetensors",
-      "workflows": ["moge", "moge-pano"],
+      "workflows": ["moge", "moge-pano", "pixal3d"],
       "size": 740652334,
       "sha256": null,
       "url": "https://huggingface.co/Comfy-Org/MoGe/resolve/main/geometry_estimation/moge_3_vitl_fp16.safetensors",
@@ -268,7 +324,7 @@
       "set": "trellis2",
       "folder": "vae",
       "file": "trellis_2_shape_vae_bf16.safetensors",
-      "workflows": ["trellis2"],
+      "workflows": ["trellis2", "pixal3d", "pixal3d-mv"],
       "size": 1095844024,
       "sha256": null,
       "url": "https://huggingface.co/Comfy-Org/TRELLIS.2/resolve/main/vae/trellis_2_shape_vae_bf16.safetensors",
@@ -283,7 +339,7 @@
       "set": "trellis2",
       "folder": "vae",
       "file": "trellis_2_texture_vae_bf16.safetensors",
-      "workflows": ["trellis2"],
+      "workflows": ["trellis2", "pixal3d", "pixal3d-mv"],
       "size": 948461364,
       "sha256": null,
       "url": "https://huggingface.co/Comfy-Org/TRELLIS.2/resolve/main/vae/trellis_2_texture_vae_bf16.safetensors",
@@ -308,6 +364,51 @@
         "revision": "main"
       },
       "license": "Meta DINOv3 licence"
+    },
+    {
+      "set": "pixal3d",
+      "folder": "diffusion_models",
+      "file": "pixal3d_int8_convrot.safetensors",
+      "workflows": ["pixal3d"],
+      "size": 5584555824,
+      "sha256": "4621eac3b715484f79303c7152af641fe0b2b14f4d0e3d394fd6922d00f955ec",
+      "url": "https://huggingface.co/Comfy-Org/Pixal3D/resolve/main/diffusion_models/pixal3d_int8_convrot.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/Pixal3D",
+        "path": "diffusion_models/pixal3d_int8_convrot.safetensors",
+        "revision": "main"
+      },
+      "license": "MIT (Pixal3D, TencentARC)"
+    },
+    {
+      "set": "pixal3d",
+      "folder": "clip_vision",
+      "file": "dino_v3_L_naf_fp32.safetensors",
+      "workflows": ["pixal3d", "pixal3d-mv"],
+      "size": 1215214176,
+      "sha256": "4ad2ec4e0879a5b5b04cd97325cc37da954a7b6edca5170b86510f17f2b2290f",
+      "url": "https://huggingface.co/Comfy-Org/Pixal3D/resolve/main/clip_vision/dino_v3_L_naf_fp32.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/Pixal3D",
+        "path": "clip_vision/dino_v3_L_naf_fp32.safetensors",
+        "revision": "main"
+      },
+      "license": "Meta DINOv3 licence + NAF (valeoai): Apache-2.0"
+    },
+    {
+      "set": "pixal3d-mv",
+      "folder": "diffusion_models",
+      "file": "pixal3d_multiview_int8_convrot.safetensors",
+      "workflows": ["pixal3d-mv"],
+      "size": 5584555824,
+      "sha256": "6b1eb3328930d921d3b57508d9c46cceec1c174dcedeebc14f176ab67d49f477",
+      "url": "https://huggingface.co/Comfy-Org/Pixal3D/resolve/main/diffusion_models/pixal3d_multiview_int8_convrot.safetensors",
+      "hf": {
+        "repo": "Comfy-Org/Pixal3D",
+        "path": "diffusion_models/pixal3d_multiview_int8_convrot.safetensors",
+        "revision": "main"
+      },
+      "license": "MIT (Pixal3D, TencentARC)"
     }
   ]
 }

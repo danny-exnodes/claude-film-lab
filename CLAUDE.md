@@ -66,7 +66,7 @@ Dữ liệu từng dự án phim nằm trên Google Drive, không nằm trong re
   hoặc server của ứng dụng Comfy Desktop qua `FILM_COMFY_URL` (localhost). **Không bao giờ dùng node API trả tiền** (bản
   cài có node MiniMax trả tiền trong `comfy_api_nodes/`); `comfy.py run` từ chối workflow có node ngoài danh sách cho phép.
 - Lần chạy local vẫn ghi ledger của tập (`--ledger`, `FILM_AGENT` trong agent); dòng `comfy:*`/`blender:*` không tính trần.
-- Một việc GPU NẶNG một lúc (16 GB VRAM): khoá `tools/gpu_run.py`, lệnh GPU ngoài `blender.py`/`comfy.py run` thì chạy qua nó. Việc nhẹ (clip/still thử, turntable, TRELLIS, Qwen-Edit; ≤ 8 GB) khai `--light --vram <GB>` (hoặc `FILM_GPU_LIGHT=<GB>`) được chạy song song tối đa 2 khi qua đủ cổng: chủ khe 1 cũng nhẹ, VRAM trống ≥ khai báo + 3 GB, GPU < 83 °C; việc nặng luôn chạy một mình. Render phải bật OPTIX tường minh (không âm thầm chạy CPU, #115); việc CPU (bake sim, skin, encode) làm ngoài khoá. Ổ C: của máy chủ lab còn ít chỗ: đầu ra và thư mục tạm của lần chạy dài không để trên C:
+- Một việc GPU NẶNG một lúc (16 GB VRAM): khoá `tools/gpu_run.py`, lệnh GPU ngoài `blender.py`/`comfy.py run` thì chạy qua nó. Việc nhẹ (clip/still thử, turntable, TRELLIS, Qwen-Edit; ≤ 8 GB) khai `--light --vram <GB>` (hoặc `FILM_GPU_LIGHT=<GB>`) được chạy song song tối đa 2 khi qua đủ cổng: chủ khe 1 cũng nhẹ, VRAM trống ≥ khai báo + 3 GB, GPU < 83 °C; việc nặng luôn chạy một mình. Cycles chỉ chạy GPU (`tools/blender/gpudevice.py`: OptiX tường minh, CUDA khi `FILM_BLENDER_DEVICE=CUDA`; `CPU` bị từ chối, không GPU → `blender.py` thoát 2 trước khoá, #115); `gpu_run.py status` cảnh báo khi người giữ khoá để GPU nhàn > 60 s; việc CPU (bake sim, skin, encode) làm ngoài khoá. Ổ C: của máy chủ lab còn ít chỗ: đầu ra và thư mục tạm của lần chạy dài không để trên C:
   (`comfy.py start` đặt input/output/temp/user của ComfyUI vào `out/_comfy/` của lab, đổi bằng `FILM_COMFY_WORK`).
 - **Không tải app hay model nào khi chưa hỏi.** Trước hết tìm cái đã cài trên máy (Blender ở `C:\Program Files\Blender
   Foundation\`, Comfy Desktop và model ở `%LOCALAPPDATA%\Comfy-Desktop\`), báo chủ lab, nêu dung lượng, chỉ tải khi được
@@ -75,7 +75,8 @@ Dữ liệu từng dự án phim nằm trên Google Drive, không nằm trong re
   in); không ghép tên file qua pipe shell (`\r` dính tên). Kiểm kê: `comfy.py models --inventory --suggest-clean` (chỉ đọc).
 - Phôi sinh vật Hunyuan3D 2.1 (`blender-method.md` §8) chỉ từ concept đã duyệt, nền trắng đủ thân; trọng số theo Tencent
   Hunyuan 3D 2.1 Community License (không áp dụng EU/Anh/Hàn Quốc): ghi vào `ASSETS.md` mọi model dựng từ phôi.
-  TRELLIS.2 chưa tải (~16 GB): hỏi chủ lab trước.
+  TRELLIS.2 (int8) và Pixal3D đã cài (`comfy.lock.json`). Model mới: chỉ vào thư mục model dùng chung của Comfy, đăng ký bộ trong
+  `comfy.lock.json`, tải bằng `comfy.py models --fetch` sau khi chủ lab duyệt kế hoạch (spec V2-B1 mục 5.1).
 
 ## Khởi động phiên
 Hook `.claude/hooks/session-start.sh` tự chạy: cài font CJK + `rembg`, trỏ `/opt/byteplus/ark.py` vào
@@ -112,6 +113,8 @@ python tools/comfy/comfy.py run h3-i2v --image <start>.png [--last <end>.png] --
 python tools/comfy/comfy.py run qwen-t2i --prompt "..." [--size 1664x928] [--seed N] [--turbo] --out <concepts>/<id>_v<NN>.png --ledger L [--dry-run]   # ảnh concept Qwen-Image local, ~135 s/ảnh
 python tools/comfy/comfy.py run qwen-edit --image <in>.png [--ref <r>.png] --prompt "..." [--lightning 4|8] [--denoise 0.8] --out <dir>/<id>_v<NN>.png --ledger L [--dry-run]   # sửa ảnh/khung khoá, local, miễn phí
 python tools/comfy/comfy.py run hunyuan3d --image <concept nền trắng>.png --out <c>_raw_v<NN>.glb [--octree 256|512] [--steps 30] [--seed N] --ledger L   # phôi 3D sinh vật (Hunyuan3D 2.1)
+python tools/comfy/comfy.py run pixal3d --image <trước>.png [--views TRÁI,SAU,PHẢI] [--fov ĐỘ] --out <c>_raw_v<NN>.glb --ledger L [--dry-run]   # phôi bám concept (Pixal3D, MIT); ≥ 2 seed; nhiều góc khi có trước + bên cùng tỉ lệ; TRELLIS.2 dự phòng cho màng mỏng
+python tools/blender/blender.py bench-scene --out <dir> [--size ci|lab] [--load S|M|L] [--seed N] [--without a,b] [--mist final|cheap|compositor|none]   # cảnh benchmark bench-v2 (CPU, tất định, không tải); đo: blender.py bench --scene <dir>/<stem>.blend
 python tools/comfy/comfy.py models --inventory [--suggest-clean] | --fetch <bộ> [--yes]   # kiểm kê (chỉ đọc); tải model: không --yes chỉ in kế hoạch
 python tools/comfy/comfy.py free   # chỉ POST /free: trả VRAM sau lô --keep-models dừng giữa chừng; không chạy gì
 python tools/concept.py gen <DESIGN-OPTIONS.md|jobs.json> --slug S --out-dir out/<project>/characters/<slug>/concept --ledger L [--n 2] [--dry-run] | edit <ảnh> --instruction "..." --ledger L | sheet <thư mục>   # concept khâu 3a
@@ -187,6 +190,8 @@ bash tools/ci.sh [--install] [-- test_x ...]   # bộ test miễn phí (python �
   của `inline.py` và `motions.json` (trừ `preflight.js`: công cụ kiểm, không nhúng vào film).
 - Mã phỏng theo dự án khác → ghi nguồn ở đầu file và thêm một dòng vào `THIRD_PARTY.md`.
 - Lỗi đã biết nhưng chưa sửa và việc hoãn lại: `docs/BACKLOG.md`.
+- Tri thức kỹ thuật V1 (luật, lỗi đã gặp, số đo): `docs/knowledge/` – tra `rules.md` và `failures.jsonl` trước khi giao việc cho agent;
+  lỗi mới ghi vào đó (phần chung) hoặc `projects/<project>/KNOWLEDGE.md` (phần dự án).
 - cinecode được ghim ở `tools/compose/cinecode.ref` (= `CINECODE_REF` trong `docs/setup-script.sh`); đổi ghim theo
   `docs/RUNBOOK.md` ("cinecode đổi template"), không `git pull` trong thư mục skill.
 - Phát hành: `docs/RELEASING.md`. Claude chỉ sửa `CHANGELOG.md` và mở PR; **không** `git tag`, không push tag, không gọi

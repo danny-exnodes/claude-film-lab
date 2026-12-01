@@ -59,6 +59,8 @@ tính vào trần nào. Cách dùng:
 | Qwen-Image-Edit 2511 – sửa ảnh | `qwen_image_edit_2511_fp8mixed` (+ bộ mã hoá, VAE của Qwen-Image) | `qwen-edit` | vẽ lại bề mặt/mặt/chất liệu của **ảnh tĩnh và khung khoá** (render Blender, khung đầu/cuối của clip H3); ledger `comfy:qwen-edit`, kind `image` | 1 MP, 40 bước cfg 4: **240–250 s** (chủ lab đo 2026-11-26) |
 | LoRA Lightning Qwen-Edit | `Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16`, `…-8steps-…` (lightx2v) | `qwen-edit --lightning 4\|8` | 4/8 bước, cfg 1: dùng được cho bản duyệt (4 thường đủ) | 4 bước **17–22 s**, 8 bước 27–34 s |
 | Hunyuan3D 2.1 – image to 3D | `hunyuan_3d_v2.1` (`checkpoints/`, bản đóng gói Comfy-Org, 7,4 GB) | `hunyuan3d` | **phôi** điêu khắc (mesh không màu) của sinh vật từ concept đã duyệt, nền trắng, toàn thân; ledger `comfy:hunyuan3d`, kind `image` | octree 256 + 30 bước ≈ **40 s** mỗi mesh (đỉnh VRAM cả card ~8,8 GB); octree 512 + 50 bước ≈ **3 phút** (~9,8 GB); chủ lab đo 2026-11-26 |
+| TRELLIS.2 – image to 3D (PBR) | `trellis_2_int8_convrot` + 2 VAE `trellis_2_{shape,texture}_vae_bf16` + `dino_v3_vit_l` (8,5 GB) | `trellis2` | kit bối cảnh (mái, lá, phần mỏng), GLB có texture PBR; ledger `comfy:trellis2` | 79–122 s GPU (lần đầu có nạp model), đỉnh VRAM cả card 12,8–13,8 GiB (ComfyUI chiếm phần trống); đo 2026-12-01 |
+| Pixal3D – image(s) to 3D (PBR) | `pixal3d_int8_convrot` (1 ảnh) / `pixal3d_multiview_int8_convrot` (2–4 góc) + `dino_v3_L_naf_fp32` + 2 VAE của TRELLIS.2 (+ MoGe-3 cho FOV) | `pixal3d`, `pixal3d --views` (`pixal3d-mv`) | **phôi sinh vật** bám concept (bám điểm ảnh); ledger `comfy:pixal3d`, `comfy:pixal3d-mv` | 1 ảnh 48–83 s GPU, 2–4 góc 61–69 s; đỉnh VRAM cả card 13,3–15,1 GiB, không OOM; đo 2026-12-01 (`out/_v2-lab/b1/pixal3d/REPORT.md`) |
 
 - H3: 24 hình/s, số khung theo lưới `17k + 5`, bản dùng 1344×768 (7:4), nháp 864×480 (≈ 1 phút cho 5 s, ước lượng);
   không negative prompt (cfg 1); prompt tiếng Anh theo trường.
@@ -84,6 +86,17 @@ tính vào trần nào. Cách dùng:
   **Giấy phép: Tencent Hunyuan 3D 2.1 Community License – không áp dụng ở EU, Anh, Hàn Quốc**; thương mại có điều kiện
   (ngưỡng người dùng hằng tháng, ghi nguồn): ghi vào `ASSETS.md` mọi model dựng từ mesh này, đọc bản giấy phép đi kèm
   model trước khi phát hành. Cách dùng: `.claude/skills/film-compose-shot/references/blender-method.md` §8.
+- Pixal3D (`pixal3d`, TencentARC, MIT; bản int8 Comfy-Org): TRELLIS.2 với điều kiện bám điểm ảnh (đặc trưng DINOv3 + NAF
+  chiếu ngược vào voxel qua camera). Một ảnh: FOV camera do MoGe-3 ước (hoặc `--fov`); mesh giữ **đúng tư thế và phối
+  cảnh của ảnh** (TRELLIS.2 xoay vật về tư thế chuẩn của nó). Nhiều góc (`--views TRÁI,SAU,PHẢI`, cùng độ cao, cách 90°):
+  các góc dựng cùng tỉ lệ tại chỗ, `--fov` mặc định 20°. Thử 2026-12-01 trên giot (có lưới gốc) và hai sinh vật Qwen:
+  sai số Chamfer giot (% đường chéo khung bao) TRELLIS.2 0,79 · Pixal3D 1 ảnh 0,47 · Pixal3D 4 góc **0,25**; IoU bóng
+  phối cảnh của qilin: TRELLIS.2 0,75 (sau khi xoay tìm góc) · Pixal3D 0,91 (không xoay); 2 góc (trước + bên) đã bằng 4
+  góc. Giới hạn: phần màng mỏng lớn (cánh dơi của wyrm) có seed ra **rỗ** (màng như ren, thân thủng lỗ chỗ) mà IoU bóng
+  không bắt được; TRELLIS.2 liền mặt hơn ở vật đó → chạy ≥ 2 seed, giữ TRELLIS.2 làm dự phòng. Mesh vẫn **không kín** như
+  TRELLIS.2 (qua `blender.py mesh-prep`). Khuyến nghị và giới hạn: `out/_v2-lab/b1/pixal3d/REPORT.md`; cách chạy:
+  `tools/comfy/README.md` mục "Phôi Pixal3D". Trang HF gốc chặn tải từ EU (giấy phép MIT không giới hạn vùng);
+  `dino_v3_L_naf_fp32`: giấy phép DINOv3 của Meta + NAF Apache-2.0.
 - **Giấy phép:** Hunyuan3D 2.1: *Tencent Hunyuan 3D 2.1 Community License*, **không áp dụng ở EU, Anh, Hàn Quốc**, dùng
   thương mại có điều kiện, ghi nguồn (`comfy.lock.json` → `sets`). Qwen-Image-Edit 2511 và LoRA Lightning: Apache-2.0
   theo model card (chưa xác minh trong repo). Các model khác: open weights; điều khoản chưa được xác minh trong repo →
@@ -91,8 +104,8 @@ tính vào trần nào. Cách dùng:
 - Bản cài ComfyUI có node API **trả tiền** của MiniMax (`comfy_api_nodes/`): không dùng; `comfy.py` chỉ cho node trong
   danh sách cho phép, server chạy `--offline`.
 - Có trên máy, **chưa nối** vào lab (không workflow, không công cụ): SeedVR2 3B (phóng video). LTX-2.3, Wan Animate 2,
-  Z-Image Turbo đã xoá khỏi máy chủ lab (2026-11-26, chủ lab duyệt bảng kiểm kê, #75). Wan 2.2 và LTX-2.5 không dùng. ComfyUI lõi có node TRELLIS.2
-  (ảnh → 3D có texture PBR) nhưng **model chưa tải** (~16 GB): hỏi chủ lab trước khi tải (`docs/BACKLOG.md`).
+  Z-Image Turbo đã xoá khỏi máy chủ lab (2026-11-26, chủ lab duyệt bảng kiểm kê, #75). Wan 2.2 và LTX-2.5 không dùng. TRELLIS.2
+  (`trellis2`, 8,5 GB, cài 2026-11-27) và Pixal3D (`pixal3d`, `pixal3d-mv`, 12,4 GB, cài 2026-12-01) đã nối vào lab.
 - Mọi job GPU local (Blender, ComfyUI) đi qua khoá GPU chung của lab `tools/gpu_run.py` (`out/_gpu/gpu.lock` của bản
   checkout chính, một khoá cho mọi worktree): `blender.py` và `comfy.py run` tự lấy khoá; lệnh GPU khác chạy qua
   `python tools/gpu_run.py --label <việc> -- <lệnh>`.

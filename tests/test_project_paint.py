@@ -362,17 +362,20 @@ class TestCheckBakeFill(PaintCase):
         self.assertEqual(code, 2)
         self.assertIn("albedo.png exists", err)
 
-    def test_bake_cpu_no_lock_and_seed_mismatch(self):
+    def test_bake_no_cpu_flag_and_seed_mismatch(self):
         self.painted()
         self.assertEqual(self.pp("check", self.glb, "--work", self.work)[0], 0)
         code, _, err = self.pp("bake", self.glb, "--work", self.work, "--seed", "3")
         self.assertEqual(code, 2)
         self.assertIn("seed", err)
         code, _, err = self.pp("bake", self.glb, "--work", self.work, "--cpu", "--tex-size", "1024")
+        self.assertEqual(code, 2)                           # #160: no CPU render, the flag is gone (paintproj refuses it)
+        self.assertIn("--cpu", err)
+        code, _, err = self.pp("bake", self.glb, "--work", self.work, "--tex-size", "1024")
         self.assertEqual(code, 0, err)
         bake = self.log(self.blog)[-1]
-        self.assertIsNone(bake["held"])
-        self.assertIn("--cpu", bake["argv"])
+        self.assertEqual(bake["held"], str(os.getpid()))
+        self.assertNotIn("--cpu", bake["argv"])
         self.assertEqual(bake["argv"][bake["argv"].index("--size") + 1], "1024")
 
     def test_fill_alone(self):

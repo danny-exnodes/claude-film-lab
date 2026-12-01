@@ -25,7 +25,7 @@ GPU is not the one of the golden (FILM_GOLDEN_FORCE=1 compares anyway):
             v1.json) differs from the golden one by at most `grid_max_abs` (largest block) and `grid_mean_abs`
             (mean), the full-frame means by at most `mean_max_abs`. And when the reference frames of the last
             --update are on this PC (ref_root(), not in the repo): full-frame SSIM >= `ssim_full_min` (0.999), share
-            of differing pixels <= `diff_frac_max`, of pixels off by more than 2 steps of 8 bits <= `big_diff_frac_max`.
+            of pixels off by one 8-bit step or more <= `diff_frac_max`, by more than 2 steps <= `big_diff_frac_max`.
             Each threshold sits between the measured noise and the next frame of a slow push-in (THRESHOLDS);
     mp4     beauty.mp4 of Blender's own encoder: sha256 with the date tag zeroed (scene.py encode_mp4 stamps the
             encode time into the mp4, the only bytes that change); with ffmpeg on PATH only "exists, not empty";
@@ -306,11 +306,13 @@ def compare_files(a, b):
     ga, gb = grid_q(pa), grid_q(pb)
     res.update(same_pixels=bool(d.max() == 0), ssim=round(ssim(pa, pb), 7), max_abs=round(float(d.max()), 6),
                mean_abs=round(float(d.mean()), 8), diff_pixels=int((dp > 0).sum()),
+               visible_diff_pixels=int((dp > DIFF_EPS).sum()),
                big_diff_pixels=int((dp > BIG_DIFF).sum()), pixels=int(dp.size),
                grid_max_abs=round(float(np.abs(ga - gb).max()), 6), grid_mean_abs=round(float(np.abs(ga - gb).mean()), 8))
     return res
 
 
+DIFF_EPS = 0.5 / 255            # a pixel differs: by one 8-bit step or more (16-bit last-bit noise does not count)
 BIG_DIFF = 2.5 / 255            # a pixel "really" differs: more than 2 steps of 8 bits
 
 
@@ -320,7 +322,8 @@ def grid_q(px):
 
 
 # ------------------------------------------------------------------ --measure / --update
-WORST = {"ssim": min, "max_abs": max, "mean_abs": max, "diff_pixels": max, "big_diff_pixels": max,
+WORST = {"ssim": min, "max_abs": max, "mean_abs": max, "diff_pixels": max, "visible_diff_pixels": max,
+         "big_diff_pixels": max,
          "grid_max_abs": max, "grid_mean_abs": max}
 
 
@@ -484,7 +487,8 @@ THRESHOLDS = {
     "mean_max_abs": 0.001,      # full-frame mean per channel
     # with the reference frames of the last --update on this PC (ref_root(), not in the repo)
     "ssim_full_min": 0.999,     # full-frame SSIM: noise >= 0.999998
-    "diff_frac_max": 0.0002,    # share of pixels that differ at all: noise <= 0.00002 (94 of 518400), next >= 0.0008
+    "diff_frac_max": 0.001,     # share of pixels off by >= one 8-bit step: noise <= 0.00018 (94 of 518400), next
+                                # frame of a stats pass >= 0.012 (16-bit normal: 1-LSB noise on 0.09 % of pixels, ignored)
     "big_diff_frac_max": 0.0001,  # ... by more than 2 steps of 8 bits: noise <= 0.000012, next frame >= 0.00033
 }
 
@@ -686,6 +690,70 @@ class TestRenderJsonKeys(unittest.TestCase):
         self.assertFalse(re.search(r"[A-Za-z]:\\\\|/home/|/Users/|\\\\Users\\\\", SAMPLE.read_text(encoding="utf-8")))
 
 
+def case_problems(g, name, out, note=print):
+    """What differs between the render folder `out` of case `name` and the golden g -> list of lines (empty = same)."""
+    import numpy as np
+    gold = g["cases"][name]
+    th = g["thresholds"]
+    got = sorted(r for r in outputs(out) if not r.endswith(".json"))
+    if got != sorted(gold["files"]):
+        return [f"output files changed: new {sorted(set(got) - set(gold['files']))}, "
+                f"missing {sorted(set(gold['files']) - set(got))}"]
+    bad = []
+    for rel, e in gold["files"].items():
+        p = out / rel
+        if e["compare"] in ("exists", "mp4"):
+            if p.stat().st_size == 0:
+                bad.append(f"{rel}: empty")
+            enc = (json.loads((out / "render.json").read_text(encoding="utf-8")).get("mp4") or {}).get("encoder")
+            if e["compare"] == "mp4" and enc == e["encoder"] and mp4_sha256(p) != e["sha256_without_date"]:
+                bad.append(f"{rel}: bytes differ (sha256 without the date tag), encoder {enc}")
+            continue
+        w, h, depth, ctype = png_header(p)
+        if ([w, h], depth, ctype) != (e["size"], e["bit_depth"], e["color_type"]):
+            bad.append(f"{rel}: {w}x{h} {depth}-bit type {ctype}, golden {e['size']} {e['bit_depth']}-bit "
+                       f"type {e['color_type']}")
+            continue
+        mode = pil_mode(p)
+        if mode and e.get("mode") and mode != e["mode"]:
+            bad.append(f"{rel}: PIL mode {mode}, golden {e['mode']}")
+        if e["compare"] == "bytes":
+            if sha256(p) != e["sha256"]:
+                bad.append(f"{rel}: bytes differ (sha256), golden is bit-exact on this machine")
+            continue
+        px = png_pixels(p)
+        gd = np.abs(grid_q(px) - grid_decode(e["grid"]))
+        dmean = float(np.abs(px.reshape(-1, px.shape[2]).mean(0) - np.array(e["mean"])).max())
+        if gd.max() > th["grid_max_abs"] or gd.mean() > th["grid_mean_abs"] or dmean > th["mean_max_abs"]:
+            bad.append(f"{rel}: grid max |d| {gd.max():.5f} (max {th['grid_max_abs']}), grid mean |d| "
+                       f"{gd.mean():.7f} (max {th['grid_mean_abs']}), frame mean |d| {dmean:.5f} "
+                       f"(max {th['mean_max_abs']})")
+        ref = ref_root() / name / rel
+        if ref.is_file() and sha256(ref) == e["sha256"]:           # the reference frame of this golden
+            rp = png_pixels(ref)
+            dp = np.abs(px - rp).max(axis=2)
+            fs, frac, big = ssim(px, rp), float((dp > DIFF_EPS).mean()), float((dp > BIG_DIFF).mean())
+            if fs < th["ssim_full_min"] or frac > th["diff_frac_max"] or big > th["big_diff_frac_max"]:
+                bad.append(f"{rel}: SSIM {fs:.6f} (min {th['ssim_full_min']}), {frac:.5%} pixels differ (max "
+                           f"{th['diff_frac_max']:.3%}), {big:.5%} by > 2/255 (max {th['big_diff_frac_max']:.3%}),"
+                           f" largest {dp.max():.4f}")
+        else:
+            note(f"  golden {name}/{rel}: no reference frame at {ref}: grid fingerprint only")
+    if "render_json" in gold:
+        info = json.loads((out / "render.json").read_text(encoding="utf-8"))
+        bad += [f"render.json {b}" for b in check_render_json(info, g["render_json_keys"])]
+        for k, v in gold["render_json"].items():
+            if info.get(k) != v:
+                bad.append(f"render.json {k}: {info.get(k)!r}, golden {v!r}")
+    else:
+        lb = json.loads((out / "lookbook.json").read_text(encoding="utf-8"))
+        looks = {k: v["engine"] for k, v in lb["looks"].items()}
+        if (lb["frame"], lb["size"], looks) != tuple(gold["lookbook_json"][k] for k in ("frame", "size", "looks")):
+            bad.append(f"lookbook.json: frame {lb['frame']} size {lb['size']} looks {looks}, golden "
+                       f"{gold['lookbook_json']}")
+    return bad
+
+
 BLENDER, _WHY = golden_gpu()
 
 
@@ -711,68 +779,12 @@ class TestGoldenRender(unittest.TestCase):
             print(f"\n  golden: failed renders kept in {cls.root}")
 
     def check_case(self, name):
-        gold = self.g["cases"][name]
-        th = self.g["thresholds"]
         out = self.root / name
         t0 = time.time()
         rc, tail = render_case(name, out)
         self.assertEqual(rc, 0, tail)
         print(f"\n  golden {name}: {time.time() - t0:.0f} s")
-        got = [r for r in outputs(out) if not r.endswith(".json")]
-        self.assertEqual(sorted(got), sorted(gold["files"]), f"{name}: the output files changed")
-        bad = []
-        for rel, e in gold["files"].items():
-            p = out / rel
-            if e["compare"] in ("exists", "mp4"):
-                if p.stat().st_size == 0:
-                    bad.append(f"{rel}: empty")
-                enc = (json.loads((out / "render.json").read_text(encoding="utf-8")).get("mp4") or {}).get("encoder")
-                if e["compare"] == "mp4" and enc == e["encoder"] and mp4_sha256(p) != e["sha256_without_date"]:
-                    bad.append(f"{rel}: bytes differ (sha256 without the date tag), encoder {enc}")
-                continue
-            w, h, depth, ctype = png_header(p)
-            if ([w, h], depth, ctype) != (e["size"], e["bit_depth"], e["color_type"]):
-                bad.append(f"{rel}: {w}x{h} {depth}-bit type {ctype}, golden {e['size']} {e['bit_depth']}-bit "
-                           f"type {e['color_type']}")
-                continue
-            mode = pil_mode(p)
-            if mode and e.get("mode") and mode != e["mode"]:
-                bad.append(f"{rel}: PIL mode {mode}, golden {e['mode']}")
-            if e["compare"] == "bytes":
-                if sha256(p) != e["sha256"]:
-                    bad.append(f"{rel}: bytes differ (sha256), golden is bit-exact on this machine")
-                continue
-            import numpy as np
-            px = png_pixels(p)
-            gd = np.abs(grid_q(px) - grid_decode(e["grid"]))
-            dmean = float(np.abs(px.reshape(-1, px.shape[2]).mean(0) - np.array(e["mean"])).max())
-            if gd.max() > th["grid_max_abs"] or gd.mean() > th["grid_mean_abs"] or dmean > th["mean_max_abs"]:
-                bad.append(f"{rel}: grid max |d| {gd.max():.5f} (max {th['grid_max_abs']}), grid mean |d| "
-                           f"{gd.mean():.7f} (max {th['grid_mean_abs']}), frame mean |d| {dmean:.5f} "
-                           f"(max {th['mean_max_abs']})")
-            ref = ref_root() / name / rel
-            if ref.is_file() and sha256(ref) == e["sha256"]:           # the reference frame of this golden
-                rp = png_pixels(ref)
-                dp = np.abs(px - rp).max(axis=2)
-                fs, frac, big = ssim(px, rp), float((dp > 0).mean()), float((dp > BIG_DIFF).mean())
-                if fs < th["ssim_full_min"] or frac > th["diff_frac_max"] or big > th["big_diff_frac_max"]:
-                    bad.append(f"{rel}: SSIM {fs:.6f} (min {th['ssim_full_min']}), {frac:.5%} pixels differ (max "
-                               f"{th['diff_frac_max']:.3%}), {big:.5%} by > 2/255 (max {th['big_diff_frac_max']:.3%}),"
-                               f" largest {dp.max():.4f}")
-            else:
-                print(f"  golden {name}/{rel}: no reference frame at {ref}: grid fingerprint only")
-        if "render_json" in gold:
-            info = json.loads((out / "render.json").read_text(encoding="utf-8"))
-            bad += [f"render.json {b}" for b in check_render_json(info, self.g["render_json_keys"])]
-            for k, v in gold["render_json"].items():
-                if info.get(k) != v:
-                    bad.append(f"render.json {k}: {info.get(k)!r}, golden {v!r}")
-        else:
-            lb = json.loads((out / "lookbook.json").read_text(encoding="utf-8"))
-            looks = {k: v["engine"] for k, v in lb["looks"].items()}
-            if (lb["frame"], lb["size"], looks) != tuple(gold["lookbook_json"][k] for k in ("frame", "size", "looks")):
-                bad.append(f"lookbook.json: frame {lb['frame']} size {lb['size']} looks {looks}, golden "
-                           f"{gold['lookbook_json']}")
+        bad = case_problems(self.g, name, out)
         self.assertFalse(bad, f"{name} differs from tests/golden/v1.json ({self.where}); renders kept in {out}:\n  "
                          + "\n  ".join(bad))
         shutil.rmtree(out, ignore_errors=True)

@@ -20,7 +20,7 @@ if os.environ.get("FAKE_BLENDER_FAIL") == "early":
 script = os.path.basename(argv[argv.index("-P") + 1]) if "-P" in argv else ""
 rest = argv[argv.index("--") + 1:] if "--" in argv else []
 opt, i = {}, 0
-FLAGS = {"preview", "no-dof", "scene-mode"}
+FLAGS = {"preview", "no-dof", "scene-mode", "mask-only", "keep-engine"}
 while i < len(rest):
     k = rest[i][2:]
     if k in FLAGS:
@@ -33,7 +33,10 @@ def load(name):
     m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); return m
 rp = load("render_presets")
 
-def png(path, w, h, seed, frame, noise):
+def in_subject(x, y, w, h):                  # the fake subject: a centred box, w/4 x h/4
+    return 3 * w // 8 <= x < 5 * w // 8 and 3 * h // 8 <= y < 5 * h // 8
+
+def png(path, w, h, seed, frame, noise, black_subject=False, mask=False):
     rnd = random.Random(seed * 1000 + frame)
     rows = []
     if w * h > 20000:                        # big frames (upscale tests): flat grey, fast
@@ -43,6 +46,10 @@ def png(path, w, h, seed, frame, noise):
         for x in range(w):
             v = 128 + 60 * math.sin((x + frame * 0.7) * 0.45) * math.cos(y * 0.37) + rnd.gauss(0, noise)
             v = max(0, min(255, int(v)))
+            if mask:
+                v = 255 if in_subject(x, y, w, h) else 0
+            elif black_subject and in_subject(x, y, w, h):
+                v = 0
             row += bytes((v, v, v))
         rows.append(bytes(row))
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
@@ -81,7 +88,8 @@ if script == "scenetools.py":
     print("film-blender: %s done" % task, flush=True)
     sys.exit(0)
 
-preset = rp.get(opt["preset"]) if "preset" in opt else None
+presets_data = rp.load(opt["presets-file"]) if "presets-file" in opt else None
+preset = rp.get(opt["preset"], presets_data) if "preset" in opt else None
 pname = preset["name"] if preset else "none"
 if script == "blendscene.py":
     a, b = map(int, os.environ.get("FAKE_BLEND_RANGE", "1:6").split(":"))
@@ -113,8 +121,11 @@ spf = json.loads(os.environ.get("FAKE_TIMES", "{}")).get(pname, 0.01)
 seed = sum(map(ord, pname))
 out = opt["out"]
 slow = float(os.environ.get("FAKE_SLOW", "0"))
+black = pname in json.loads(os.environ.get("FAKE_SUBJECT_BLACK", "[]"))
 for k, f in enumerate(frames, 1):
-    png(os.path.join(out, "beauty", f"{f:04d}.png"), W, H, seed, f, noise)
+    png(os.path.join(out, "beauty", f"{f:04d}.png"), W, H, seed, f, noise, black_subject=black)
+    if "subject-mask" in opt and os.environ.get("FAKE_SUBJECT", "1") == "1":
+        png(os.path.join(out, "mask", f"{f:04d}.png"), W, H, 0, f, 0, mask=True)
     for p in passes:
         if p != "mask":
             png(os.path.join(out, p, f"{f:04d}.png"), W, H, 1, f, 0)
@@ -130,7 +141,8 @@ info = {"tool": "fake " + script, "engine": {"cycles": "CYCLES", "eevee": "BLEND
         "size": [W, H], "spec_size": list(spec_size), "fps": fps, "frames": frames,
         "seconds_per_frame": [spf * 3] + [spf] * (len(frames) - 1), "mean_seconds_per_frame": spf, "blender": "5.3.0",
         "passes": passes, "mp4": mp4, "preset": preset["name"] if preset else None, "render_size": [W, H],
-        "preset_skipped": [], "lod": {"mode": opt.get("lod-mode", "auto")}, "mist": opt.get("mist"),
+        "preset_skipped": [], "lod": {"mode": opt.get("lod-mode", "auto" if preset else "off")}, "mist": opt.get("mist"),
+        **rp.profile(preset, opt.get("presets-file")),
         "env_gpu_held": os.environ.get("FILM_GPU_HELD")}
 json.dump(info, open(os.path.join(out, "render.json"), "w"))
 with open(os.environ["FAKE_BLENDER_LOG"], "a", encoding="utf-8") as f:
@@ -231,7 +243,7 @@ class FastCase(helpers.TmpDirCase, unittest.TestCase):
         self.env.start()
         for k in ("FAKE_BLENDER_FAIL", "FILM_GPU_HELD", "FILM_GPU_QUEUE", "FILM_GPU_WAIT", "FILM_AGENT",
                   "FILM_REVIEW_BUILD", "FAKE_FF_BAD", "FAKE_NOISE", "FAKE_TIMES", "FAKE_SLOW", "FAKE_INSPECT",
-                  "FAKE_LODCHECK", "FAKE_BLEND_RANGE", "FAKE_BLEND_SIZE"):
+                  "FAKE_LODCHECK", "FAKE_BLEND_RANGE", "FAKE_BLEND_SIZE", "FAKE_SUBJECT", "FAKE_SUBJECT_BLACK"):
             os.environ.pop(k, None)
         self.ffp = mock.patch.object(self.bl, "ffmpeg_path", lambda: str(self.ff))
         self.ffp.start()

@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### V2 đợt 2 (2026-12-01)
+- Storage guard `tools/storage.py` (inventory, preflight, plan-clean chỉ in); `blender.py` từ chối trước khoá khi thiếu chỗ hoặc
+  đầu ra nhiều khung trên C:; `tools/blender/pathguard.py` chặn Blender ghi ra ngoài lab; `--timeout` thời gian thực giết cả
+  cây tiến trình; `gpu_run` đòi VRAM của ComfyUI rảnh; `render --resume` cho shot3d (#129, #151, #154, #162, PR #174).
+- `cuda_check` quét mọi extension CUDA (luật R5 sm_120); model geo3d về `ComfyUI-Shared/models/geo3d` + `geo3d.py models
+  --migrate` (đã chuyển 30,67 GB); khôi phục file WIP round 4 bị mất (#143, #152, #153, PR #171).
+- Preset `cycles-fast2` (light tree, 16 spp, OIDN GPU): qua cổng `bench` trên bench-v2 M/L ở 1,08/2,17 s/khung; preset có
+  `device`/`outputs`, `render.json` ghi `profile_sha256`; `bench` có cổng SSIM/nhấp nháy vùng chủ thể; `still` theo preset ra
+  đúng cỡ; scene mode áp `--preset` (#130, #155, #159, #164).
+- `tools/jobs/`: pipeline video dài theo đoạn (plan/run/redo/check/encode/concat/compare; STOP, STOP-DISK, journal) (#120).
+- Test vàng V1 `tests/test_golden_v1.py`: so byte pass tất định (depth, mask, beauty EEVEE), so thống kê pass GPU không tất
+  định; `tools/ci.sh` dựng bench-v2 cỡ ci khi có Blender (#131).
+- Tài liệu: công đoạn 1b character sheet + hợp đồng đầu vào model 3D (PR #177).
+
 ### V2 đợt 1 (2026-12-01)
 - `docs/knowledge/`: 190 luật kỹ thuật, 167 lỗi đã gặp, số đo V1 có nguồn (#125, PR #144).
 - Review WIP round 4: 13 lỗi sửa – zip review không lẫn trang lỗi và liệt kê file không đọc được (`_MISSING.txt`), LOD

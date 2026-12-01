@@ -4,12 +4,18 @@ issue #108). Run by tools/blender/blender.py (the .blend is opened by Blender be
   blender -b --factory-startup FILE.blend --python-exit-code 1 -P tools/blender/blendscene.py -- --out D
           [--camera NAME] [--frames A:B | A,B,C] [--size WxH] [--preset NAME] [--camera-path P.json]
           [--lod-mode auto|path|camera|off] [--mist keep|cheap|final|compositor|hide] [--mp4 PATH] [--no-dof]
+          [--presets-file F.json] [--subject-mask NAME,NAME]
 
 Keeps the file's world, sun, mist, materials and engine; --preset (tools/blender/render_presets.json) sets engine,
 samples, bounces, motion blur, size and mist recipe. --camera-path keys the camera from a path json (keyframes,
 points, samples or a shot3d.json; tools/blender/lodpath.py) and sets the frame range to it. Frames render one by one
 with frame_set + render(write_still=True) (EEVEE motion blur stays cheap), beauty/NNNN.png (frame numbers of the
 .blend) + render.json. File Output nodes of the file's compositor are muted (they could write anywhere).
+--lod-mode defaults to auto with a --preset and to off without one (#155: a plain render keeps the file's LOD).
+--presets-file: another render_presets.json (bench ablations; render.json `profile_file`). render.json gets `profile`
++ `profile_sha256` (#130); the preset's `device` picks the GPU backend unless FILM_BLENDER_DEVICE is set.
+--subject-mask (bench, #164): after the beauty frames a Workbench pass writes mask/NNNN.png, white where the named
+objects / collections (and their children) are visible, black elsewhere (occlusion kept, mist hidden, no blur).
 A Cycles file renders on the GPU only (tools/blender/gpudevice.py, #115): OptiX, CUDA by FILM_BLENDER_DEVICE=CUDA; no
 GPU or FILM_BLENDER_DEVICE=CPU -> exit 4 before any frame. render.json "device" is the device used.
 Progress lines start with "film-blender:" (same protocol as scene.py). Exit code 1 (via --python-exit-code) on error.
@@ -57,10 +63,14 @@ def parse(argv):
     p.add_argument("--size", default=None)
     p.add_argument("--preset", default=None)
     p.add_argument("--camera-path", default=None)
-    p.add_argument("--lod-mode", default="auto", choices=("auto", "path", "camera", "off"))
+    p.add_argument("--lod-mode", default=None, choices=("auto", "path", "camera", "off"),
+                   help="default: auto with --preset, off without (#155)")
     p.add_argument("--mist", default=None, choices=mist.MODES)
     p.add_argument("--mp4", default=None)
     p.add_argument("--no-dof", action="store_true")
+    p.add_argument("--presets-file", default=None, help="render_presets.json to read --preset from (bench ablations)")
+    p.add_argument("--subject-mask", default=None, help="objects/collections (comma) of the subject: mask/NNNN.png")
+    p.add_argument("--mask-only", action="store_true", help="with --subject-mask: the mask pass only, no beauty frames")
     p.add_argument("--no-render", action="store_true", help="set everything up, write render.json, render nothing (tests)")
     return p.parse_args(argv)
 
@@ -83,10 +93,89 @@ def parse_frames(text, first, last):
     return sorted(dict.fromkeys(out))
 
 
-def pick_device(sc):
-    """Cycles on the GPU only (tools/blender/gpudevice.py, #115): OptiX set explicitly, CUDA by
+def pick_device(sc, preset=None):
+    """Cycles on the GPU only (tools/blender/gpudevice.py, #115): the preset's device (OptiX by default), CUDA by
     FILM_BLENDER_DEVICE=CUDA; no such GPU -> "film-blender: no GPU: ..." and exit 4, never the CPU. -> device label."""
-    return gpudevice.use_gpu(sc, say=say)
+    return gpudevice.use_gpu(sc, say=say, env=rp.device_env(preset))
+
+
+SUBJECT_COLLECTIONS = ("film_subject", "bench_creature")      # --subject-mask auto (bench-v2: the serpent + hair)
+
+
+def subject_objects(names):
+    """Objects of the subject: named objects or every object of named collections, with their children. `auto`:
+    the collections of SUBJECT_COLLECTIONS and the objects with a true `film_subject` property (may be empty)."""
+    out = set()
+    if names.strip() == "auto":
+        todo = [o for o in bpy.data.objects if o.get("film_subject")]
+        for c in SUBJECT_COLLECTIONS:
+            if c in bpy.data.collections:
+                todo += list(bpy.data.collections[c].all_objects)
+        while todo:
+            o = todo.pop()
+            if o not in out:
+                out.add(o)
+                todo += list(o.children)
+        return out
+    for n in [x.strip() for x in names.split(",") if x.strip()]:
+        ob = bpy.data.objects.get(n)
+        coll = bpy.data.collections.get(n)
+        if ob is None and coll is None:
+            raise SystemExit(f"--subject-mask {n}: no object or collection of that name")
+        todo = [ob] if ob else list(coll.all_objects)
+        while todo:
+            o = todo.pop()
+            if o not in out:
+                out.add(o)
+                todo += list(o.children)
+    return out
+
+
+def render_masks(sc, frames, out, names):
+    """Workbench pass after the beauty frames: subject white, everything else (instances too) black, mist hidden.
+    -> render.json `subject_mask`."""
+    subj = subject_objects(names)
+    if not subj:
+        say(f"subject mask: no subject found ({names}): no mask")
+        return None
+    for o in bpy.data.objects:
+        o.color = (1.0, 1.0, 1.0, 1.0) if o in subj else (0.0, 0.0, 0.0, 1.0)
+    mist.apply(sc, "hide", say=say)
+    for o in bpy.data.objects:
+        if o.type == "VOLUME":
+            o.hide_render = True
+    sc.render.engine = "BLENDER_WORKBENCH"
+    sh = sc.display.shading
+    sh.light, sh.color_type = "FLAT", "OBJECT"
+    for attr in ("show_shadows", "show_cavity", "show_specular_highlight", "show_object_outline", "use_dof",
+                 "show_xray"):
+        try:
+            setattr(sh, attr, False)
+        except (AttributeError, TypeError):
+            pass
+    sc.display.render_aa = "8"
+    sc.render.use_motion_blur = False
+    sc.render.film_transparent = False
+    if sc.world:
+        sc.world.color = (0.0, 0.0, 0.0)
+    sc.view_settings.view_transform = "Standard"
+    try:
+        sc.view_settings.look = "None"
+    except TypeError:
+        pass
+    sc.view_settings.exposure, sc.view_settings.gamma = 0.0, 1.0
+    sc.render.dither_intensity = 0.0
+    sc.render.use_compositing = False
+    im = sc.render.image_settings
+    im.color_mode, im.color_depth = "BW", "8"
+    os.makedirs(os.path.join(out, "mask"), exist_ok=True)
+    t0 = time.perf_counter()
+    for f in frames:
+        sc.frame_set(f)
+        sc.render.filepath = os.path.join(out, "mask", f"{f:04d}.png")
+        bpy.ops.render.render(write_still=True)
+    say(f"subject mask ({len(subj)} objects): {len(frames)} frames {time.perf_counter() - t0:.1f} s")
+    return {"objects": sorted(o.name for o in subj), "frames": len(frames), "dir": "mask"}
 
 
 def key_camera(sc, cam, path):
@@ -167,14 +256,15 @@ def main():
     if a.size:
         W, H = (int(x) for x in a.size.lower().split("x"))
     spec_size = (W, H)
-    preset = rp.get(a.preset) if a.preset else None
+    preset = rp.get(a.preset, rp.load(a.presets_file) if a.presets_file else None) if a.preset else None
+    lod_mode = a.lod_mode or ("auto" if preset else "off")
     skipped = []
     if preset:
         W, H = rp.render_size(preset, spec_size)
         skipped = rp.apply(sc, preset, say)
     sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = W, H, 100
     device = "GPU (EEVEE)" if sc.render.engine.startswith("BLENDER_EEVEE") else (
-        pick_device(sc) if sc.render.engine == "CYCLES" else sc.render.engine)
+        pick_device(sc, preset) if sc.render.engine == "CYCLES" else sc.render.engine)
     for name in dir(sc.render):
         if name.startswith("use_stamp"):
             try:
@@ -182,7 +272,7 @@ def main():
             except (AttributeError, TypeError):
                 pass
     im = sc.render.image_settings
-    im.media_type, im.file_format, im.color_mode, im.color_depth = "IMAGE", "PNG", "RGB", "8"
+    im.media_type, im.file_format, im.color_mode, im.color_depth = "IMAGE", "PNG", "RGB", rp.color_depth(preset)
     muted = 0
     ng = getattr(sc, "compositing_node_group", None)
     for n in (ng.nodes if ng else []):
@@ -192,14 +282,14 @@ def main():
     if muted:
         say(f"{muted} File Output node(s) of the file's compositor muted")
 
-    if path is None and a.lod_mode in ("auto", "path"):
+    if path is None and lod_mode in ("auto", "path"):
         hosts = [h for h in lodpath.gn_hosts(sc) if lodpath.find_camera_lod(h[2])]
         pts = lodpath.sample_camera(sc, cam) if hosts else []
-        lod = lodpath.apply_scene(sc, pts, a.lod_mode, say=say, hosts=hosts)
+        lod = lodpath.apply_scene(sc, pts, lod_mode, say=say, hosts=hosts)
         if pts:
             path = {"points": pts, "cams": [{"pos": p} for p in pts]}
     else:
-        lod = lodpath.apply_scene(sc, path["points"] if path else [], a.lod_mode, say=say)
+        lod = lodpath.apply_scene(sc, path["points"] if path else [], lod_mode, say=say)
     mode = a.mist or (preset or {}).get("mist", "keep")
     box = None
     if mode == "cheap":
@@ -215,7 +305,7 @@ def main():
         f"engine {sc.render.engine} ({device}), file {os.path.basename(blend)}, camera {cam.name}")
     times = []
     t_all = time.perf_counter()
-    for i, f in enumerate([] if a.no_render else frames, 1):
+    for i, f in enumerate([] if (a.no_render or a.mask_only) else frames, 1):
         sc.frame_set(f)
         sc.render.filepath = os.path.join(out, "beauty", f"{f:04d}.png")
         t0 = time.perf_counter()
@@ -224,6 +314,9 @@ def main():
         times.append(round(dt, 3))
         say(f"frame {f} ({i}/{len(frames)}) {dt:.2f} s")
     total = time.perf_counter() - t_all
+    denoise_gpu = getattr(sc.cycles, "denoising_use_gpu", None) if sc.render.engine == "CYCLES" else None
+    engine = sc.render.engine
+    masks = render_masks(sc, frames, out, a.subject_mask) if (a.subject_mask and not a.no_render) else None
     mp4 = None
     if a.mp4 and times:
         scene_py = _load("scene")
@@ -236,13 +329,14 @@ def main():
     contiguous = frames == list(range(frames[0], frames[-1] + 1))
     info = {
         "tool": "tools/blender/blendscene.py", "scene": {"file": blend, "sha256": h.hexdigest(), "camera": cam.name},
-        "blender": bpy.app.version_string, "engine": sc.render.engine, "device": device, "look": None,
+        "blender": bpy.app.version_string, "engine": engine, "device": device, "look": None,
         "size": [W, H], "spec_size": list(spec_size), "fps": fps,
         "frame_count": sc.frame_end - sc.frame_start + 1, "frame_range": [sc.frame_start, sc.frame_end],
         "frames": [frames[0], frames[-1]] if contiguous else frames, "passes": [],
         "camera_path": os.path.abspath(a.camera_path) if a.camera_path else None,
         "seconds_per_frame": times, "mean_seconds_per_frame": round(sum(times) / len(times), 3) if times else None,
         "total_seconds": round(total, 2), "mp4": mp4, "preset": preset["name"] if preset else None,
+        **rp.profile(preset, a.presets_file), "denoising_use_gpu": denoise_gpu, "subject_mask": masks,
         "render_size": [W, H], "preset_skipped": skipped, "lod": lod, "mist": mist_info,
         "compositor_file_outputs_muted": muted, "rendered": not a.no_render,
     }

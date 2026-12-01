@@ -4,7 +4,8 @@
 #   tools/ci.sh --install                pip install requirements-ci.txt first (a fresh CI runner)
 #   tools/ci.sh [--install] -- ARGS...   unit tests ARGS instead of the whole suite, e.g. -- test_ark test_docs -v
 #   tools/ci.sh -h                       this text
-# Steps: python >= 3.10, `bash -n` on every shell script, the compose kit lint, the unit tests.
+# Steps: python >= 3.10, `bash -n` on every shell script, the compose kit lint, bench-v2 at the ci size (only where
+# Blender is installed), the unit tests.
 # Nothing is paid or sent anywhere: ARK_BASE points at a closed local port (tests/helpers.py does the same).
 # Tests that need Chrome, Playwright, rembg, cinecode, VieNeu or torch skip when those are missing.
 # Exit code: 0 every step passed, 1 a step failed, 2 usage error.
@@ -45,6 +46,20 @@ step "bash -n ok ($(echo "$scripts" | wc -w) scripts)"
 
 out=$(python3 tools/compose/inline.py --lint 2>&1) || fail "compose kit lint: $(echo "$out" | head -3)"
 step "$out"
+
+# bench-v2 at the ci size (#127, #131): the deterministic benchmark scene must still build (CPU only, renders nothing,
+# no GPU lock). Skipped when no Blender is found (WSL, cloud, GitHub CI). Scratch under out/ (never C:), removed after.
+if python3 tools/blender/blender.py find >/dev/null 2>&1; then
+  scratch="${FILM_CI_TMP:-$LAB/out/_ci}"
+  mkdir -p "$scratch" && scratch=$(mktemp -d "$scratch/bench-ci.XXXXXX") || fail "bench-v2 ci: no scratch folder"
+  out=$(python3 tools/blender/blender.py bench-scene --out "$scratch/scene" --size ci --load S 2>&1)
+  rc=$?
+  rm -rf "$scratch"
+  [ $rc = 0 ] || fail "bench-v2 ci (blender.py bench-scene --size ci --load S): $(echo "$out" | tail -3)"
+  step "bench-v2 ci: $(echo "$out" | grep '^bench-scene:' | sed 's/ -> .*//' | head -1)"
+else
+  step "bench-v2 ci skipped (no Blender)"
+fi
 
 if [ $# -gt 0 ]; then
   (cd tests && python3 -m unittest "$@") || fail "unit tests"

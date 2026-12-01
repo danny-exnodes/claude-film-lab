@@ -206,7 +206,7 @@ Render lại cùng 28 khung hai lần (cùng file, cùng preset, OptiX):
 | M | `eevee-fast` | 1920×1080 | 0,40 | 0,8 | 0,893 | 1,056 | **0,569** | 0,99 | trượt (chủ thể) |
 | M | `playblast-wb` | 1920×1080 | 0,50 | 1,0 | 0,227 | 0,83 | 0,14 | 0,54 | (xem chuyển động, không phải bản cuối) |
 | M | `playblast-eevee` | 1920×1080 | 0,36 | 0,7 | 0,826 | 1,363 | 0,537 | 1,04 | (xem chuyển động) |
-| M | `cycles-fast-cmist` | 1280×720 | 1,91 | 3,8 | 0,940 | 1,40 | 0,902 | 1,71 | trượt (sương compositor không lên, xem dưới) |
+| M | `cycles-fast-cmist` | 1280×720 | 1,91 | 3,8 | 0,940 | 1,40 | 0,902 | 1,71 | trượt (sương compositor quá mỏng, xem mục 6) |
 | L | `final` | 1920×1080 | 8,12 | 16,2 | 1 | 1 | 1 | 1 | tham chiếu |
 | L | `cycles-fast` | 1280×720 | 3,12 | 6,2 | 0,940 | 1,364 | 0,892 | 1,64 | trượt |
 | L | **`cycles-fast2`** | 1280×720 | **2,17** | **4,3** | 0,972 | 1,144 | 0,955 | 1,07 | **đạt → `picked`** |
@@ -232,5 +232,5 @@ Render lại cùng 28 khung hai lần (cùng file, cùng preset, OptiX):
 | 1 LOD đường bay | `lod-check --lod-mode path` trên bench M (`--lod camera`) và bản dời +100 m: số instance LOD0/LOD1 từng khung **trùng hệt**, 0 swap; render khung 60 hai bản: sai khác trung bình 0,14 mức (nhiễu) → đạt |
 | 4 Preset | `still s.json --size 1920x1080 --preset cycles-fast` → PNG 1920×1080; `render s.json --scene M#bench_camera --preset cycles-fast` → `render.json` preset `cycles-fast`, 1280×720, 8 spp → đạt |
 | 5 Bench | `bench` M/L ở trên; `flicker` trên mp4 25/30 fps: trước đây tua theo 24 fps lấy sai khung (25 fps: 21..26, 30 fps: 25..30 thay vì 20..25), nay chọn theo số khung → đúng ở mọi fps |
-| 6 Mist compositor | đồ thị đúng trên 5.3 (`ShaderNodeMix`/`ShaderNodeMath`, input 6/7 = `A_Color`/`B_Color`, output 2 = `Result_Color`; nay nối theo identifier); **nhưng ảnh render không có sương**: xem dưới |
+| 6 Mist compositor | đồ thị đúng trên 5.3 (`ShaderNodeMix`/`ShaderNodeMath`, input 6/7 = `A_Color`/`B_Color`, output 2 = `Result_Color`; nay nối theo identifier) và **chạy khi render**: bench S `--mist compositor`, khung 60, compositing bật/tắt khác tới 0,46 (xa mờ sương rõ) → đạt. Lưu ý: `--mist compositor` / `cycles-fast-cmist` trên file có hộp sương volume dùng `depth` mặc định 8 km nên sương gần như mất trên cảnh 2 km (bench M: mờ xa biến mất, flicker chủ thể 1,71) – cần suy `depth` từ mật độ volume bị thay (issue đề xuất) |
 | 7 Preset trong Blender | `TestPresetsInBlender` (Windows) 3/3 OK, không `preset_skipped` |

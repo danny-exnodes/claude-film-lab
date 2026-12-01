@@ -694,6 +694,8 @@ class Watcher:
         """A .glb that a watch rule routes (hunyuan3d-tests/<asset>/*.glb, ...): glbstep with a mesh sidecar and, when
         it is heavier than glb.preview_tris and Blender is found, a light preview made by web_glb.py export."""
         rv = self.review(unit)
+        cls = getattr(unit, "cls", None) or getattr(self, "cls", None) or {}    # the rule's asset + pipeline step (review-core)
+        step_kw = {k: v for k, v in (("asset", cls.get("asset")), ("pipeline_step", cls.get("step"))) if v}
         light = None
         try:
             if self.glb_opt("preview") and self.glb_opt("preview_from_glb"):
@@ -718,8 +720,8 @@ class Watcher:
             say(f"preview of {os.path.basename(path)} skipped ({type(e).__name__}: {e})")
         gs = load_glbstep()
         if gs is None:
-            return rv.step(label, glb=path, stats=glb_stats(path))
-        return gs.publish_glb(rv, label, path, preview=light)
+            return rv.step(label, glb=path, stats=glb_stats(path), **step_kw)
+        return gs.publish_glb(rv, label, path, preview=light, **step_kw)
 
     def export(self, unit, blend, rv, skip_if=None):
         """Headless Blender exports blend into the build's media folder (no copy): the full GLB, its light preview

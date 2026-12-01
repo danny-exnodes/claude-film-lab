@@ -381,6 +381,12 @@ class TestScene(FastCase):
         self.assertEqual(self.opt(self.calls()[-1], "--task"), "inspect")
 
     def test_check_deep_inspects_blend_assets_only(self):
+        # only fastcli's deep_check here: motioncli's (scene.py --pose-only) has its own tests (r4 integration)
+        only = mock.patch.object(self.bl, "CLI_MODULES", ("fastcli",))
+        fresh = mock.patch.object(self.bl, "_CLI", None)
+        only.start(), fresh.start()
+        self.addCleanup(only.stop)
+        self.addCleanup(fresh.stop)
         spec = self.tmp / "s.json"
         spec.write_text(json.dumps(shot(assets=[{"id": "set", "src": "set.blend"}, {"id": "hero", "src": "preset:giot"}])))
         code, so, err = self.run_cli("check", spec)

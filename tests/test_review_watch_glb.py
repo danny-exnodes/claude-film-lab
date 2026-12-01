@@ -215,7 +215,9 @@ class TestWatchConfig(TmpDirCase, unittest.TestCase):
                 mock.patch.object(watch.time, "sleep", lambda s: None), mock.patch("sys.stdout"):
             with mock.patch.dict(watch.__dict__, {"load_rules": fake}):
                 self.assertEqual(watch.main(["shk", "--once"]), 0)
-            self.assertEqual(seen, [[{"match": "x/(?P<asset>[a-z]+)/", "build": "{project}-{asset}"}]])
+            # Watcher() loads the default rules first (review-core), then main() merges watch.json's rules
+            self.assertEqual(seen[-1], [{"match": "x/(?P<asset>[a-z]+)/", "build": "{project}-{asset}"}])
+            self.assertTrue(all(x is None for x in seen[:-1]), seen)
             if "load_rules" not in watch.__dict__:
                 self.assertEqual(watch.main(["shk", "--once"]), 0, "without the rule engine: a warning, no route")
 

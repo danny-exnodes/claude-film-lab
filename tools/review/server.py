@@ -998,11 +998,19 @@ def validate_sys(ev):
     """A metrics or comfy event of monitor.py -> (type, clean dict). Raises BadEvent."""
     kind = ev.get("type")
     if kind == "metrics":
-        _sys_keys("metrics", ev, ("type", "t", "cpu", "ram_used", "ram_total", "gpus", "disks", "procs", "gpu_owner"))
+        _sys_keys("metrics", ev, ("type", "t", "cpu", "ram_used", "ram_total", "gpus", "disks", "procs", "gpu_owner",
+                                  "gpu_queue"))
         out = {"cpu": _sys_num("metrics: cpu", ev.get("cpu"), 0, 100),
                "ram_used": _sys_num("metrics: ram_used", ev.get("ram_used"), 0, BIG, True),
                "ram_total": _sys_num("metrics: ram_total", ev.get("ram_total"), 0, BIG, True),
-               "gpus": [], "disks": [], "procs": [], "gpu_owner": None}
+               "gpus": [], "disks": [], "procs": [], "gpu_owner": None, "gpu_queue": []}
+        for i, q in enumerate(_sys_list("metrics: gpu_queue", ev.get("gpu_queue"), 10)):   # jobs waiting for the GPU
+            _sys_keys(f"metrics: gpu_queue[{i}]", q, ("label", "since"))
+            label = q.get("label")
+            if not isinstance(label, str) or not GPU_OWNER.fullmatch(label):
+                raise BadEvent(f"metrics: gpu_queue[{i}].label must match {GPU_OWNER.pattern}")
+            out["gpu_queue"].append({"label": scrub(label, 60),
+                                     "since": _sys_num(f"metrics: gpu_queue[{i}].since", q.get("since"), 0, 1e11)})
         owner = ev.get("gpu_owner")
         if owner is not None:           # who holds the GPU lock (tools/gpu_run.py): a free-text label, tightly limited
             _sys_keys("metrics: gpu_owner", owner, ("label", "since"))

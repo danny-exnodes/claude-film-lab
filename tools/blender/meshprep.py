@@ -9,7 +9,9 @@ into a sculpt blank. Run by tools/blender/blender.py mesh-prep, never by hand:
    and the surface-net seams, one manifold skin;
 3. drop loose parts smaller than F (share of the vertices, default 0.002): debris of broken thin parts;
 4. retopology: QuadriFlow to N quads (default 20000; edge flow, no rig loops yet), or --decimate N triangles, or
-   neither (--quad-faces 0); QuadriFlow that fails falls back to decimate (prep.json says so);
+   neither (--quad-faces 0); QuadriFlow that fails falls back to decimate (prep.json says so). Before QuadriFlow the
+   mesh is scaled to a 50-unit longest side and vertices closer than 2e-4 there are merged (#200: Blender rejects
+   edges within 1e-4 per axis as "needs to be manifold"), then scaled back (prep.json "quadriflow_prep");
 5. write DIR/<NAME>_prep.glb (shape only), DIR/<NAME>_prep.blend (the prep mesh with a clay material + the raw mesh
    hidden in collection "source", the bake source) and DIR/prep.json (counts per stage, seconds, Blender version).
 Existing files are never replaced (exit 1). Progress lines start with "film-blender: ".
@@ -118,6 +120,47 @@ def drop_islands(ob, share):
     return bpy.context.view_layer.objects.active, len(keep), len(gone), removed_verts
 
 
+QF_NORM = 50.0          # QuadriFlow runs with the longest side scaled to this many units, then scaled back
+QF_MERGE = 2e-4         # merge distance in that frame (4e-6 of the longest side; the auto voxel is 1/300 of it)
+QF_CLOSE = 1e-4         # Blender's per-axis limit (compare_v3v3 in object_remesh.cc, mesh_is_manifold_consistent)
+
+
+def close_pairs(bm, limit=QF_CLOSE):
+    """Edges whose two vertices are within `limit` on every axis: what QuadriFlow rejects."""
+    return sum(1 for e in bm.edges if all(abs(a - b) <= limit for a, b in zip(e.verts[0].co, e.verts[1].co)))
+
+
+def quadriflow_prep(ob):
+    """Issue #200: Blender 5.3 QuadriFlow cancels with a misleading 'needs to be manifold' when two linked vertices
+    lie within 1e-4 (object units, per axis); the voxel remesh leaves a few such edges, so mesh-prep always fell back
+    to decimate. Scale the mesh so its longest side is QF_NORM (the limit is absolute: a small model would trip it on
+    every edge), merge vertices closer than QF_MERGE, and return the factor to undo after QuadriFlow + a report."""
+    import bmesh
+    from mathutils import Matrix
+    longest = max(ob.dimensions) or 1.0
+    k = QF_NORM / longest
+    ob.data.transform(Matrix.Scale(k, 4))
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    before_v, before_pairs = len(bm.verts), close_pairs(bm)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=QF_MERGE)
+    rep = {"scale": round(k, 6), "merge_dist_units": QF_MERGE, "merge_dist_m": round(QF_MERGE / k, 8),
+           "close_pairs_before": before_pairs, "close_pairs_left": close_pairs(bm),
+           "verts_merged": before_v - len(bm.verts),
+           "nonmanifold_edges_after": sum(1 for e in bm.edges if not e.is_manifold)}
+    bm.to_mesh(ob.data)
+    bm.free()
+    ob.data.update()
+    return k, rep
+
+
+def unscale(ob, k):
+    from mathutils import Matrix
+    ob.data.transform(Matrix.Scale(1.0 / k, 4))
+    ob.data.update()
+    bpy.context.view_layer.update()     # ob.dimensions (prep.json, the GLB) reads the evaluated bounding box
+
+
 def clay(ob):
     m = bpy.data.materials.new("Clay")
     m.use_nodes = True
@@ -177,15 +220,19 @@ def main():
         method, target = "decimate", DEC
     elif QUAD > 0:
         method, target = "quadriflow", QUAD
+        k, rep["quadriflow_prep"] = quadriflow_prep(ob)
+        say(f"quadriflow prep: merged {rep['quadriflow_prep']['verts_merged']} verts "
+            f"({rep['quadriflow_prep']['close_pairs_before']} too-short edges)")
         before = len(ob.data.polygons)
         activate(ob)
         try:
             res = bpy.ops.object.quadriflow_remesh(mode="FACES", target_faces=QUAD, use_mesh_symmetry=False,
                                                    use_preserve_sharp=False, use_preserve_boundary=False,
                                                    smooth_normals=True, seed=0)
-            ok = "FINISHED" in res and len(ob.data.polygons) != before
+            ok = "FINISHED" in res and 0 < len(ob.data.polygons) != before
         except (RuntimeError, TypeError) as e:
             ok, res = False, str(e).strip().splitlines()[-1:]
+        unscale(ob, k)
         if not ok:
             rep["notes"].append(f"QuadriFlow failed ({res}): decimated to {QUAD * 2} triangles instead")
             say(rep["notes"][-1])

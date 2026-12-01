@@ -40,6 +40,31 @@ def gray(path, x, y):
     return v if isinstance(v, (int, float)) else v[0]
 
 
+def uv_sphere(r=1.0, nu=48, nv=24):
+    """A closed UV sphere (outward winding, glTF Y up): its voxel remesh trips Blender 5.3 QuadriFlow without #200."""
+    import numpy as np
+    V = [[0.0, r, 0.0]]
+    for i in range(1, nv):
+        th = np.pi * i / nv
+        for j in range(nu):
+            ph = 2 * np.pi * j / nu
+            V.append([r * np.sin(th) * np.cos(ph), r * np.cos(th), r * np.sin(th) * np.sin(ph)])
+    V.append([0.0, -r, 0.0])
+    last = len(V) - 1
+
+    def ring(i, j):
+        return 1 + (i - 1) * nu + j % nu
+    F = []
+    for j in range(nu):
+        F.append([0, ring(1, j + 1), ring(1, j)])
+        F.append([last, ring(nv - 1, j), ring(nv - 1, j + 1)])
+    for i in range(1, nv - 1):
+        for j in range(nu):
+            a, b, c, d = ring(i, j), ring(i, j + 1), ring(i + 1, j + 1), ring(i + 1, j)
+            F += [[a, b, c], [a, c, d]]
+    return np.array(V), np.array(F)
+
+
 @unittest.skipUnless(BLENDER, f"Blender not found ({_WHY})")
 class TestBlenderRender(helpers.TmpDirCase, unittest.TestCase):
     def setUp(self):
@@ -280,6 +305,22 @@ class TestBlenderRender(helpers.TmpDirCase, unittest.TestCase):
         for name in ("box_v01_prep.glb", "box_v01_prep.blend", "compare.png", "turntable/still_front.png"):
             self.assertTrue((out / name).is_file(), name)
         print(f"\n  real mesh-prep: {rep['prep']['blender']['retopo']} {rep['prep']['blender']['seconds']}")
+
+    def test_mesh_prep_quadriflow_runs_after_the_voxel_remesh(self):
+        # issue #200: Blender 5.3 QuadriFlow refused every voxel-remeshed mesh ("needs to be manifold"; really two
+        # linked vertices within 1e-4 per axis); meshprep.py merges them in a size-normalised frame: QuadriFlow runs
+        from test_blender_mesh import write_glb
+        raw = write_glb(self.tmp / "ball_raw_v01.glb", [uv_sphere(r=1.3)])
+        out = self.tmp / "prep"
+        r = self.cli("mesh-prep", raw, "--out", out, "--quad-faces", "800", "--no-turntable")
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+        prep = json.loads((out / "prep.json").read_text(encoding="utf-8"))
+        self.assertEqual(prep["retopo"]["method"], "quadriflow", prep["notes"])
+        self.assertEqual(prep["quadriflow_prep"]["close_pairs_left"], 0, prep["quadriflow_prep"])
+        final = prep["stages"]["final"]
+        self.assertGreater(final["quads"], 0.95 * final["faces"])
+        self.assertTrue(300 < final["faces"] < 3000, final)
+        self.assertAlmostEqual(max(final["dims"]), 2.6, delta=0.1)     # scaled back to the input size
 
 
 MAKE_SCENE = textwrap.dedent('''

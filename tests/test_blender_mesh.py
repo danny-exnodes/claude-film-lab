@@ -479,6 +479,11 @@ class TestMeshprepScript(unittest.TestCase):
         self.assertIn("refusing:", src)
         self.assertIn("quadriflow_remesh", src)
         self.assertIn('"VOXEL"', src)
+        # #200: short edges merged in a size-normalised frame before QuadriFlow, the mesh scaled back after it
+        q = src.index("quadriflow_remesh(mode=")
+        self.assertLess(src.index("k, rep[\"quadriflow_prep\"] = quadriflow_prep(ob)"), q)
+        self.assertGreater(src.rindex("unscale(ob, k)"), q)
+        self.assertIn("bmesh.ops.remove_doubles", src)
 
 
 if __name__ == "__main__":

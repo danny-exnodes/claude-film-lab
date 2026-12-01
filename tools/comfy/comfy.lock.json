@@ -45,36 +45,36 @@
   "tools": [
     {
       "name": "instant-meshes",
-      "version": null,
+      "version": "20191103",
       "home": "https://github.com/wjakob/instant-meshes",
-      "url": null,
-      "size": null,
-      "sha256": null,
-      "exe": null,
-      "license": null,
-      "note": "V2-B1 R01 (retopo): chưa chọn bản, chưa tải; giấy phép kiểm trên repo trước khi xin duyệt"
+      "url": "https://instant-meshes.s3.eu-central-1.amazonaws.com/Release/instant-meshes-windows.zip",
+      "size": 1401791,
+      "sha256": "c9f6217e83ea90f98a8cd54cf82dac88420df20cf197e7a4ef2bef81c5ae068d",
+      "exe": "instant-meshes.exe",
+      "license": "BSD-3-Clause (LICENSE.txt of wjakob/instant-meshes)",
+      "note": "V2-B1 R01 (#202), installed 2026-12-01 (owner approved): the author's Windows build linked from the README (no release tag; version = its S3 Last-Modified 2019-11-03); unpack, then copy 'Instant Meshes.exe' to instant-meshes.exe (exe sha256 f1fe5b5f56d1002ae61dbd76a3fd646229fc1fe15322e7a3744f8ce442c76b2d); CLI: -d -r 4 -p 4 -f <quads/4> -o out.obj in.obj (pure quad output = 4x -f); no curvature-adaptive density"
     },
     {
-      "name": "quadwild",
-      "version": null,
-      "home": "https://github.com/nicopietroni/quadwild",
-      "url": null,
-      "size": null,
-      "sha256": null,
-      "exe": null,
-      "license": null,
-      "note": "V2-B1 R01 (retopo có ràng buộc vòng cạnh): chưa chọn bản, chưa tải"
+      "name": "quadwild-bimdf",
+      "version": "0.0.2",
+      "home": "https://github.com/cgg-bern/quadwild-bimdf",
+      "url": "https://github.com/cgg-bern/quadwild-bimdf/releases/download/v0.0.2/windows-binaries.zip",
+      "size": 2922485,
+      "sha256": "006c98d5e52d4992b70e929c5b95237efaa35aae8eb293bb0e6c3b933e569424",
+      "exe": "quadwild.exe",
+      "license": "GPL-3.0 (run as a separate program, not linked)",
+      "note": "V2-B1 R01 (#202), installed 2026-12-01 (owner approved): replaces the planned nicopietroni/quadwild entry (QuadWild-BiMDF is its maintained successor with Windows binaries); two steps from the tool folder: quadwild.exe <mesh.obj> 2 config/prep_config/basic_setup_Organic.txt, then quad_from_patches.exe <mesh>_rem_p0.obj 1 config/main_config/flow.txt (writes beside the mesh; exits 3 even when the quad mesh is written)"
     },
     {
       "name": "autoremesher",
-      "version": null,
+      "version": "1.0.0",
       "home": "https://github.com/huxingyi/autoremesher",
-      "url": null,
-      "size": null,
-      "sha256": null,
-      "exe": null,
-      "license": null,
-      "note": "V2-B1 R01 (retopo tứ giác): chưa chọn bản, chưa tải"
+      "url": "https://github.com/huxingyi/autoremesher/releases/download/1.0.0/autoremesher-1.0.0-win32-x86_64.zip",
+      "size": 21597475,
+      "sha256": "cfeab5ca09381bef5d50ed196aa80c15790e84f78080948ba68a8482460d3bbf",
+      "exe": "autoremesher.exe",
+      "license": "MIT (from 1.0.0; the betas were GPL-3)",
+      "note": "V2-B1 R01 (#202), installed 2026-12-01 (owner approved 1.0): the zip holds autoremesher-ci-win32-x86_64.zip, unpack both (exe sha256 630b06c0c49d8957e4e2cd919c6214edfdd427335c41d05cb8a89bfc321bbedc); CLI: -i in.obj -o out.obj --report r.txt --target-quads N --adaptivity 0..1; 1.1.0/1.2.0 exist (better quad extraction, --anisotropy) but were not approved"
     },
     {
       "name": "ftetwild",

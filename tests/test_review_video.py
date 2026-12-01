@@ -359,6 +359,68 @@ class TestDownloadsAndZip(VideoServerCase):
                 self.app.zips.release()
         self.assertEqual(self.request("POST", f"/api/builds/{bid}/zip", b"")[0], 405)
 
+    def raw_get(self, path):
+        """Every byte the server sends for a GET (headers + body) until it closes or resets the connection."""
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.app.public_port), timeout=5)
+        data = b""
+        try:
+            s.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+            while True:
+                try:
+                    chunk = s.recv(65536)
+                except (ConnectionResetError, ConnectionAbortedError):
+                    break
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            s.close()
+        return data
+
+    def test_zip_with_an_unreadable_file_or_a_broken_read(self):
+        # #122: a file locked/deleted after the listing must not append a JSON 500 inside the 200 zip stream
+        bid = "b1"
+        for n in ("a.png", "b.png", "c.png"):
+            (self.media / bid / n).write_bytes(n.encode() * 10)
+        self.ok({"type": "build", "build": bid})
+        real_open = open
+
+        def locked(path, *a, **k):
+            if str(path).endswith("b.png"):
+                raise PermissionError(13, "locked", str(path))
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", locked):
+            code, _, body = self.get(f"/api/builds/{bid}/zip")
+        self.assertEqual(code, 200)
+        z = zipfile.ZipFile(io.BytesIO(body))
+        self.assertEqual(z.namelist(), [f"{bid}/a.png", f"{bid}/c.png", f"{bid}/_MISSING.txt"])
+        self.assertIn(f"{bid}/b.png", z.read(f"{bid}/_MISSING.txt").decode())
+
+        class Broken(io.BytesIO):
+            def read(self, *a):
+                raise OSError(5, "I/O error")
+
+        def broken(path, *a, **k):
+            return Broken() if str(path).endswith("b.png") else real_open(path, *a, **k)
+        with mock.patch("builtins.open", broken):
+            raw = self.raw_get(f"/api/builds/{bid}/zip")
+        self.assertTrue(raw.startswith(b"HTTP/1.") and b" 200 " in raw.split(b"\r\n", 1)[0], raw[:80])
+        self.assertEqual(raw.count(b"HTTP/1."), 1, "no second status line inside the zip")
+        self.assertNotIn(b"server error", raw)
+        with self.assertRaises(zipfile.BadZipFile, msg="a cut zip never opens as a valid zip missing a file"):
+            zipfile.ZipFile(io.BytesIO(raw.split(b"\r\n\r\n", 1)[1]))
+        with mock.patch.object(server, "zip_deadline", lambda total: -1.0):     # over the total time limit at once
+            raw = self.raw_get(f"/api/builds/{bid}/zip")
+        self.assertEqual(raw.count(b"HTTP/1."), 1)
+        self.assertNotIn(b"server error", raw)
+        with self.assertRaises(zipfile.BadZipFile):
+            zipfile.ZipFile(io.BytesIO(raw.split(b"\r\n\r\n", 1)[1]))
+        self.assertGreaterEqual(server.zip_deadline(0), server.ZIP_MIN_SECONDS)
+        self.assertEqual(server.zip_deadline(10 * server.ZIP_MIN_RATE * server.ZIP_MIN_SECONDS),
+                         10 * server.ZIP_MIN_SECONDS)
+        self.assertEqual(self.get(f"/api/builds/{bid}/files")[0], 200, "the server still answers")
+
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_zip_never_follows_links(self):
         bid = "b1"

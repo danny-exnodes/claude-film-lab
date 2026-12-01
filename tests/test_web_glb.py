@@ -474,6 +474,13 @@ BLENDER = real_blender()
 class TestWebGlbBlender(TmpDirCase, unittest.TestCase):
     """Background Blender, CPU, no render; outputs in the test's temp folder (set TMP/TEMP off C:)."""
 
+    def setUp(self):
+        super().setUp()
+        # the temp folder is a lab root for web_glb's path check (#99): with TMP on C: it is otherwise refused
+        env = mock.patch.dict(os.environ, {"FILM_OUT_ROOTS": str(self.tmp)})
+        env.start()
+        self.addCleanup(env.stop)
+
     @classmethod
     def setUpClass(cls):
         import tempfile

@@ -62,13 +62,13 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 LAB = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_URL = "http://127.0.0.1:8791"
-BUILD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BUILD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 TIMEOUT = 2.0
 QUIET_AFTER_TIMEOUT = 15.0
 ALWAYS = ("build", "render", "done", "fail", "video", "mark")
 TEXT_FIELDS = {"title": 200, "label": 200, "message": 500, "project": 100, "engine": 60, "prompt": 2000,
                "model": 120, "workflow": 60, "note": 500}                                   # server.py MAX_STR
-FOLDER_RE = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,47}(/[a-z0-9][a-z0-9._-]{0,47}){0,2}$")    # server.py FOLDER_RE
+FOLDER_RE = re.compile(r"^[a-z0-9_][a-z0-9._-]{0,47}(/[a-z0-9][a-z0-9._-]{0,47}){0,2}\Z")    # server.py FOLDER_RE
 VIDEO_KINDS = ("render", "clip", "turntable", "preview", "motion", "draft", "final", "other")
 MARK_STATUSES = ("approved", "redo", "running", "done", "clear")
 VIDEO_MARKS = ("approved", "rejected", "clear")
@@ -80,8 +80,8 @@ BELOW_NORMAL = 0x00004000          # Windows BELOW_NORMAL_PRIORITY_CLASS (ffmpeg
 FFMPEG_TIMEOUT = 600
 NAME_BAD = re.compile(r"[^A-Za-z0-9._-]+")
 # The same as server.py (a test keeps them equal): tags, image metadata of a step, detail of a job.
-TAG_GROUP = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
-TAG_VALUE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+TAG_GROUP = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
+TAG_VALUE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}\Z")
 # Group names that are keys of every JavaScript object ({}.constructor ...): refused, the dashboard would break.
 RESERVED_GROUPS = frozenset({"constructor", "prototype", "__proto__", "tostring", "valueof", "hasownproperty",
                              "isprototypeof", "tolocalestring"})
@@ -1001,7 +1001,7 @@ def load_pipelines(path=None):
         return out
     if not isinstance(doc, dict):
         return out
-    sid = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+    sid = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
     out["sections"] = [list(x) for x in doc.get("sections") or []
                        if isinstance(x, list) and len(x) == 2 and sid.match(str(x[0]))]
     pipes = doc.get("pipelines") if isinstance(doc.get("pipelines"), dict) else {}

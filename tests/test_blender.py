@@ -518,6 +518,9 @@ if argv == ["--version"]:
 if os.environ.get("FAKE_BLENDER_FAIL") == "early":
     print("Error: Python: Traceback ... spec problem", flush=True)
     sys.exit(1)
+if os.environ.get("FAKE_BLENDER_FAIL") == "nogpu":          # tools/blender/gpudevice.py no_gpu() (#115)
+    print("film-blender: no GPU: Cycles found no OPTIX device (fake)", flush=True)
+    sys.exit(4)
 rest = argv[argv.index("--") + 1:]
 opt = {}
 i = 0
@@ -568,7 +571,8 @@ mp4 = None
 if "mp4" in opt:
     open(opt["mp4"], "wb").write(b"fake mp4")
     mp4 = {"file": "beauty.mp4", "encoder": "blender"}
-info = {"engine": "CYCLES" if engine == "cycles" else "BLENDER_EEVEE", "device": "fake", "look": opt.get("look", shot["look"]),
+info = {"engine": "CYCLES" if engine == "cycles" else "BLENDER_EEVEE",
+        "device": os.environ.get("FAKE_BLENDER_DEVICE") or ("OPTIX: fake" if engine == "cycles" else "GPU (EEVEE)"), "look": opt.get("look", shot["look"]),
         "size": [W, H], "fps": fps, "frame_count": n, "frames": frames, "seconds_per_frame": [0.01] * len(frames),
         "mean_seconds_per_frame": 0.01, "blender": "5.3.0", "passes": passes, "mp4": mp4,
         "env_gpu_held": os.environ.get("FILM_GPU_HELD"),

@@ -89,6 +89,7 @@ function quantile(sorted, q) {
 // its size until it stops growing (a small dense part does not hide a wide sparse terrain; sentinel vertices 50 km
 // away stay out). Same rule as tools/blender/web_glb.py robust_box. -> box or null.
 export function robustBox(points, lo = 0.01, hi = 0.99, near = 1) {
+  points = finitePoints(points);                       // like web_glb.robust_box: a NaN/Infinity vertex is dropped
   const n = Math.floor(points.length / 3);
   if (!n) return null;
   let min = [0, 0, 0], max = [0, 0, 0];
@@ -116,6 +117,20 @@ export function robustBox(points, lo = 0.01, hi = 0.99, near = 1) {
     if (same) break;
   }
   return { min, max };
+}
+
+// Flat xyz points without the points that have a non-finite coordinate (the input itself when all are finite).
+function finitePoints(points) {
+  const n = Math.floor(points.length / 3);
+  let bad = 0;
+  for (let i = 0; i < 3 * n; i++) if (!Number.isFinite(points[i])) { bad++; break; }
+  if (!bad) return points;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const x = points[3 * i], y = points[3 * i + 1], z = points[3 * i + 2];
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) out.push(x, y, z);
+  }
+  return new Float64Array(out);
 }
 
 export function boxSize(b) { return b ? [0, 1, 2].map((a) => b.max[a] - b.min[a]) : [0, 0, 0]; }
@@ -242,11 +257,17 @@ export function pickTrailBones(names, max = 6) {
   for (const x of scored) {
     const stem = x.n.replace(/[._-]?\d+$/, '');
     const dup = out.findIndex((o) => o.replace(/[._-]?\d+$/, '') === stem && /\d$/.test(o) && /\d$/.test(x.n));
-    if (dup >= 0) { if (x.n > out[dup]) out[dup] = x.n; continue; }
+    // the highest number, not the last string: tail_11 is after tail_9
+    if (dup >= 0) { if (chainIndex(x.n) > chainIndex(out[dup])) out[dup] = x.n; continue; }
     out.push(x.n);
     if (out.length >= max) break;
   }
   return out;
+}
+
+function chainIndex(name) {
+  const m = /(\d+)$/.exec(name);
+  return m ? Number(m[1]) : -1;
 }
 
 export function fmtMB(bytes) {

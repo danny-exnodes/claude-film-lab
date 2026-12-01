@@ -8,7 +8,7 @@ label and rig it, they never remesh or smooth it.
         Blender (tools/blender/meshclean.py, CPU): loose debris dropped, doubles merged, holes filled, normals out;
         no remesh, no smoothing -> <name>_clean.glb/.blend + clean.json; on the CPU side clean_report.json (mesh report
         raw vs clean, dropped share, silhouette IoU raw/clean/concept, warnings) and compare.png. The GPU lock only
-        with --turntable (a clay turntable of the clean mesh).
+        for the --turntable render (a clay turntable of the clean mesh); the clean itself never holds it.
   python tools/blender/blender.py mesh-regions <clean.glb> --out <dir> [--radius 0.075] [--voxel auto|SIZE]
                                   [--thin 0.035] [--zones zones.json] [--max-clumps 80] [--spacing S] [--concept c.png]
                                   [--dry-run] [--review BUILD]
@@ -186,24 +186,21 @@ def _clean_claimed(a, bl, mc, cmd, name, look, stills, raw_mesh, concept, tt_out
         except (OSError, ValueError, KeyError, TypeError):
             raise bl.Failed(f"Blender finished but wrote no readable {os.path.join(a.out, 'clean.json')}")
 
-    if a.turntable:
-        with bl.gpu_turn(a, hook):         # meshclean.py and the turntable under one GPU turn
-            cj, glb = run_clean()
-            if hook:
-                hook.update(0.3, "clay turntable", force=True)
-            seconds = a.frames / bl.TURNTABLE_FPS if a.frames is not None else 4.0
-            data = bl.turntable_spec(glb, look, seconds, stills=stills, front=a.front, engine=a.engine)
-            errors = bl.spec.validate(data, os.getcwd())
-            if errors:
-                raise bl.Failed("turntable: " + "; ".join(errors))
-            os.makedirs(tt_out)
-            import argparse
-            ns = argparse.Namespace(cmd="turntable", asset=glb, out=tt_out, dry_run=False, preview=a.preview,
-                                    size=None, samples=a.samples, timeout=a.timeout)
-            path, extra, ff, mp4 = bl._turntable_files(ns, data)
-            tt = bl._turntable_render(ns, look, stills, path, data["engine"], extra, ff, mp4, name + "_clean", None)
-    else:
-        cj, glb = run_clean()
+    cj, glb = run_clean()                  # meshclean.py: CPU work, no GPU lock (#115)
+    if a.turntable:                        # the turntable takes the GPU lock itself (render_into)
+        if hook:
+            hook.update(0.3, "clay turntable", force=True)
+        seconds = a.frames / bl.TURNTABLE_FPS if a.frames is not None else 4.0
+        data = bl.turntable_spec(glb, look, seconds, stills=stills, front=a.front, engine=a.engine)
+        errors = bl.spec.validate(data, os.getcwd())
+        if errors:
+            raise bl.Failed("turntable: " + "; ".join(errors))
+        os.makedirs(tt_out)
+        import argparse
+        ns = argparse.Namespace(cmd="turntable", asset=glb, out=tt_out, dry_run=False, preview=a.preview,
+                                size=None, samples=a.samples, timeout=a.timeout)
+        path, extra, ff, mp4 = bl._turntable_files(ns, data)
+        tt = bl._turntable_render(ns, look, stills, path, data["engine"], extra, ff, mp4, name + "_clean", None)
     try:
         cV, cF, _ = mc.read_glb(glb)
     except mc.GlbError as e:

@@ -809,6 +809,17 @@ def run_blender(cmd, cwd, timeout, runner=subprocess.run):
     return r.returncode == 0, tail
 
 
+def _load_pathsafe():
+    """tools/pathsafe.py (the lab's output path rules, #99), or None when this checkout has none."""
+    path = os.path.join(LAB, "tools", "pathsafe.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("film_pathsafe_webglb", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_glbstep():
     spec = importlib.util.spec_from_file_location("film_review_glbstep", GLBSTEP)
     mod = importlib.util.module_from_spec(spec)
@@ -838,6 +849,11 @@ def cmd_export(a, runner=subprocess.run):
     a.lod = a.lod or "off"
     if a.max_tris and a.max_tris < 1000:
         raise WebGlbError("--max-tris must be >= 1000")
+    ps = _load_pathsafe()
+    for what, val in (("--out", a.out), ("--full-out", a.full_out)):
+        why = ps.check_output(val, what=what) if ps and val else None
+        if why:                 # #99: a relative --out from a folder on C: (or C:x, \x) would put the GLB on C:
+            raise WebGlbError(why)
     out = os.path.abspath(a.out)
     if not out.lower().endswith(".glb"):
         raise WebGlbError("--out must end in .glb")

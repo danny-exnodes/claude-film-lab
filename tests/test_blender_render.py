@@ -95,7 +95,7 @@ class TestBlenderRender(helpers.TmpDirCase, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
         info = json.loads((self.tmp / "c.render.json").read_text(encoding="utf-8"))
         self.assertEqual(info["engine"], "CYCLES")
-        self.assertTrue(info["device"])
+        self.assertRegex(info["device"], r"^(OPTIX|CUDA): ", "Cycles on the GPU, never the CPU (#115)")
 
     def test_keyframes_other_size(self):
         out = self.tmp / "kf"

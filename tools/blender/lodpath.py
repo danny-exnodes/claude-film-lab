@@ -263,7 +263,10 @@ def add_path_lod(ng, lodpath_obj, scale=1.0):
     outs = [l.to_socket for l in dist.outputs["Value"].links]
     pi = ng.nodes.new("GeometryNodeObjectInfo")
     pi.name = "film_lodpath_info"
-    pi.transform_space = "ORIGINAL"
+    # RELATIVE: the path points (world coordinates in an identity-transform object) are brought into the host's
+    # space, where the scatter positions are. ORIGINAL left them in world space: a moved/scaled host (every asset
+    # placed by scene.py with pos/scale) measured LOD distances from a shifted path (#122 review, checked in 5.3).
+    pi.transform_space = "RELATIVE"
     pi.inputs["Object"].default_value = lodpath_obj
     if "As Instance" in pi.inputs:
         pi.inputs["As Instance"].default_value = False

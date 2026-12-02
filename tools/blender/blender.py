@@ -104,7 +104,9 @@ CLI_MODULES = ("motioncli", "fastcli", "scenecli", "creature", "benchcli")   # t
 # cli-ext: tools/blender/scenecli.py
 # cli-ext: tools/blender/creature.py
 # cli-ext: tools/blender/benchcli.py
+# cli-ext: tools/blender/mcp_session.py
 _CLI = None
+CLI_MODULES += ("mcp_session",)                 # mcp-session (#232)
 
 
 class _Host:

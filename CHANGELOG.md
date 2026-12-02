@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-02
+
 ### Đợt 3 – dọn issue trước khi chốt mốc (2026-12-02)
 - Sửa: `mesh-prep` vá vòng cạnh hở trước voxel remesh – lưới hở từng trả về rỗng và giữ mảnh vụn làm model (IoU 0,38 →
   0,99; `prep.json` có `holes`) (#189).
@@ -78,6 +80,30 @@
   (R01–R07, kiến trúc hero / production / proxy / khối cứng / groom / vi hình học, thang 10 công đoạn Chúc Long, 33 thí
   nghiệm, ma trận tự động hoá, kho mẫu miễn phí có giấy phép, quy tắc model trên C: đăng ký tập trung trong
   `comfy.lock.json`); nghiên cứu nền `docs/superpowers/research/2026-12-01-v2-b1-*.md`.
+
+### Round 4 – đợt issue #78–#112 (2026-11-27 → 2026-12-01, PR #116, #117, #123)
+- GPU: `gpu_run.py` có hàng đợi vé FIFO, `status` in hàng chờ, `--priority`, khe thứ hai cho việc nhẹ (`--light --vram
+  GB`), `bash`/`sh` trên Windows chạy bằng Git Bash, cổng `--cuda-env`; `tools/pathsafe.py` chặn đường dẫn tương đối ghi
+  ra C: (#90, #107, #99, PR #116). `tools/gpu_health.py` + doctor dòng `gpu-tdr`, `gpu-resets`, `bugcheck` (#100, #102).
+- ComfyUI: phát hiện server tắt giữa job, file job + `run --resume`, chặn `start`/`free` ngang, nhật ký sự kiện (#91); ước
+  lượng H3 và timeout tự động (#100); `comfy.py run moge|moge-pano|da3|trellis2` (#96, #101); `qwen-edit --lora` (#97);
+  `hybrid.py --ref-mode`, prompt riêng từng khung khoá, khung khoá từ `.blend` có sẵn (#95).
+- Blender: `camera.dof` và rack focus theo keyframe, `--no-dof` (#79); unwrap góc quay + kiểm nhảy góc trong `check`
+  (#111); thư viện rig `tools/blender/rigs/` (cánh, chân, thân rắn, lò xo), `motion-check`, `motion-test`, G2 đòi motion
+  test (#86); preset render, `playblast`, `bench`, `--segment`, LOD theo đường bay, sương `cheap|compositor` (#108–#110);
+  `gui`, `mcp-status`, `mcp-patch`, `mcp_call.py` (#112).
+- Sinh vật "phôi là chính": `mesh-clean`, `mesh-regions`, `auto-rig`, `mesh-prep --kind`, `tools/comfy/project_paint.py`
+  (#97); `tools/geo3d/` cho Hunyuan3D-Part, UniRig, Hunyuan3D-Omni (#98).
+- Bối cảnh: `tools/env/` (pano, sa bàn, kit, scatter, hành lang chi tiết) (#96, #101); `tools/georef.py` dựng sa bàn từ dữ
+  liệu mở Copernicus DEM, WorldCover, Sentinel-2, OSM, href STAC chỉ từ nguồn đã biết, giải nén TIFF có giới hạn (#104);
+  bối cảnh dựng từ cảnh style frame đã duyệt + cổng `styleframes.py compare --board` (#94).
+- Compose/TOON: keyframe chung (`C.keys`: bezier, hold), camera nhiều key, rack focus (#92).
+- Review: cây Dự án → Tập → Mục, lưu trữ build (`archive|unarchive|tree`), trang Tài sản với bước quy trình, mục Video có
+  so sánh hai bản (#80–#82); GLB xem trước nhẹ, sidecar lưới, ngân sách tam giác, `tools/blender/web_glb.py`, nút chuyển
+  động (#78, #84, #87, #105); `publish-image`, link tải `?dl=1`, `tags.json` vào image (#83, #106, PR #117); hàng chờ GPU
+  trên bảng theo dõi (#90).
+- `drive_sync.py`: an toàn với console cp1252, `plan --state/--core`, `save --modified`, `pack|unpack` thư mục làm việc,
+  mẫu `templates/episode/HANDOFF.md` (#85, #103).
 
 ## [1.6.0] - 2026-11-27
 
@@ -721,7 +747,8 @@ Claude Code cloud với BytePlus ModelArk và cinecode.
 - N agent tạo ảnh song song có thể vượt trần ngân sách tối đa N−1 request.
 - Lồng tiếng tiếng Việt chạy local (#8) chưa có.
 
-[Unreleased]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.3.0...v1.4.0

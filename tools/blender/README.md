@@ -70,9 +70,15 @@ python tools/blender/blender.py turntable <model>.glb --out <thư mục>
 python tools/blender/blender.py turntable <model>.blend#<Collection> --out <thư mục> --look realistic --frames 72 \
     --samples 64 [--fill 0.7] [--front 180] [--stills front,34,side,head] [--hdri <studio>.hdr]   # turntable duyệt G2
 python tools/blender/blender.py lookbook --out <thư mục> [--spec S] [--frame N] [--size 960x540]
-python tools/blender/blender.py mesh-check <mesh>.glb [--concept <concept>.png] [--view front|side|back] [--sheet s.png] [--json r.json]
+python tools/blender/blender.py mesh-check <mesh>.glb [--concept <concept>.png] [--view front|side|back] [--sheet s.png] [--json r.json] \
+    [--fov 20 [--yaw-search 10:5]] [--porosity] [--vcol] [--fix-vcol <mới>.glb [--vcol-decode auto|1|2]]
 python tools/blender/blender.py mesh-prep <c>_raw_v01.glb --out <thư mục> [--concept <concept>.png] [--voxel auto|SIZE|0] \
-    [--quad-faces 20000 | --decimate N] [--min-island 0.002] [--no-turntable] [--stills front,34,side] [--frames 72] [--preview]
+    [--quad-faces 20000 | --decimate N] [--min-island 0.002] [--keep-zone zones.json [--keep-min-verts 30]] [--no-turntable] \
+    [--stills front,34,side] [--frames 72] [--preview]
+python tools/blender/blender.py retopo <lưới kín>.glb|.obj|.blend --out <thư mục> [--object TÊN] [--faces 70000] [--adaptivity 1] \
+    [--from-obj <đã remesh>.obj] [--labels regions.npz --drop-labels horn_l,horn_r] [--bands 10] [--remesher-timeout 1800]
+python tools/blender/blender.py uv <thân>.blend --out <thư mục> [--object TÊN] [--regions uv_regions.json] [--thin-group part_thin] \
+    [--px-per-m 200] [--overlap-res 1024] [--check-only]
 ```
 
 ### Phôi từ ảnh (`mesh-prep`, `mesh-check`)
@@ -96,6 +102,44 @@ Mesh ảnh → 3D (`tools/comfy/comfy.py run hunyuan3d`) là "súp tam giác": k
    không kín, mảnh rời, IoU < 0,85, tỉ lệ lệch > 10 %).
 
 `mesh-check` làm bước 1 và 4 cho một GLB bất kỳ, không Blender, không GPU (`--sheet`, `--json` để ghi file; không ghi đè).
+Phần chọn thêm (không có cờ thì báo cáo giữ nguyên khoá cũ):
+- `--fov ĐỘ [--yaw-search ĐỘ[:BƯỚC]]` (#167): bóng **phối cảnh** qua máy quay lỗ kim (ảnh concept là ảnh phối cảnh; bóng
+  trực giao từng chấm 0,57 cho con đúng 0,91), dò góc xoay quanh trục đứng, báo góc tốt nhất (`perspective` trong JSON).
+- `--porosity` (#167): độ rỗ của phôi thô: tỉ lệ cạnh hở (cả lưới và theo 5 dải dọc trục dài nhất), lỗ nhìn xuyên của ba
+  bóng (front/side/back), một điểm `score` để chọn seed (0 = kín; > 0,05 cảnh báo). Lỗ không xuyên chỉ hiện ở cạnh hở.
+- `--vcol` (#146): màu đỉnh `COLOR_0` (glTF quy định tuyến tính) bị mã hoá sRGB một hay hai lần (TRELLIS.2). Không có ảnh
+  đối chiếu thì chỉ là **phỏng đoán** theo phân bố giá trị (`suspect_once`/`suspect_twice`: mỗi lần mã hoá nâng vùng
+  tối; model trắng/pastel cũng bị nghi) – xem model trước khi sửa. `meshcheck.vcol_encoding(colors, reference=...)`
+  cho kết luận chắc khi có màu tuyến tính đúng của cùng các đỉnh.
+- `--fix-vcol <mới>.glb [--vcol-decode auto|1|2]`: ghi bản sao chỉ đổi byte của `COLOR_0` (giải mã sRGB 1–2 lần, alpha
+  và hình học giữ nguyên, không bake lại); không ghi đè.
+
+`--keep-zone zones.json` (#223, cả `mesh-clean`): mảnh rời nhỏ có tâm nằm trong một vùng của `zones.json` (cùng định
+dạng với `mesh-regions --zones`: `box` hoặc `near`) và có ít nhất `--keep-min-verts` đỉnh **không bị xoá**: `mesh-clean`
+giữ nó trong lưới, `mesh-prep` đưa nó sang object `<tên>_loose` (collection `loose`, file `<tên>_loose.glb`), ngoài
+bước retopo. `mesh-clean` đếm mảnh rời trên lưới đã gộp đỉnh trùng vị trí (GLB có UV tách đỉnh dọc mọi đường nối UV:
+trước đây 99 % phôi Chúc Long bị coi là mảnh vụn).
+
+### Thân sản xuất: `retopo` và `uv` (#242, CPU, không khoá GPU)
+
+`retopo`: lưới **kín** (một lớp da; phôi thô phải qua bước remesh solid trước) → `retopo_in.obj` (Blender) → AutoRemesher
+CLI đã đăng ký ở `tools` của `tools/comfy/comfy.lock.json` (tìm trong thư mục lab-tools: `FILM_LAB_TOOLS`, không thì cạnh
+thư mục model dùng chung của Comfy; **không bao giờ tự tải** – thiếu thì từ chối) với `--target-quads`/`--adaptivity` (mật
+độ theo độ cong: đầu dày hơn thân) → dọn (mảnh lớn nhất, mặt trên cạnh dùng chung quá hai mặt, vùng `--drop-labels`,
+tách n-gon, vá lỗ, pháp tuyến) → `<tên>_retopo.blend/.glb/.obj` + `retopo.json`: manifold hay không (cạnh hở, cạnh quá
+tải, đỉnh nơ bướm, số mảnh), mặt tự cắt (tổng, theo dải, theo nhãn), đỉnh bất thường, cạnh trung vị theo `--bands` dải dọc
+trục dài nhất và theo nhãn `--labels` (regions.npz của `mesh-regions`), Hausdorff lấy mẫu so với nguồn. `--from-obj` bỏ
+bước remesher (đo một OBJ đã remesh). AutoRemesher không tất định: hai lần chạy lệch ~1 % số mặt.
+
+`uv`: đường cắt (viền vùng của `uv_regions.json`, viền tấm mỏng `--thin-group`, tấm mỏng tách hai mặt, đầu: mặt phẳng
+`split` + đường giữa + k-means `chart_m2`, ống: **một** đường bụng + vòng mỗi `seg` mét, chi: một đường mặt sau, mảng còn
+quai: cut graph) → SLIM (ABF rồi smart project cho mảng SLIM không giải) → tỉ lệ texel chung cho mỗi nhóm (tính bằng numpy:
+`uv.average_islands_scale` của Blender 5.3 kéo rách mặt kề nhóm) → pack **từng nhóm vào một tile UDIM** ở chế độ chọn
+MẶT, mọi mặt khác bị ẩn, đếm lại số mặt đã chọn (#212); vùng `kind: head` nhận nhiều tile (`res` 4096, số tile theo
+`px_per_m`); pack xong mà hai đảo còn chung texel thì pack lại `CONVEX` rồi `AABB` → `<tên>_uv.blend` + `uv.json`: px/m
+(trung vị, p05) và độ giãn (p50, p95 theo diện tích) từng vùng, tỉ lệ mặt SLIM giải được, **texel bị hai đảo cùng phủ**
+(`overlap_px`, #220) và texel một đảo tự gấp lên chính nó (`fold_px`), theo tile (`uvcheck.py`, lấy mẫu tâm texel).
+`--check-only` chỉ đo lớp UV đang có. Không bake texture (cần Cycles: bước sau, có khoá GPU).
 `mesh-prep` từ chối (2) trước khi chạy Blender: file không phải GLB, `--out` không trống, tham số sai.
 
 ### Turntable (duyệt model, G2)
@@ -237,6 +281,10 @@ sau khi đổi shader mất thêm 1–2 phút để EEVEE biên dịch shader (c
 - `tests/test_blender_mesh.py` (WSL): `meshcheck.py` trên GLB nhỏ tự viết (đọc, nút biến đổi, đỉnh gộp, lỗ, mảnh rời,
   bóng, IoU, lật gương), `mesh-check` và `mesh-prep` với Blender giả. `meshprep.py` (QuadriFlow, voxel) chưa chạy với
   Blender thật trong test.
+- `tests/test_retopo_uv.py` (WSL): `meshtopo.py` (OBJ, manifold, nơ bướm, mật độ), `uvcheck.py` (px/m, độ giãn, đảo UV,
+  texel chồng và gấp), `retopo`/`uv` với Blender giả và remesher giả (không tải, không khoá GPU). `tests/test_meshcheck_w4.py`:
+  bóng phối cảnh, dò yaw, độ rỗ, màu đỉnh sRGB. `tests/test_penetration.py`: đo xuyên trên lưới tự cắt (#216).
+  `retopo_bpy.py`, `uv_bpy.py` chưa chạy với Blender thật trong test (đã chạy tay trên Chúc Long, xem `blender-method.md` §8).
 - `tests/test_blender_render.py`: render thật 64x36, 3 khung; tự bỏ qua khi không có Blender. Chạy trên Windows:
   `cd tests && python -m unittest test_blender_render -v`. Still Cycles phải ghi `device` OPTIX/CUDA.
 - `tests/test_gpu_guard.py` (#115): `gpudevice.py` với cài đặt Cycles giả (OptiX tường minh, ô CPU tắt, không GPU → thoát

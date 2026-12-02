@@ -7,8 +7,9 @@ read(path) -> list of parts, one per triangle primitive, already placed by the n
 merge(parts) -> one part (textures dropped when they differ: callers keep parts apart when they need them)
 write_glb(path, V, F, colors=None, *, uv=None, normals=None, texture_png=None) -> one textured primitive
 write_parts(path, parts) -> one primitive (and one material) per part
-The reader goes through tools/blender/meshcheck.py (load_glb, accessor, node_matrix), loaded by path. The writer is
-a private copy until creature3d's meshcheck.write_glb (same signature) is merged.
+The reader goes through tools/blender/meshcheck.py (load_glb, accessor, node_matrix), loaded by path, and so does
+write_glb (meshcheck.write_glb, the lab's one single-mesh GLB writer: no private copy here, #157). write_parts is the
+one multi-part writer (a material and an optional texture per part, which meshcheck.write_glb does not do).
 """
 import importlib.util
 import json
@@ -147,7 +148,7 @@ def _pad(b, fill=b"\0"):
     return b + fill * (-len(b) % 4)
 
 
-def _write_parts_private(path, parts):  # r4-dedupe: creature3d meshcheck.write_glb
+def write_parts(path, parts):
     """One primitive + material per part {V, F, uv?, N?, color?, texture?}; atomic, never replaces a file."""
     if os.path.exists(path) and os.path.getsize(path) > 0:
         raise FileExistsError(path)
@@ -227,20 +228,11 @@ def _write_parts_private(path, parts):  # r4-dedupe: creature3d meshcheck.write_
     return path
 
 
-def write_parts(path, parts):
-    return _write_parts_private(path, parts)
-
-
 def write_glb(path, V, F, colors=None, *, uv=None, normals=None, texture_png=None):
-    """One primitive; meshcheck.write_glb when creature3d's version (same signature) is in this checkout."""
-    mc = meshcheck()
-    fn = getattr(mc, "write_glb", None)
-    if fn is not None:
-        if os.path.exists(path) and os.path.getsize(path) > 0:
-            raise FileExistsError(path)
-        return fn(path, V, F, colors, uv=uv, normals=normals, texture_png=texture_png)
-    return _write_parts_private(path, [{"V": V, "F": F, "color": colors, "uv": uv, "N": normals,
-                                        "texture": texture_png}])
+    """One primitive, written by meshcheck.write_glb (same signature); never replaces a file."""
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        raise FileExistsError(path)
+    return meshcheck().write_glb(path, V, F, colors, uv=uv, normals=normals, texture_png=texture_png)
 
 
 def counts(parts):

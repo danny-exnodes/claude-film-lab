@@ -13,7 +13,8 @@
                      check the install against comfy.lock.json; never downloads a model (only lists what is missing);
                      --portable downloads + extracts the pinned portable ComfyUI when none is installed
   python tools/comfy/comfy.py models [--set S] [--verify] [--lock L]
-                     each model file of the lock: present / size ok / (--verify) sha256 ok when the lock pins one
+                     each model file of the lock: present / size ok / (--verify) sha256 ok when the lock pins one;
+                     --set <a set of tools/geo3d/geo3d.lock.json>: its files under the geo3d weights folder (#235)
   python tools/comfy/comfy.py models --inventory [--suggest-clean]
                      read-only: every model file in ComfyUI's model folders (size, family, registry status, which lab
                      workflow uses it), the lab tools, the weights of tools/geo3d/geo3d.lock.json (#143), the model
@@ -22,7 +23,8 @@
   python tools/comfy/comfy.py models --fetch SET [--yes]
                      download a lock set from Hugging Face: without --yes only the plan (files, sizes, total, free
                      space); --yes (main session, after the owner said yes) downloads via <file>.part (resumed with
-                     Range), checks size + sha256 (lock or the HF LFS oid), renames only then, never overwrites
+                     Range), checks size + sha256 (lock or the HF LFS oid), renames only then, never overwrites.
+                     A set of tools/geo3d/geo3d.lock.json: the plan only (no network; --yes is refused, #235)
   python tools/comfy/comfy.py workflows                    id, title, model files, inputs, constraints
   python tools/comfy/comfy.py run <workflow> (--prompt TEXT | --prompt-file F.json|.yaml) --out <clips>/<name>_v<NN>.mp4
                      [--image START.png [--last END.png]] [--ref IMG ...] [--guide SECONDS=IMG ...] [--ref-size match|max]
@@ -2972,7 +2974,11 @@ def models_cmd(a):
         refuse("no models folder: set FILM_COMFY_MODELS (or FILM_COMFY_HOME)")
     sets = sorted({m["set"] for m in lock["models"]})
     if a.set and a.set not in sets:
-        refuse(f"--set {a.set}: the lock has {', '.join(sets) or 'no set'}")
+        glock = load_geo3d_lock() if a.lock is None else None       # #235: the sets of tools/geo3d/geo3d.lock.json
+        if glock and a.set in glock["sets"]:
+            return geo3d_set_cmd(glock, a.set)
+        refuse(f"--set {a.set}: the lock has {', '.join(sets) or 'no set'}"
+               + (f"; tools/geo3d/geo3d.lock.json has {', '.join(sorted(glock['sets']))}" if glock else ""))
     print(f"models folder: {mdir}")
     rows = model_rows(lock, mdir, a.set, a.verify)
     for m, p, state, ok in rows:
@@ -2981,6 +2987,92 @@ def models_cmd(a):
     bad = sum(1 for *_, ok in rows if not ok)
     print(f"{len(rows) - bad}/{len(rows)} ok")
     return FAILED if bad else 0
+
+
+# --- the sets of tools/geo3d/geo3d.lock.json: check and plan, never a download (#235) ------------------------------------
+def geo3d_set_rows(glock, name, root):
+    return [r for r in geo3d_rows(glock, root) if r[0]["set"] == name]
+
+
+def geo3d_head(glock, name, root):
+    """The lines every geo3d listing starts with: the folder, the licence, the registry verdict."""
+    info = glock["sets"].get(name) or {}
+    print(f"geo3d set {name} (tools/geo3d/geo3d.lock.json) -> {root or '? (set FILM_GEO3D_MODELS)'}")
+    if info.get("license"):
+        print(f"licence: {info['license']}")
+    if info.get("note"):
+        print(f"note: {info['note']}")
+    print(f"registry: status {info.get('status') or 'not classified'} · decision {info.get('decision') or '-'} · "
+          f"commercial {info.get('commercial') or '-'} · verified {info.get('verified') or '-'}"
+          + (f" · {info['reason']}" if info.get("reason") else ""))
+    return info
+
+
+def geo3d_set_cmd(glock, name):
+    """`models --set <geo3d set>`: every lock file of the set under the geo3d weights folder (read-only)."""
+    root = geo3d_root()
+    geo3d_head(glock, name, root)
+    rows = geo3d_set_rows(glock, name, root)
+    for m, p, state, ok in rows:
+        size = f"{m['size'] / 1e9:.2f} GB" if m.get("size") else "-"
+        label = "/".join(x for x in (m["dir"], "" if m["folder"] == "." else m["folder"], m["file"]) if x)
+        print(f"{'ok ' if ok else 'BAD'} {name:20} {label:70} {size:>9}  {state}")
+    bad = sum(1 for *_, ok in rows if not ok)
+    print(f"{len(rows) - bad}/{len(rows)} ok")
+    return FAILED if bad else 0
+
+
+def geo3d_fetch_plan(a, glock, name):
+    """`models --fetch <geo3d set>`: the download PLAN only (files, sizes, sources, free space). comfy.py never
+    downloads geo3d weights: no network call here, and --yes is refused (exit 2)."""
+    if a.yes:
+        refuse(f"--fetch {name} --yes: {name} is a set of tools/geo3d/geo3d.lock.json: comfy.py only prints its "
+               "plan and never downloads geo3d weights (#235); run it without --yes, show the plan to the owner; "
+               "nothing downloaded")
+    root = geo3d_root()
+    info = geo3d_head(glock, name, root)
+    if info.get("status") == "blocked" or info.get("decision") in ("rejected", "removed"):
+        warn(f"geo3d set {name} is {info.get('status') or '-'}/{info.get('decision') or '-'} in the registry: do not "
+             "install it before that is settled")
+    for req in info.get("requires") or []:
+        rr = geo3d_set_rows(glock, req, root)
+        print(f"also uses geo3d set {req}: {sum(1 for _, p, state, ok in rr if ok and state == 'ok')}/{len(rr)} present")
+    need, todo, problems = 0, 0, []
+    for m, p, state, ok in geo3d_set_rows(glock, name, root):
+        label = "/".join(x for x in (m["dir"], "" if m["folder"] == "." else m["folder"], m["file"]) if x)
+        hf, size = m.get("hf"), m.get("size")
+        src = (f"hf {hf['repo']}@{hf.get('revision', 'main')}:{hf['path']}" if isinstance(hf, dict) and hf.get("repo")
+               and hf.get("path") else "no source in the lock")
+        if state == "ok":
+            print(f"  {'present':8} {label:74} {(size or 0) / GB:7.2f} GB")
+        elif p and os.path.isfile(p):
+            problems.append(label)
+            print(f"  {'BAD':8} {label:74} {(size or 0) / GB:7.2f} GB  CONFLICT: {state}: never overwritten")
+        elif src.startswith("no source") or size is None:
+            if not m.get("optional"):
+                problems.append(label)
+            print(f"  {'MISSING':8} {label:74} {(size or 0) / GB:7.2f} GB  {src}"
+                  + (" (optional)" if m.get("optional") else "") + ("" if size is not None else "; no size in the lock"))
+        else:
+            todo, need = todo + 1, need + size
+            print(f"  {'fetch':8} {label:74} {size / GB:7.2f} GB  {src}" + (" (optional)" if m.get("optional") else "")
+                  + (" · sha256 pinned in the lock" if m.get("sha256") else " · sha256 not pinned"))
+    target = existing_dir(root) if root else None
+    try:
+        free = shutil.disk_usage(target).free if target else None
+    except OSError:
+        free = None
+    print(f"to download: {todo} file(s), {need / GB:.2f} GB · {drive_of(target) if target else '?'} free "
+          + ("?" if free is None else f"{free / GB:.1f} GB (after: {(free - need) / GB:.1f} GB)"))
+    if problems:
+        print(f"cannot be fetched safely: {', '.join(problems)}")
+    if free is not None and free - need < FETCH_MARGIN:
+        print(f"NOT ENOUGH SPACE on {drive_of(target)} (keeps {FETCH_MARGIN / GB:.0f} GB free): see models --inventory "
+              "--suggest-clean")
+    print("plan only: nothing downloaded, nothing contacted. comfy.py never downloads geo3d weights (#235): show this "
+          "plan to the owner (CLAUDE.md: no model download without a yes); state of the folder: python "
+          "tools/geo3d/geo3d.py models")
+    return 0
 
 
 # --- models --inventory / --suggest-clean (read-only) -----------------------------------------------------------------
@@ -3372,13 +3464,17 @@ def fetch_cmd(a):
     lock = load_lock(a.lock)
     sets = sorted({m["set"] for m in lock["models"]})
     if name not in sets:
+        glock = load_geo3d_lock() if a.lock is None else None       # #235: a geo3d set: its plan, never a download
+        if glock and name in glock["sets"]:
+            return geo3d_fetch_plan(a, glock, name)
         cand = next((c for c in lock.get("candidates") or [] if c.get("name") == name), None)
         if cand:
             refuse(f"--fetch {name}: a registry candidate (status {cand.get('status') or 'not classified'}, decision "
                    f"{cand.get('decision') or '-'}), not installed and with no lock set: nothing to download. "
                    "Register its set (folder, file, size, sha256, hf, licence) in comfy.lock.json after the owner "
                    "approved it")
-        refuse(f"--fetch {name}: the lock has {', '.join(sets)}")
+        refuse(f"--fetch {name}: the lock has {', '.join(sets)}"
+               + (f"; tools/geo3d/geo3d.lock.json has {', '.join(sorted(glock['sets']))} (plan only)" if glock else ""))
     mdir = models_dir(layout(comfy_home()))
     if not mdir:
         refuse("no models folder: set FILM_COMFY_MODELS (or FILM_COMFY_HOME)")

@@ -251,6 +251,40 @@ class TestExtras(Case):
         self.assertEqual(code, 1, out)
         self.assertIn("CHECK FAILED", out)
         self.assertIn("size 9 != lock 5", out)
+        # #235: the bad copy was checked in <to>.part and never got the name a runner reads (it used to be renamed
+        # to <to>, then set aside as <to>.failed)
+        target = os.path.join(self.new, "facebook__opt-350m")
+        self.assertFalse(os.path.exists(target))
+        self.assertFalse(os.path.exists(target + ".failed"))
+        self.assertTrue(os.path.isfile(os.path.join(target + ".part", "config.json")), "kept for the owner to check")
+        self.assertIn("facebook__opt-350m.part", out)
+        self.assertTrue((self.src / "config.json").is_file(), "the source stays")
+        self.assertEqual(g3.extras_plan(self.new)[0]["state"], "copy", "the next plan does not see it as present")
+        code, out, err = self.run_cli("--migrate", "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn(".part exists", err, "a second run refuses until the owner removed the bad copy")
+
+    def test_the_copy_is_checked_before_the_rename(self):
+        seen = []
+        real = os.rename
+
+        def rename(a, b):
+            seen.append((os.path.basename(a), os.path.isfile(os.path.join(a, "config.json"))))
+            return real(a, b)
+
+        x = g3.extras_plan(self.new)[0]
+        os.makedirs(self.new)
+        with mock.patch.object(g3, "verify_tree", wraps=g3.verify_tree) as check, \
+                mock.patch.object(g3.os, "rename", rename):
+            g3.copy_extra(x)
+            self.assertEqual(check.call_args[0][0], x["to"] + ".part", "checked where it was copied to")
+        self.assertEqual(seen, [("facebook__opt-350m.part", True)])
+        lock = {"sets": {}, "models": [dict(self.LOCK["models"][1], sha256="0" * 64)]}
+        shutil.rmtree(x["to"])
+        with self.assertRaises(g3.CopyCheckFailed) as ctx:
+            g3.copy_extra(x, lock)
+        self.assertIn("sha256 differs", ctx.exception.problems[0])
+        self.assertFalse(os.path.exists(x["to"]))
 
     def test_store_moves_and_the_copy_in_one_run(self):
         self.mk("la/film-lab-models/VAST-AI__UniRig/skeleton/x/model.ckpt", 7)
@@ -295,6 +329,50 @@ class TestExtras(Case):
         self.assertIn(opt, ur.model_yaml(str(src), str(w)))
         (cfg / "unirig_ar_350m_1024_81920_float32.yaml").write_text("llm: {}\n", encoding="utf-8")
         self.assertIsNone(ur.model_yaml(str(src), str(w)))
+
+
+class TestSharedHelpers(Case):
+    """#157: geo3d uses the lab's one path rule (tools/pathsafe.py) and one GLB review step (glbstep)."""
+
+    def test_path_rule_is_pathsafe(self):
+        ps = g3.pathsafe()
+        lab = str(helpers.REPO)
+        weights = r"C:\Users\x\AppData\Local\Comfy-Desktop\ComfyUI-Shared\models\geo3d"
+        with mock.patch.object(ps, "lab_roots", lambda env=None: [r"D:\lab"]):
+            f = lambda p, allowed=(): g3.c_drive_problem(p, "--out", allowed, nt=True)   # noqa: E731
+            self.assertIsNone(f(r"D:\lab\out\x.glb"))
+            self.assertIsNone(f(r"E:\other\x.glb"), "another data drive is fine")
+            self.assertIn("system drive", f(r"C:\Users\x\out.glb"))
+            self.assertIn("--out", f(r"C:\Users\x\out.glb"))
+            self.assertIsNone(f(weights + r"\w\x.bin", [weights]), "the weights folder is allowed")
+            self.assertIn("system drive", f(weights + r"-other\x.bin", [weights]))
+            self.assertIn("drive-relative", f(r"\out\x.glb"))
+            self.assertIn("drive-relative", f(r"C:x.glb"))
+        self.assertIsNone(g3.c_drive_problem(os.path.join(lab, "out", "x.glb"), "--out"))
+
+    def test_no_private_copies_left(self):
+        src = (helpers.TOOLS / "geo3d" / "geo3d.py").read_text(encoding="utf-8")
+        self.assertNotIn("r4-dedupe", src)
+        self.assertNotIn(".rv.step(", src, "a GLB becomes a review step through glbstep.publish_glb")
+        self.assertIn("glbstep().publish_glb(hook.rv", src)
+
+    def test_glb_step_goes_through_glbstep(self):
+        steps = []
+
+        class Rv:
+            def step(self, label, **kw):
+                steps.append((label, kw))
+                return True
+
+        glb = self.tmp / "m.glb"
+        glb.write_bytes(b"glTF" + b"\0" * 32)                  # not a real GLB: the step is still published
+        rv = Rv()
+        self.assertTrue(g3.glbstep().publish_glb(rv, "m parts segment", str(glb)))
+        self.assertEqual(steps[0][0], "m parts segment")
+        self.assertEqual(steps[0][1]["glb"], str(glb))
+        self.assertIn("stats", steps[0][1])
+        self.assertTrue(g3.glbstep().publish_glb(rv, "m parts segment", str(glb)))
+        self.assertEqual(len(steps), 1, "the same bytes are not published twice")
 
 
 class TestKillTree(Case):

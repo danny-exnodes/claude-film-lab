@@ -59,7 +59,6 @@ import contextlib
 import hashlib
 import importlib.util
 import json
-import ntpath
 import os
 import shutil
 import re
@@ -123,6 +122,24 @@ def gpu():
     if _GPU is None:
         _GPU = _load("film_geo3d_gpu", os.path.join(TOOLS, "gpu_run.py"))
     return _GPU
+
+
+_PS = _GLBSTEP = None
+
+
+def pathsafe():
+    global _PS
+    if _PS is None:
+        _PS = _load("film_geo3d_pathsafe", os.path.join(TOOLS, "pathsafe.py"))
+    return _PS
+
+
+def glbstep():
+    """tools/review/glbstep.py: the one way a GLB becomes a review step (preview stats, sidecar, dedupe; #157)."""
+    global _GLBSTEP
+    if _GLBSTEP is None:
+        _GLBSTEP = _load("film_geo3d_glbstep", os.path.join(TOOLS, "review", "glbstep.py"))
+    return _GLBSTEP
 
 
 def cuda_check():
@@ -214,22 +231,14 @@ def resolve(model, env=None):
             "weights": models_root(env), "cache": os.path.abspath(cache), "shims": os.path.abspath(shims)}
 
 
-def c_drive_problem(path, what, allowed=(), nt=None):  # r4-dedupe: infra pathsafe.check_output
-    """Why `path` may not be written (None = fine): on Windows nothing goes to C: except under `allowed` folders
-    (the weights folder); the owner's C: is nearly full (#99)."""
-    nt = (os.name == "nt") if nt is None else nt
-    if not nt:
-        return None
-    full = ntpath.abspath(str(path)) if os.name == "nt" else ntpath.normpath(str(path))
-    drive = ntpath.splitdrive(full)[0].upper()
-    if drive != "C:":
-        return None
-    for a in allowed:
-        if a:
-            root = ntpath.normcase(ntpath.normpath(a)).rstrip("\\") + "\\"
-            if ntpath.normcase(full).startswith(root):
-                return None
-    return f"{what} {path} is on C: (the owner's C: is nearly full): put it on D: (or set FILM_GEO3D_CACHE)"
+def c_drive_problem(path, what, allowed=(), nt=None):
+    """Why `path` may not be written (None = fine): the lab's one output rule, tools/pathsafe.py check_output (#99,
+    #157): nothing on the system drive outside the lab roots (the owner's C: is nearly full), no drive-relative
+    path, no relative path from a folder outside the lab. The `allowed` folders (the weights folder) count as
+    roots."""
+    ps = pathsafe()
+    roots = list(ps.lab_roots()) + [a for a in allowed if a]      # absolute already (models_root)
+    return ps.check_output(path, what=what, nt=nt, roots=roots)
 
 
 # ------------------------------------------------------------------ lock
@@ -505,9 +514,9 @@ def run_job(a, key):
     file_out = key == ("omni", "gen")
     stem, rargs, outs = job_inputs(a, key)
     check_out(a, file_out, [r["weights"]])
-    bad = c_drive_problem(r["cache"], "FILM_GEO3D_CACHE")
+    bad = c_drive_problem(r["cache"], "the cache folder")
     if bad:
-        raise Refused(bad)
+        raise Refused(f"{bad} (set FILM_GEO3D_CACHE)")
     problems = []
     if not os.path.isdir(r["src"]):
         problems.append(f"checkout {r['src']} not found (FILM_GEO3D_SRC)")
@@ -639,7 +648,7 @@ def _run_locked(a, key, r, stem, cmd, outs, ledger_model, work, file_out):
         if hook:
             glb = a.out if file_out else next((os.path.join(work, o) for o in outs if o.endswith(".glb")), None)
             if glb:
-                hook.rv.step(f"{stem} {key[0]} {key[1]}", glb=glb)
+                glbstep().publish_glb(hook.rv, f"{stem} {key[0]} {key[1]}", glb)     # never raises
             hook.finish([], message=f"{round(wall)} s")
         print(f"geo3d {key[0]} {key[1]} {stem}: ok in {wall:.0f} s -> {result}")
         return 0
@@ -810,35 +819,56 @@ def extras_plan(dst, lock=None, env=None):
     return out
 
 
-def copy_extra(item):
-    """Copy one planned extra (state copy) into the shared folder; the source stays. A failed copy leaves no
-    half-written target (copied to <to>.part first)."""
+class CopyCheckFailed(OSError):
+    """The copy in <to>.part is not what the plan and the lock say: it never got its final name (#235)."""
+
+    def __init__(self, part, problems):
+        super().__init__(f"the copy in {part} failed its check")
+        self.part, self.problems = part, list(problems)
+
+
+def copy_extra(item, lock=None):
+    """Copy one planned extra (state copy) into the shared folder; the source stays. The copy is written to
+    <to>.part and checked THERE (files, bytes, the lock's sizes and sha256) before it is renamed to <to>, so a bad
+    copy never has the name a runner or the next plan reads (#235; it used to be renamed, then set aside as
+    .failed). A failed check raises CopyCheckFailed and leaves <to>.part for the owner to look at."""
     part = item["to"] + ".part"
     if os.path.exists(part):
         raise OSError(f"{part} exists (an earlier copy stopped): remove it by hand")
     shutil.copytree(item["from"], part)
+    bad = verify_tree(part, item["name"], item["files"], item["bytes"], lock, when="in the copy")
+    if bad:
+        raise CopyCheckFailed(part, bad)
     os.rename(part, item["to"])
+
+
+def verify_tree(path, name, files, size, lock=None, when="after the move"):
+    """The folder `path` holds lock dir `name`: it has `files` files and `size` bytes, and every lock file under it
+    has its size (and sha256 where the lock pins one). -> list of problems."""
+    lock = lock or load_lock()
+    bad = []
+    got = tree_size(path) if os.path.isdir(path) else (0, 0)
+    if got != (files, size):
+        bad.append(f"{path}: {got[0]} files / {got[1]} bytes {when}, {files} / {size} before")
+    for e in lock["models"]:
+        if e["dir"] != name:
+            continue
+        p = weight_path(os.path.dirname(path), dict(e, dir=os.path.basename(path)))
+        if not os.path.isfile(p):
+            continue                    # not downloaded: the plan never had it
+        if e.get("size") is not None and os.path.getsize(p) != e["size"]:
+            bad.append(f"{p}: size {os.path.getsize(p)} != lock {e['size']}")
+        elif e.get("sha256") and sha256(p) != e["sha256"]:
+            bad.append(f"{p}: sha256 differs from the lock")
+    return bad
 
 
 def verify_moved(moves, lock=None):
     """After the renames: each target has the same files and bytes, and every lock file under it has its size (and
     sha256 where the lock pins one). -> list of problems."""
-    lock = lock or load_lock()
     bad = []
     for m in moves:
-        files, size = tree_size(m["to"]) if os.path.isdir(m["to"]) else (0, 0)
-        if (files, size) != (m["files"], m["bytes"]):
-            bad.append(f"{m['to']}: {files} files / {size} bytes after the move, {m['files']} / {m['bytes']} before")
-        for e in lock["models"]:
-            if e["dir"] != m["name"]:
-                continue
-            p = weight_path(os.path.dirname(m["to"]), e)
-            if not os.path.isfile(p):
-                continue                    # not downloaded: the plan never had it
-            if e.get("size") is not None and os.path.getsize(p) != e["size"]:
-                bad.append(f"{p}: size {os.path.getsize(p)} != lock {e['size']}")
-            elif e.get("sha256") and sha256(p) != e["sha256"]:
-                bad.append(f"{p}: sha256 differs from the lock")
+        bad += verify_tree(m["to"], m["name"], m["files"], m["bytes"], lock)
     return bad
 
 
@@ -892,6 +922,13 @@ def cmd_models(a):
     for x in copies:
         try:
             copy_extra(x)
+        except CopyCheckFailed as e:
+            for b in e.problems:
+                print(f"CHECK FAILED: {b}")
+            print(f"geo3d: the copy of {x['name']} stays in {e.part} and never got its name {x['to']} (check it, "
+                  f"then remove it by hand; the source {x['from']} is untouched); stopped, nothing renamed",
+                  file=sys.stderr)
+            return FAILED
         except OSError as e:
             print(f"geo3d: copy {x['from']} failed ({e}); stopped, nothing renamed", file=sys.stderr)
             return FAILED

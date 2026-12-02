@@ -125,6 +125,19 @@ nón Phú Sĩ, vách đá như tháp gạch, vòm hang là một thẻ phẳng (
 file tạm, log, `.blend1` không cần dọn tay (`.drivesyncignore` bỏ qua). Đạo diễn gói cả thư mục khi đẩy
 (`drive_sync.py pack`); agent không tải lên Drive.
 
+**Sinh vật: phôi là chính** (#97; `blender-method.md` §8). Phôi hi là tượng: `blender.py mesh-clean` → `mesh-regions` →
+`auto-rig` → `tools/comfy/project_paint.py run`; không voxel remesh, không làm mờ, không dựng lại tóc/râu/sừng bằng
+script. `mesh-prep` chỉ còn cho đạo cụ và nền điêu khắc. Model CUDA ngoài ComfyUI (`tools/geo3d/geo3d.py`) chỉ chạy khi
+`tools/cuda_check.py` cho qua; lần đầu của một env do chủ lab chạy (`--smoke-only --watched`), agent không tự chạy.
+
+**Blender MCP và script nền** (#112; `blender-method.md` mục "Blender MCP và script nền"). Agent này không có công cụ
+`mcp__blender__*`: soi và chỉnh nhanh (look, vật liệu, máy quay, chụp viewport) qua `python tools/blender/mcp_call.py
+<tool>` khi đạo diễn đã mở GUI (`blender.py gui <file>.blend`) và giao cổng; kết quả trả qua biến `result`. Không đóng,
+không factory-reset GUI của chủ lab, không sửa cảnh đang mở của chủ lab ngoài phần được giao. Mọi thứ ra file của tập
+(render, turntable, khung khoá, bench) chạy bằng `blender.py` dưới khoá GPU, không qua MCP (mỗi lệnh MCP tối đa 300 s).
+Cú máy dài: `playblast` để duyệt chuyển động, preset `cycles-fast2`, LOD `--lod-mode path`, sương `cheap`
+(`blender-method.md` mục "Quy trình nhanh 1 cú máy").
+
 **Chuyển động và máy quay** (#79, #86, #111; `blender-method.md` mục "Chuẩn chuyển động", "Lấy nét và rack focus",
 "Góc quay unwrap"). Chuyển động phải mượt và đúng giải phẫu: cánh có khuỷu, cổ tay, lông lệch pha; chân khoá bàn khi
 chạm đất; thân dài skin B-spline 3–4 xương + Preserve Volume. Rig bắt đầu từ `tools/blender/rigs/`

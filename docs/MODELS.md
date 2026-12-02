@@ -110,6 +110,28 @@ tính vào trần nào. Cách dùng:
   checkout chính, một khoá cho mọi worktree): `blender.py` và `comfy.py run` tự lấy khoá; lệnh GPU khác chạy qua
   `python tools/gpu_run.py --label <việc> -- <lệnh>`.
 
+## Model 3D ngoài ComfyUI (`tools/geo3d/`, #98)
+
+Ba model chủ lab duyệt tải 2026-11-27 để thử; không có node trong ComfyUI core nên chạy bằng `tools/geo3d/geo3d.py`, mỗi
+model một venv và một checkout riêng, trọng số theo `tools/geo3d/geo3d.lock.json`. Mọi lần chạy GPU qua khoá
+`tools/gpu_run.py` và `tools/cuda_check.py` (từ chối env có extension CUDA không hợp GPU, #102); ledger `local:*`, 0 đ.
+**Chưa model nào trong ba model có kết quả dùng được trên máy chủ lab** – bảng ghi đúng trạng thái đó:
+
+| Model | Lệnh | Việc | Dung lượng / VRAM | Giấy phép | Trạng thái trên máy chủ lab (RTX 5070 Ti, sm_120) |
+|---|---|---|---|---|---|
+| Hunyuan3D-Part: P3-SAM | `geo3d.py parts segment <mesh>.glb` | tách bộ phận (cánh, chân, đuôi, mào) trên phôi liền khối | 0,45 GB | Tencent Hunyuan 3D Community (không áp dụng EU, Anh, Hàn Quốc) | **Không an toàn**: 2 BSOD ngày 2026-11-27 (spconv-cu126 không có kernel `sm_120`, DLL CUDA 12 cạnh torch cu130). `cuda_check` chặn venv đó; chỉ `--device cpu` (chưa đo thời gian). Thay bằng `blender.py mesh-regions` |
+| Hunyuan3D-Part: X-Part | `geo3d.py parts complete <mesh>.glb --aabb …` | dựng lại phần bị che của từng bộ phận | ~9 GB | như trên | chưa chạy |
+| UniRig (VAST-AI) | `geo3d.py rig auto <mesh>.glb [--skin]` | khung xương (+ skin) gợi ý cho chim, thú, sinh vật thần thoại → `bones.json` cho `blender.py auto-rig --landmarks-from` | ~5,8 GB, GPU ≥ 8 GB (theo model card) | MIT | 2026-11-27: ra skeleton trên phôi đã bỏ đế, chưa skin. Bước skeleton không dùng spconv (skin thì có); venv cũ có spconv-cu126 bị chặn, wrapper viết lại 2026-12-01 **chưa chạy lại** |
+| Hunyuan3D-Omni | `geo3d.py omni gen --image … (--skeleton \| --bbox \| --points)` | phôi theo khung xương / hộp bao / điểm (ép cánh xoè đúng dáng) | ~13,5 GB, ~10 GB VRAM (theo model card) + DINOv2-large (Apache-2.0) | Tencent Hunyuan 3D Community | chưa chạy; venv chưa dựng (cần `open3d`, `pymeshlab`: hỏi chủ lab trước khi cài) |
+
+So với model trong ComfyUI (bảng trên): phần mỏng và cánh xoè đã có TRELLIS.2 (thuần torch, 15–53 s mỗi con, 12 job trên
+sm_120 không sự cố driver), phôi bám concept có Pixal3D, tách vùng và rig có `blender.py mesh-regions` / `auto-rig` (CPU).
+Vì vậy ba model này là **dự phòng**, không nằm trên đường chính của quy trình "phôi là chính"
+(`.claude/skills/film-compose-shot/references/blender-method.md` §8). Điều kiện để thử tiếp: spconv có build CUDA ≥ 12.8
+(hoặc shim thuần torch), `geo3d.py <job> … --smoke-only --watched` do chủ lab chạy lần đầu (`docs/RUNBOOK.md` mục "Máy
+BSOD khi chạy model mới"). Lỗi phụ đã xử lý trong wrapper: `auto_mask.py` in chữ Trung làm hỏng stdout cp1252
+(`PYTHONIOENCODING=utf-8`).
+
 ## Blender (render 3D local)
 
 Blender 5.3 trên máy chủ lab (`tools/blender/blender.py find`), EEVEE (`BLENDER_EEVEE`, cần phiên Windows có GPU) hoặc

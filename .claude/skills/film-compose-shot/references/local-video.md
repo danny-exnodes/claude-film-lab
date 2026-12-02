@@ -56,6 +56,25 @@ Thời gian (đo trên máy chủ lab 2026-11-25): clip 5,17 s 1344×768, 20 bư
 chạy từ RAM vì VRAM 16 GB) ≈ **12 phút cho 5 s**; bản nháp 864×480 ~10 s mỗi bước ≈ 4 phút cho 5 s (theo log Desktop
 của chủ lab). Một tập 20 clip bản cuối ≈ 4 giờ GPU: duyệt bằng bản nháp trước. `status.py` FORECAST cộng phút GPU từ các hằng số này (ghi rõ "estimate").
 
+**Thời gian đo thật** (máy chủ lab, RTX 5070 Ti 16 GB, 20 bước, không turbo; nguồn: `docs/knowledge/benchmarks-v1.md`):
+
+| Workflow | Độ phân giải | Độ dài | Giây GPU | Ngày | Ghi chú |
+|---|---|---|---|---|---|
+| `h3-i2v` | 768p (1344×768) | 5,17 s (124 khung) | 713 s (~12 phút) | 2026-11-25 | mốc của ước lượng trong `comfy.py` |
+| `h3-r2v` | 768p | 5,17 s | ~13,9 phút | 2026-11-27 | cận cảnh, 4 ảnh tham chiếu |
+| `h3-r2v` | 768p | 6,58 s | ~21,8 phút | 2026-11-27 | cùng cấu hình |
+| `h3-i2v` (khung đầu + cuối) | 768p | 8 s (192 khung) | 1 601,5 s (26,7 phút) | 2026-11-29 | ước lượng lúc đó 18,1 phút: thực tế chậm ~1,5× |
+| `h3-r2v` | 768p | 8 s | > 40 phút, bị ngắt ở 2 400 s | 2026-11-27 | trước khi có hạn tự động; `TdrDelay` còn mặc định (#100) |
+| `h3-r2v` | 480p (864×480) | 8 s | 420 s (7 phút) | 2026-11-27 | sau `TdrDelay` 60 s; số bước không ghi trong nguồn |
+| H3 (log Desktop của chủ lab) | 480p | 5,17 s | ~235 s (~10 s mỗi bước) | – | không phải lần chạy của `comfy.py` |
+
+- **Hạn giờ** (#100): `comfy.py run` in ước lượng và hạn tự động = max(2 400 s, 3 × ước lượng) trước khi chạy
+  (H3 768p 8 s: ước 2 700 s → hạn 8 100 s); `--timeout <giây>` để tự đặt. Job ước trên 15 phút được ghi vào người giữ
+  khoá (`python tools/gpu_run.py status` thấy ước lượng).
+- Thời gian tăng nhanh hơn độ dài (768p: 5,17 s → 8 s là ×2,2 trở lên) và phụ thuộc VRAM trống: không chạy khi ứng dụng
+  khác giữ VRAM. Clip trên ~6,6 s: chia đoạn bằng khung khoá (§9) thay vì một lần chạy dài.
+- Driver reset giữa job (TDR), dump đầy ổ C:, đặt `TdrDelay`: `docs/RUNBOOK.md` mục "GPU reset / TDR".
+
 ## 4. Prompt (tiếng Anh, theo trường)
 
 - `h3-i2v` (và T2V): `integrated_multimodal_description` (hình + chuyển động + máy quay trong một đoạn), `overall_soundscape`,

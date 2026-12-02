@@ -72,3 +72,21 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu --exec env FILM_TTS_PYTHON=/mnt/d/Projects/
   HF_HOME=/mnt/d/Projects/Danny/.cache/huggingface bash tools/doctor.sh --quick
 ```
 Sự cố: `docs/RUNBOOK.md` ("TTS trên máy chủ lab").
+
+## 5. ffmpeg trên Windows (#165)
+
+Blender, `tools/jobs/jobs.py`, `tools/compose/grade.py` (video) và trang review cần `ffmpeg` của Windows (bản trong WSL
+không dùng được cho Blender/GPU): phóng 720p → 1080p của preset `cycles-fast`/`cycles-fast2` (Lanczos + unsharp), mã hoá
+theo đoạn (`--segment`), `--lut`, đếm khung giải mã, bản proxy của review.
+
+- Đã cài 2026-12-02 (chủ lab duyệt): `winget` gói `Gyan.FFmpeg.Essentials` 9.0.2, phạm vi người dùng. File:
+  `C:\Users\ADMIN\AppData\Local\Microsoft\WinGet\Links\ffmpeg.exe` và `ffprobe.exe` cùng thư mục (liên kết tới thư mục gói của WinGet; ~trên C:, chỉ
+  chương trình, không ghi đầu ra ở đó).
+- Thư mục đó nằm trên PATH của người dùng **chỉ với shell mở sau khi cài**: mở lại terminal và phiên Claude Code. Shell
+  cũ, tác vụ nền hay agent đang chạy: đặt `FILM_FFMPEG` tới file `ffmpeg.exe` ở trên (các công cụ của lab đọc biến này
+  trước PATH; `grade.py` tìm `ffprobe.exe` cạnh nó).
+- Kiểm: `ffmpeg -version` trong shell mới; `python tools/blender/blender.py render <shot3d.json> --out <dir> --preset
+  cycles-fast2 --dry-run` không còn báo thiếu ffmpeg. `tools/doctor.sh` dòng `ffmpeg` chạy trong bash nó được gọi (WSL
+  có ffmpeg riêng): dòng đó không nói gì về ffmpeg của Windows.
+- Nâng cấp hay cài lại chỉ khi chủ lab đồng ý (quy tắc "không tải, không cài khi chưa hỏi"). Sự cố: `docs/RUNBOOK.md`
+  mục Blender.

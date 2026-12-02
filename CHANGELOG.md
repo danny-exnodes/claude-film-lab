@@ -4,6 +4,41 @@
 
 ## [Unreleased]
 
+### Đợt 3 – dọn issue trước khi chốt mốc (2026-12-02)
+- Sửa: `mesh-prep` vá vòng cạnh hở trước voxel remesh – lưới hở từng trả về rỗng và giữ mảnh vụn làm model (IoU 0,38 →
+  0,99; `prep.json` có `holes`) (#189).
+- Sửa: `playblast-wb` trên `.blend` dựng cho Cycles không còn gần đen: khoá preset `auto_exposure`, view Standard +
+  exposure dò một khung, `render.json` ghi `workbench_view` (#187).
+- Sửa: `--mist compositor` / `cycles-fast-cmist` suy `depth`, `strength`, falloff từ volume bị thay, không còn 8 km cố
+  định (`mist.depth_source`) (#183). Sửa một phần: lông EEVEE của bench-v2 lấy màu lông Cycles (SSIM chủ thể 0,57 → 0,61,
+  cổng 0,80 chưa đạt, #184).
+- `render --resume` cho `render --scene FILE.blend [--preset P]` và `render <shot3d.json> --preset P` (`journal.jsonl`;
+  không dùng với `--segment`/`--delete-frames`); mới có test giả, chưa nghiệm thu trên GPU (#176).
+- `comfy.py run`: `POST /free` trước khi chờ khoá GPU sau một job không phải của comfy (#168); kiểm `--out` bằng
+  `pathsafe` + `storage` ngay trước khoá, `gpu_lock(reclaim=False)` tường minh (#175); `pixal3d|trellis2` không còn cảnh
+  báo clean plate sai trên ảnh sheet nền trắng (#193).
+- `comfy.py models --inventory` đọc cả `tools/geo3d/geo3d.lock.json`; `--suggest-clean` không còn liệt kê trọng số geo3d
+  làm ứng viên xoá (#143). Registry model: `status`, `decision`, `commercial`, `verified`, giấy phép, `sources`, `reason`
+  trong hai lock, danh sách `candidates` (model đã xem, không cài, kèm lý do; SAM 3.1 và Marigold IID là dự kiến, chưa
+  tải), `docs/MODELS.md` mục "Registry model local" (#226, #134). UniRig: `opt-350m/config.json` vào bộ `unirig`,
+  `geo3d.py models --migrate` in kế hoạch chép (#172).
+- Review: trang Xem model có chế độ duyệt lưới – dây trên khối, UV checker, Lỗi lưới (cạnh hở, cạnh non-manifold, khối
+  rời), kênh texture, xương, camera trực giao + góc Trước/Bên/Trên/3/4, mặt cắt, thước + người 1,7 m, cô lập mesh, so
+  sánh A/B hai bước, phủ concept (#78). `publish-video --link` (hard link) và `url --file` in link tải (#106).
+- Review server 1.4.0: cache theo phiên bản dữ liệu + giới hạn đồng thời cho `/api/builds|tree|assets|videos|renders`
+  (503 + `Retry-After` khi bận), khoá idempotency `X-Film-Review-Key`, watcher không mã hoá proxy khi server tắt; đoạn
+  đường dẫn có dấu gạch chéo sau khi giải mã bị từ chối nên khoá cache không va chạm qua `%2F` (#156). Dọn trùng một
+  phần: `bpy_web_glb.py`, `env/glb.py`, `bpy_publish.publish_step` qua `glbstep` (#157).
+- `grade.py --params` nhận file grade "thuỷ mặc v2" đã duyệt của tập (`global`/`frames`/`subject`), `--params-frame`,
+  `--convert`; khoá không ánh xạ được bị từ chối kèm đường dẫn (#113).
+- Tài liệu: RUNBOOK mục "GPU reset / TDR", "Máy BSOD khi chạy model mới", "Blender MCP", "ComfyUI tắt giữa job", "gpu_run
+  và bash trên Windows"; bảng thời gian H3 đo thật (`local-video.md`); `blender-method.md`: quy trình nhanh 1 cú máy, LOD
+  theo đường bay, bảng chi phí sương, ranh giới MCP / script nền, §8 "phôi là chính", sa bàn; `docs/MODELS.md` bảng model
+  3D ngoài ComfyUI (#100, #102, #112, #108, #109, #110, #97, #98, #101). Máy chủ lab có ffmpeg Windows
+  (`docs/setup-local-windows.md` §5, `FILM_FFMPEG`, #165).
+- Nghiên cứu ngoài về hệ model local cho V2 (chưa kiểm chứng):
+  `docs/superpowers/research/2026-12-02-v2-local-model-research.md` (việc theo sau: #224–#227).
+
 ### V2 đợt 2 (2026-12-01)
 - Storage guard `tools/storage.py` (inventory, preflight, plan-clean chỉ in); `blender.py` từ chối trước khoá khi thiếu chỗ hoặc
   đầu ra nhiều khung trên C:; `tools/blender/pathguard.py` chặn Blender ghi ra ngoài lab; `--timeout` thời gian thực giết cả

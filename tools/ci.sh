@@ -4,7 +4,7 @@
 #   tools/ci.sh --install                pip install requirements-ci.txt first (a fresh CI runner)
 #   tools/ci.sh [--install] -- ARGS...   unit tests ARGS instead of the whole suite, e.g. -- test_ark test_docs -v
 #   tools/ci.sh -h                       this text
-# Steps: python >= 3.10, `bash -n` on every shell script, the compose kit lint, bench-v2 at the ci size (only where
+# Steps: python >= 3.10, `bash -n` on every shell script, the compose kit lint, the failure DB check, bench-v2 at the ci size (only where
 # Blender is installed), the unit tests.
 # Nothing is paid or sent anywhere: ARK_BASE points at a closed local port (tests/helpers.py does the same).
 # Tests that need Chrome, Playwright, rembg, cinecode, VieNeu or torch skip when those are missing.
@@ -46,6 +46,10 @@ step "bash -n ok ($(echo "$scripts" | wc -w) scripts)"
 
 out=$(python3 tools/compose/inline.py --lint 2>&1) || fail "compose kit lint: $(echo "$out" | head -3)"
 step "$out"
+
+# failure DB (#241): ids, keys, every `check` names a command or test that exists, README table up to date
+out=$(python3 tools/knowledge.py check 2>&1) || fail "failure DB (python3 tools/knowledge.py check): $(echo "$out" | head -5)"
+step "$(echo "$out" | tail -1)"
 
 # bench-v2 at the ci size (#127, #131): the deterministic benchmark scene must still build (CPU only, renders nothing,
 # no GPU lock). Skipped when no Blender is found (WSL, cloud, GitHub CI). Scratch under out/ (never C:), removed after.

@@ -660,15 +660,28 @@ def normalize_priority(value):
     return "high" if v == "high" else "normal"
 
 
-class Ticket:
-    """This process's place in the queue: an O_EXCL file kept open with its byte lock held until it is closed."""
+def _newest_ticket_ns(qdir):
+    """The arrival stamp of the newest ticket in the queue folder (0 when it is empty)."""
+    try:
+        names = os.listdir(qdir)
+    except OSError:
+        return 0
+    return max((int(m.group(1)) for m in map(TICKET_NAME.match, names) if m), default=0)
 
-    def __init__(self, lock, label, priority="normal", light=False):
+
+class Ticket:
+    """This process's place in the queue: an O_EXCL file kept open with its byte lock held until it is closed.
+    The arrival stamp in its name orders the queue, so it never goes back (#234): a new ticket is stamped after the
+    newest one waiting even when the wall clock stepped back (WSL2 time sync, NTP), and a waiter whose ticket
+    vanished takes its new one with the old stamp (t_ns) and keeps its place."""
+
+    def __init__(self, lock, label, priority="normal", light=False, t_ns=None):
         qdir = queue_dir(lock)
         os.makedirs(qdir, exist_ok=True)
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
+        keep = t_ns
         while True:
-            t_ns = time.time_ns()
+            t_ns = keep if keep is not None else max(time.time_ns(), _newest_ticket_ns(qdir) + 1)
             self.path = os.path.join(qdir, f"{t_ns:020d}-{os.getpid()}-{secrets.token_hex(3)}.ticket")
             try:
                 self.fd = os.open(self.path, flags)
@@ -695,8 +708,10 @@ class Ticket:
 
 
 def _ticket_alive(path, t_ns, now_ns):
-    """A ticket's process still waits: its byte lock cannot be taken (or it is younger than TICKET_GRACE)."""
-    if (now_ns - t_ns) / 1e9 < TICKET_GRACE:
+    """A ticket's process still waits: its byte lock cannot be taken (or it is younger than TICKET_GRACE). A stamp
+    ahead of the clock (the clock stepped back, #234) gets no grace: a dead ticket must not block the queue until
+    the clock catches up."""
+    if 0 <= (now_ns - t_ns) / 1e9 < TICKET_GRACE:
         return True
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
@@ -800,9 +815,10 @@ def gpu_lock(label="gpu-job", wait=None, *, on_wait=None, quiet=False, priority=
             while True:
                 q = _scan_queue(lock, own=ticket.path)
                 place = next((i for i, t in enumerate(q, 1) if t["path"] == ticket.path), 0)
-                if not place:                       # our ticket vanished (queue/ cleared by hand): take a new one
+                if not place:                       # our ticket vanished (queue/ cleared by hand, or a scanner
+                    stamp = ticket.t_ns             # took it for dead): a new one with the old stamp, same place
                     ticket.close()
-                    ticket = Ticket(lock, label, priority, light=bool(light))
+                    ticket = Ticket(lock, label, priority, light=bool(light), t_ns=stamp)
                     continue
                 if place == 1 and _try_lock(f1):
                     if light and not light_beside_slot2(vram, f2):    # gates 2-3 next to a busy slot 2

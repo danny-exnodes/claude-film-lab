@@ -15,6 +15,10 @@ normal, line, mask) + `render.json`. **Miễn phí, local**: không API, không 
 | `looks.py` + `looks.json` | trong Blender | vật liệu, world, mặt trời, quản lý màu, nét mực Freestyle theo look |
 | `presets.py` | trong Blender | asset thủ tục: `mountains`, `rocks`, `pines`, `water`, `ground`, `giot` |
 | `demo/*.json` | | ba shot mẫu nhỏ (xem dưới) |
+| `motioncli.py`, `fastcli.py`, `scenecli.py`, `creature.py`, `benchcli.py`, `mcp_session.py` | Python ngoài Blender | module CLI nạp vào `blender.py` (`CLI_MODULES`): các lệnh ở mục "Lệnh của các module CLI" |
+| `mcp_session.py`, `mcp_guard.py` | ngoài / trong Blender | phiên Blender MCP nền riêng của từng agent (cổng 9881–9889); guard từ chối render trong phiên |
+| `mcp_call.py`, `mcp_setup.py`, `gui_start.py` | ngoài / trong Blender | gọi một công cụ MCP từ script; tìm server + add-on, bản vá stdin Windows; script khởi động của `blender.py gui` |
+| `pathguard.py`, `gpudevice.py` | trong Blender | chặn ghi ra ngoài lab / lên C:; chọn thiết bị Cycles (chỉ GPU) |
 
 ## Chạy ở đâu
 
@@ -74,6 +78,56 @@ python tools/blender/blender.py mesh-check <mesh>.glb [--concept <concept>.png] 
 python tools/blender/blender.py mesh-prep <c>_raw_v01.glb --out <thư mục> [--concept <concept>.png] [--voxel auto|SIZE|0] \
     [--quad-faces 20000 | --decimate N] [--min-island 0.002] [--no-turntable] [--stills front,34,side] [--frames 72] [--preview]
 ```
+
+### Lệnh của các module CLI
+
+`blender.py` nạp thêm lệnh từ các module trong `CLI_MODULES`; `python tools/blender/blender.py <lệnh> --help` in cờ đầy đủ,
+docstring đầu mỗi module là tài liệu gốc.
+
+| Lệnh | Module | Việc | GPU |
+|---|---|---|---|
+| `playblast (<shot3d.json> \| --scene F.blend[#Cam]) --out D [--eevee] [--size 960x540] [--frames A:B]` | `fastcli.py` | duyệt chuyển động trong vài phút (Workbench, hoặc EEVEE với `--eevee`) thay cho animatic Cycles | khoá GPU |
+| `bench (<shot3d.json> \| --scene F.blend[#Cam]) --out D [--presets a,b] [--reference final]` | `fastcli.py` | một lần mỗi cảnh mới: s/khung, SSIM so với bản tham chiếu, chỉ số chớp, VRAM → `bench.json`, preset nhanh nhất còn đạt | khoá GPU |
+| `flicker <thư mục khung \| clip.mp4> [--start N --count M] [--json F]` | `fastcli.py` | chỉ số chớp giữa các khung liên tiếp | không (CPU) |
+| `lod-check (<shot3d.json> \| --scene F.blend[#Cam]) --frames A,A+1,B,B+1` | `fastcli.py` | đếm lượt đổi LOD và đổi `random_id` giữa các khung liên tiếp, không render | không |
+| `lod-fix <in.blend> --out <new.blend> [--camera-path P.json]` | `fastcli.py` | sửa cảnh một lần: LOD theo cả đường bay + thuộc tính `tint_rand`, lưu thành file mới | không |
+| `gui <file>.blend [--frame N] [--camera-view] [--hide-mist] [--port 9876]` | `fastcli.py` | mở GUI với `--online-mode` cho add-on Blender MCP, chờ cổng | GUI |
+| `mcp-status [--json]` · `mcp-patch [--yes]` | `fastcli.py` | server `blender-mcp`, add-on, bản vá stdin Windows (`mcp_setup.py`) | không |
+| `mcp-session start [F.blend] [--allow-render]` · `call --code-file S.py [--timeout 120]` · `stop` · `list` | `mcp_session.py` | phiên Blender MCP nền riêng của agent, cổng 9881–9889 theo `FILM_AGENT`, không bao giờ 9876; không render (mục dưới) | không (CPU) |
+| `scatter <S.npz> --kit <kit.json> --terrain <terrain.npz> --out <dir>/saban_v<NN>.blend [--water]` | `scenecli.py` | dựng scatter theo luật của `tools/env/env.py scatter` vào một `.blend` (Geometry Nodes Instance on Points) | không (CPU) |
+| `mesh-clean <raw.glb> --out <dir> [--concept c.png] [--turntable]` | `creature.py` | phôi sinh vật → lưới sạch không làm mờ (bỏ mảnh vụn, gộp đỉnh trùng, vá lỗ) + `clean_report.json` | chỉ `--turntable` |
+| `mesh-regions <clean.glb> --out <dir> [--radius 0.075] [--zones zones.json]` | `creature.py` | vùng của lưới theo khoảng cách tới thân lõi (tóc, bờm…), `regions.npz`, `landmarks_guess.json`; không cần Blender | không |
+| `auto-rig <clean.blend\|clean.glb> --regions <dir>/regions.npz (--landmarks rig.json \| --landmarks-from bones.json) --out <dir>` | `creature.py` | rig trên lưới đủ chi tiết: sống B-spline, chi IK, chuỗi lò xo, bốn action thử + `rig_report.json` | không (CPU) |
+| `motion-check <model>.blend#<Collection> [--json F]` | `motioncli.py` | số đo chuyển động của mọi action (trượt chân, gãy khúc, xuyên thân, key LINEAR, giật, bước quay) | không (CPU) |
+| `motion-test <model>.blend#<Collection> --out <dir>` · `rig-demo wing\|leg\|serpent\|spring --out <dir>` | `motioncli.py` | `motion-check` + clip thấp cho mỗi action và góc nhìn; rig mẫu chạy được | `motion-test`: khoá GPU |
+| `bench-scene --out <dir> [--size ci\|lab] [--load S\|M\|L] [--seed N]` | `benchcli.py` | cảnh benchmark bench-v2 tất định, không tải gì; đo bằng `bench --scene` | không (CPU) |
+
+Cờ thêm của `render|still|keyframes`: `--preset`, `--camera-path`, `--lod-mode`, `--mist` (`fastcli.py`), `--no-dof`,
+`--allow-rotation-jumps` (`motioncli.py`), `--scene FILE.blend[#Camera]` (`scenecli.py`). Quy trình và ngưỡng:
+`.claude/skills/film-compose-shot/references/blender-method.md` (mục "Quy trình nhanh 1 cú máy", "Chuẩn chuyển động",
+"Lấy nét và rack focus", "Góc quay unwrap", "Blender MCP và script nền").
+
+### Phiên MCP nền của agent (`mcp-session`, #232)
+
+```bash
+python tools/blender/blender.py mcp-session start [<file>.blend] [--port N] [--agent A] [--allow-render] [--wait 90] [--dry-run]
+python tools/blender/blender.py mcp-session call --code-file <bước>.py [--timeout 120] [--keep-on-timeout]   # script gán result = {...}
+python tools/blender/blender.py mcp-session call --code "result = {'n': len(bpy.data.objects)}"
+python tools/blender/blender.py mcp-session call get_objects_summary ['{"json": "args"}' | @args.json]
+python tools/blender/blender.py mcp-session list [--json]
+python tools/blender/blender.py mcp-session stop [--port N | --all] [--force]
+```
+- Một Blender nền (`--background`, `--online-mode`, add-on `bl_ext.user_default.mcp`, lệnh `blender_mcp --port N`) cho mỗi
+  agent, giữ cảnh trong bộ nhớ: `start` 2 s, mỗi `call` 1,1–1,7 s (đo 2026-12-02, Blender 5.3).
+- Cổng 9881–9889, khoá bằng file trạng thái tạo độc quyền trong `out/_mcp/sessions/` của checkout chính (`FILM_MCP_DIR`);
+  9876 (GUI của chủ lab) và cổng ngoài dải bị từ chối. Sẵn sàng = nối được TCP (Blender nền đệm stdout).
+- `pathguard.py` và `mcp_guard.py` chạy trước lệnh MCP: không ghi ra ngoài lab, không render, không bake. `call` từ chối
+  trước khi gửi mọi lệnh render/bake/chụp màn hình; `start --allow-render` chỉ cho still Workbench/EEVEE ≤ 960×540.
+- `call --timeout` là hạn đồng hồ cả lệnh (tối đa 300 s); hết hạn → phiên bị dừng, mã 124. Mã thoát: 0 · 1 lỗi (công
+  cụ hoặc script báo lỗi, phiên chết) · 2 từ chối · 124 hết hạn.
+- Chỉ dừng tiến trình mà dòng lệnh chứng minh là phiên đó (`blender_mcp` + `--port N`); phiên của agent khác cần
+  `--force`; cổng đang nghe mà không có file trạng thái không bao giờ bị đụng. Sự cố: `docs/RUNBOOK.md` mục "Phiên MCP
+  nền của agent".
 
 ### Phôi từ ảnh (`mesh-prep`, `mesh-check`)
 

@@ -80,6 +80,48 @@ class TestPreflight(helpers.TmpDirCase, unittest.TestCase):
                 mock.patch.object(st, "on_system_drive", lambda p: True):
             self.assertFalse(st.preflight(r"C:\Users\x\one.png", 1, (64, 36))["ok"], "C: keeps 40 GB free")
 
+    def test_outputs_that_are_not_frames(self):
+        # #235: comfy.py passed a GLB's 150 MB through exr_mb and counted PNG frames for a clip that is only an mp4
+        size = (1280, 720)
+        old = st.estimate(121, size)
+        self.assertEqual(st.estimate(121, size, extra_bytes=0, png=True), old, "the old call is unchanged")
+        mp4_only = st.estimate(121, size, png=False)
+        self.assertLess(mp4_only, old / 10, "no PNG frames")
+        self.assertEqual(mp4_only, st.estimate(121, size) - st.estimate(121, size, mp4=False))
+        self.assertEqual(st.estimate(png=False, extra_bytes=150 * st.MB), int(150 * st.MB * st.SAFETY))
+        self.assertEqual(st.estimate(1, None, png=False, mp4=True, extra_bytes=st.MB), int(st.MB * st.SAFETY))
+        self.assertEqual(st.estimate(10, size, mp4=False, extra_bytes=st.MB) - st.estimate(10, size, mp4=False),
+                         int(st.MB * st.SAFETY), "extra_bytes also adds to a render")
+        self.assertEqual(st.estimate(10, size, passes=["depth"], png=False, mp4=False), 0, "passes are PNGs too")
+        for bad in (dict(frames=10, size=None), dict(frames=10, size=None, png=False),
+                    dict(frames=1, size=size, extra_bytes=-1)):
+            with self.assertRaises(ValueError, msg=bad):
+                st.estimate(**bad)
+        glb = str(self.tmp / "m.glb")
+        with mock.patch.dict(os.environ, {"FILM_STORAGE_FAKE_FREE_GB": "5.1", "FILM_STORAGE_MARGIN_GB": "5"}), \
+                mock.patch.object(st, "on_system_drive", lambda p: False):
+            r = st.preflight(glb, extra_bytes=50 * st.MB, png=False)
+            self.assertTrue(r["ok"], r)
+            self.assertIn("for one file", r["line"])
+            self.assertFalse(st.preflight(glb, extra_bytes=150 * st.MB, png=False)["ok"])
+            self.assertIn("an mp4 of 121 frames", st.preflight(glb, 121, size, png=False)["line"])
+            code, so, err = helpers.run_main(st.main, ["preflight", "--out", glb, "--no-png", "--extra-mb", "150"])
+            self.assertEqual(code, 2, so + err)
+            code, so, err = helpers.run_main(st.main, ["preflight", "--out", glb, "--no-png", "--extra-mb", "50",
+                                                       "--json"])
+            self.assertEqual((code, json.loads(so)["need"]), (0, int(50 * st.MB * st.SAFETY)))
+            code, so, err = helpers.run_main(st.main, ["preflight", "--out", glb, "--no-png", "--frames", "121",
+                                                       "--size", "1280x720", "--json"])
+            self.assertEqual((code, json.loads(so)["need"]), (0, mp4_only))
+            for argv in (["--extra-mb", "5"], ["--no-png", "--frames", "121"], ["--no-png", "--extra-mb", "-1"]):
+                code, so, err = helpers.run_main(st.main, ["preflight", "--out", glb, *argv])
+                self.assertEqual(code, 2, argv)
+        with mock.patch.dict(os.environ, {"FILM_STORAGE_FAKE_FREE_GB": "500"}), \
+                mock.patch.object(st, "on_system_drive", lambda p: True):
+            self.assertTrue(st.preflight(r"C:\x\m.glb", extra_bytes=150 * st.MB, png=False)["ok"], "a mesh under LONG_MB")
+            self.assertFalse(st.preflight(r"C:\x\m.glb", extra_bytes=300 * st.MB, png=False)["ok"])
+            self.assertFalse(st.preflight(r"C:\x\c.mp4", 121, size, png=False)["ok"], "a clip is a long output")
+
     def test_fake_free_per_drive(self):
         with mock.patch.dict(os.environ, {"FILM_STORAGE_FAKE_FREE_GB": "C:=30,D:=2"}), \
                 mock.patch.object(st, "drive_of", lambda p: "D:"):

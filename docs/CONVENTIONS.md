@@ -195,6 +195,14 @@ grade:
             split: {...}, mist: {...}, paper: {...}, vignette: {...}}
   subject: {saturation: {...}, tone: {...}, layer: {opacity, mist_keep, edge, rim, rim_width}}   # ghi đè scene trong mask
 ```
+**`grade.json` của tập (tuỳ chọn).** Tham số grade riêng của một tập nằm ở `<thư mục tập>/grade.json` và truyền cho
+`grade.py` bằng `--params`: cùng dạng với khối `grade:` (ghép đè lên `grade:` của style), hoặc file "thuỷ mặc v2"
+(`global` / `frames` / `subject`, đứng một mình, chọn khung bằng `--params-frame <tên>`). File phải qua
+`python3 tools/compose/grade.py --check [--style styles/<id>] --params <thư mục tập>/grade.json`;
+`check_episode.py episode` chạy đúng phép kiểm đó (thêm `--style` khi style của tập có khối `grade:`, và một lần cho
+mỗi khung trong `frames` của file v2) và báo **WARN** dòng `grade.json` khi không qua (không phải ERROR: grade chỉnh
+bằng mắt ở cuối tập, nhưng file hỏng phải thấy trước khi render). Khác biệt đã biết với script grade gốc của khung
+chuẩn v2: `hue_pull` kéo từ hue gốc của điểm ảnh cho mọi mục, không kéo tuần tự mục sau trên kết quả mục trước.
 
 ## 4. Dự án (series) và tập
 

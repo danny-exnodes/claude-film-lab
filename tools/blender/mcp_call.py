@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROTOCOL = "2025-06-18"
@@ -42,6 +43,10 @@ class Refused(Exception):
 
 class Failed(Exception):
     """Exit 1."""
+
+
+class TimedOut(Failed):
+    """The wall-clock deadline of the whole call ran out (mcp_session.py: exit 124)."""
 
 
 def server_command(arg=None, env=None, which=shutil.which, nt=None):
@@ -82,8 +87,9 @@ def blender_path():
 class Client:
     """One stdio MCP server process: request(method, params) -> result; notify(method)."""
 
-    def __init__(self, cmd, env, timeout):
+    def __init__(self, cmd, env, timeout, deadline=None):
         self.timeout = timeout
+        self.deadline = deadline                # time.monotonic() value: one wall-clock limit for the whole call
         try:
             self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          env=env, text=True, encoding="utf-8", errors="replace", bufsize=1)
@@ -117,9 +123,17 @@ class Client:
         self.next_id += 1
         self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         while True:
+            wait = self.timeout
+            if self.deadline is not None:
+                left = self.deadline - time.monotonic()
+                if left <= 0:
+                    raise TimedOut(f"{method}: the wall-clock limit of the call ran out (server killed)")
+                wait = min(wait, left)
             try:
-                line = self.lines.get(timeout=self.timeout)
+                line = self.lines.get(timeout=wait)
             except queue.Empty:
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    raise TimedOut(f"{method}: the wall-clock limit of the call ran out (server killed)")
                 raise Failed(f"no answer to {method} within {self.timeout:g} s (server killed)")
             if line is None:
                 raise Failed(f"the MCP server exited ({self.proc.poll()}); stderr: {' | '.join(self.err[-3:])}")
@@ -149,6 +163,12 @@ class Client:
             self.proc.wait()
 
     def kill(self):
+        if os.name == "nt":             # blender-mcp.exe is a launcher: its python children must go with it
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True, timeout=30,
+                               stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
             self.proc.kill()
             self.proc.wait()
@@ -174,7 +194,9 @@ def parse_args_json(text):
     return data
 
 
-def run(a, out=print):
+def run(a, out=print, deadline=None):
+    """deadline: a time.monotonic() value for the whole call (start of the server included), None = only a.timeout
+    per answer."""
     if not a.list and not a.tool:
         raise Refused("give a tool name (or --list)")
     if a.out and os.path.exists(a.out):
@@ -196,7 +218,7 @@ def run(a, out=print):
         env["BLENDER_PATH"] = bp
     if a.port:
         env["BLENDER_MCP_PORT"] = str(a.port)
-    c = Client(cmd, env, a.timeout)
+    c = Client(cmd, env, a.timeout, deadline)
     try:
         c.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
                                  "clientInfo": {"name": "film-lab-mcp-call", "version": "1"}})

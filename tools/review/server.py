@@ -20,6 +20,10 @@ Two listeners:
       /api/videos?project=&episode=&shot=&asset=&build=&kind=   the Video section (videos + legacy renders, #82)
       /api/builds/<id>/files | /zip           the build's media files; all of them as one ZIP (stored, at most
                              REVIEW_ZIP_MAX_MB, MAX_ZIPS at once)
+                             /api/builds, tree, assets, videos and renders are cached per data revision (every
+                             stored event and every change of _projects.json, pipelines.json or the tag files is a
+                             new one); at most API_HEAVY of them are computed at once, a request that waits longer
+                             than API_WAIT s answers 503 + Retry-After (#156)
       /api/tags              the tag registry (tags.json, merged with <media>/_tags.json): groups, colours, labels
       /api/metrics?window=10m|24h   machine metrics from monitor.py: 2 s samples (10 min, memory) or 1 min averages
                              (24 h, SQLite), plus the latest full sample
@@ -30,7 +34,10 @@ Two listeners:
       /media/<path>          files under the read-only media mount, HTTP Range (206/416), allowlisted types only;
                              ?dl=1 (or ?download=1): Content-Disposition attachment (save instead of play)
   ingest 8791 (write)
-      POST /ingest/event     one JSON event (types above, plus video and mark); unknown types and fields are refused
+      POST /ingest/event     one JSON event (types above, plus video and mark); an optional header
+                             X-Film-Review-Key (idempotency key, [A-Za-z0-9._:-]{8,128}): the same key again for the
+                             same build and type stores nothing and answers {"ok": true, "duplicate": true} (a
+                             client's retry after a timeout never doubles a step); unknown types and fields are refused
                              (400); a build's kind is set when it is created or restarted only; metrics and
                              comfy events carry no build. The Host header must be 127.0.0.1|localhost|[::1]:<port> and
                              every POST needs the header X-Film-Review: 1 (403 otherwise): a web page cannot send it
@@ -62,7 +69,7 @@ import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 SCHEMA_VERSION = 3               # PRAGMA user_version; Store._migrate() brings an older database up to it
 BUILD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 KINDS = ("model", "render", "clip", "demo", "image", "concept")     # image/concept: a gallery of generated images
@@ -103,6 +110,14 @@ ZIP_MAX_MB = 2048                # REVIEW_ZIP_MAX_MB: a build bigger than this i
 ZIP_MIN_SECONDS = 600.0          # a zip download may take this long at least ...
 ZIP_MIN_RATE = 256 * 1024        # ... or total / this (bytes per second); then the stream is cut (zip_deadline)
 INGEST_HEADER = "X-Film-Review"
+KEY_HEADER = "X-Film-Review-Key"   # optional idempotency key of one event (#156): a re-sent event is stored once
+INGEST_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}\Z")
+MAX_KEYS = 20000                 # idempotency keys kept (the oldest go) ...
+KEEP_KEYS = 7 * 24 * 3600.0      # ... and none older than this
+API_CACHE = 64                   # JSON bodies of /api/builds|tree|assets|videos|renders kept for one data revision
+API_CACHE_BODY = 4 * 2 ** 20     # a bigger body is computed every time (never cached)
+API_HEAVY = 2                    # that many of those are computed at once; the other requests wait ...
+API_WAIT = 10.0                  # ... at most this long, then 503 + Retry-After (the ingest port is never starved)
 
 MEDIA_TYPES = {
     ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".bin": "application/octet-stream",
@@ -320,6 +335,10 @@ CREATE TABLE IF NOT EXISTS marks (
 CREATE TABLE IF NOT EXISTS metrics_min (
   t INTEGER PRIMARY KEY,
   data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ingest_keys (
+  key TEXT PRIMARY KEY,
+  t REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS steps_build ON steps(build, n);
 CREATE INDEX IF NOT EXISTS renders_build ON renders(build, t);
@@ -1140,6 +1159,9 @@ def effective_tags(b):
     return tags
 
 
+DUPLICATE = object()               # Store.apply: the event's idempotency key was stored before
+
+
 class Store:
     """The SQLite database (one connection, one lock: this process is its only user)."""
 
@@ -1152,6 +1174,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         self.registry = registry
+        self.rev = 0                   # +1 with every stored event: the heavy read APIs are cached per revision
         with self.lock:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA busy_timeout=5000")
@@ -1303,18 +1326,30 @@ class Store:
         self.db.execute(f"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE build=? "
                         f"ORDER BY {newest_first} LIMIT -1 OFFSET ?)", (bid, most))
 
-    def apply(self, kind, bid, f, now=None):
-        """Store one validated event. -> the stored row (dict) for the SSE payload."""
+    def apply(self, kind, bid, f, now=None, key=None):
+        """Store one validated event. -> the stored row (dict) for the SSE payload; DUPLICATE when an event with this
+        idempotency key (per build and type) was stored before: nothing is written (the key and the event go in one
+        transaction, so a client that re-sends after a timeout never doubles a step)."""
         now = time.time() if now is None else now
         with self.lock:
             db = self.db
             db.execute("BEGIN IMMEDIATE")
             try:
+                if key:
+                    full = f"{bid}\n{kind}\n{key}"
+                    if db.execute("SELECT 1 FROM ingest_keys WHERE key=?", (full,)).fetchone():
+                        db.execute("ROLLBACK")
+                        return DUPLICATE
+                    db.execute("INSERT INTO ingest_keys (key, t) VALUES (?, ?)", (full, now))
+                    db.execute("DELETE FROM ingest_keys WHERE t < ?", (now - KEEP_KEYS,))
+                    db.execute("DELETE FROM ingest_keys WHERE key IN (SELECT key FROM ingest_keys ORDER BY t DESC, "
+                               "rowid DESC LIMIT -1 OFFSET ?)", (MAX_KEYS,))
                 data = self._apply(db, kind, bid, f, now)
                 db.execute("COMMIT")
             except Exception:
                 db.execute("ROLLBACK")
                 raise
+            self.rev += 1
             return data
 
     def _apply(self, db, kind, bid, f, now):
@@ -1554,6 +1589,64 @@ class Store:
             return None
         return {"id": row[0], "title": display_name(row[1]), "kind": row[2], "workflow": row[3], "item": row[4],
                 "items": row[5], "step": row[6], "steps": row[7]}
+
+
+# ------------------------------------------------------------------ cache of the heavy read APIs (#156)
+class ApiCache:
+    """JSON bodies of the heavy read APIs (/api/builds, tree, assets, videos, renders), valid for one data revision
+    (Store.rev + the signatures of _projects.json, pipelines.json and the tag registry): a public page that is
+    reloaded, or opened by many viewers, costs one computation per change instead of one per request. A miss is
+    computed by at most `heavy` requests at once; the others wait up to `wait` s (and then find the body cached) or
+    get None (503 + Retry-After), so public load cannot hold Store.lock against the ingest port."""
+
+    def __init__(self, most=None, heavy=None, wait=None):
+        self.most = API_CACHE if most is None else most
+        self.wait = API_WAIT if wait is None else wait
+        self.gate = threading.BoundedSemaphore(API_HEAVY if heavy is None else heavy)
+        self.lock = threading.Lock()
+        self.rev = None
+        self.items = collections.OrderedDict()
+        self.hits = self.misses = self.busy = 0
+
+    def _cached(self, rev, key):
+        with self.lock:
+            if rev != self.rev:
+                self.items.clear()
+                self.rev = rev
+            hit = self.items.get(key)
+            if hit is not None:
+                self.items.move_to_end(key)
+            return hit
+
+    def get(self, rev, key, compute):
+        """-> (code, body bytes) of compute() -> (code, obj), cached per (rev, key); None when too busy."""
+        hit = self._cached(rev, key)
+        if hit is not None:
+            self.hits += 1
+            return hit
+        if not self.gate.acquire(timeout=self.wait):
+            self.busy += 1
+            return None
+        try:
+            hit = self._cached(rev, key)             # computed by the request this one waited for
+            if hit is not None:
+                self.hits += 1
+                return hit
+            self.misses += 1
+            code, obj = compute()
+            body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(body) <= API_CACHE_BODY:
+                with self.lock:
+                    if rev == self.rev:
+                        self.items[key] = (code, body)
+                        while len(self.items) > self.most:
+                            self.items.popitem(last=False)
+            return code, body
+        finally:
+            self.gate.release()
+
+    def stats(self):
+        return {"hits": self.hits, "misses": self.misses, "busy": self.busy, "size": len(self.items)}
 
 
 # ------------------------------------------------------------------ live events
@@ -2213,6 +2306,7 @@ class App:
         self.pipelines = FileTable(pipelines or DEFAULT_PIPELINES, read_pipelines)
         self.store = Store(db, self.registry, self.projects, self.pipelines)
         self.zips = threading.BoundedSemaphore(MAX_ZIPS)
+        self.api_cache = ApiCache()
         try:
             self.zip_max = max(1, int(float(os.environ.get("REVIEW_ZIP_MAX_MB") or ZIP_MAX_MB))) * 2 ** 20
         except ValueError:
@@ -2264,11 +2358,18 @@ class App:
             s.server_close()
         self.store.close()
 
-    def ingest_event(self, ev):
+    def data_rev(self):
+        """What the heavy read APIs depend on: the stored events and the three hand-edited tables."""
+        self.projects.get(), self.pipelines.get(), self.registry.get()          # re-read when a file changed
+        return (self.store.rev, self.projects.sig, self.pipelines.sig, repr(self.registry.sig))
+
+    def ingest_event(self, ev, key=None):
         if isinstance(ev, dict) and ev.get("type") in SYS_EVENTS:
             return self.ingest_sys(ev)
         kind, bid, fields = validate(ev)
-        data = self.store.apply(kind, bid, fields)
+        data = self.store.apply(kind, bid, fields, key=key)
+        if data is DUPLICATE:                       # the same event again (a client's retry): stored once, sent once
+            return {"ok": True, "duplicate": True, "build": self.store.build(bid)}
         summary = self.store.build(bid)
         seq = self.hub.publish(kind, {"type": kind, "build": summary, "data": data})
         return {"ok": True, "id": seq, "build": summary}
@@ -2322,6 +2423,19 @@ class Base(BaseHTTPRequestHandler):
 
     def send_json(self, obj, code=200, extra=None):
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.common_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_body(self, body, code=200, extra=None):
+        """send_json of an already encoded JSON body (ApiCache)."""
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -2388,29 +2502,48 @@ class PublicHandler(Base):
                 sys.stderr.write(f"api /{path}: {type(e).__name__}: {e}\n")
             return self.send_json({"error": f"server error ({type(e).__name__})"}, 500)
 
+    CACHED = ("builds", "tree", "assets", "videos", "renders")        # the heavy list routes (ApiCache)
+    CACHED_QS = ("archived", "asset", "build", "episode", "kind", "project", "shot")   # what those routes read
+
     def _api(self, path, qs):
-        store = self.app.store
         parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/")]
+        if parts[0] in self.CACHED and (len(parts) == 1 or parts[0] == "assets"):
+            # the key holds only the parameters the routes read: ?_=<random> cannot fill the cache
+            key = "/".join(parts) + "?" + urllib.parse.urlencode([(k, qs[k][0]) for k in self.CACHED_QS if qs.get(k)])
+            if len(key) > 600:
+                return self.send_json({"error": "query too long"}, 400)
+            got = self.app.api_cache.get(self.app.data_rev(), key, lambda: self._api_data(parts, qs))
+            if got is None:
+                return self.send_json({"error": "busy: try again"}, 503, {"Retry-After": "2"})
+            return self.send_body(got[1], got[0])
+        code, obj = self._api_data(parts, qs)
+        if code is None:
+            return obj()
+        return self.send_json(obj, code)
+
+    def _api_data(self, parts, qs):
+        """-> (HTTP code, JSON object); (None, callable) for the one route that streams (zip)."""
+        store = self.app.store
         if parts == ["health"]:
-            return self.send_json({"ok": True, "version": VERSION, "uptime": round(time.time() - self.app.started, 1),
-                                   "clients": len(self.app.hub.clients),
-                                   "monitor": self.app.machine.status()["online"]})
+            return 200, {"ok": True, "version": VERSION, "uptime": round(time.time() - self.app.started, 1),
+                         "clients": len(self.app.hub.clients), "monitor": self.app.machine.status()["online"],
+                         "api_cache": self.app.api_cache.stats()}
         if parts == ["metrics"]:
             win = (qs.get("window") or ["10m"])[0]
             if win not in ("10m", "24h"):
-                return self.send_json({"error": "window must be 10m or 24h"}, 400)
+                return 400, {"error": "window must be 10m or 24h"}
             st = self.app.machine.status()
             out = {"window": win, "now": round(time.time(), 2), "latest": st["latest"], "age": st["age"],
                    "online": st["online"]}
             out.update(self.app.machine.window(win))
-            return self.send_json(out)
+            return 200, out
         if parts == ["comfy"]:
             st = self.app.machine.status()
-            return self.send_json({"comfy": st["comfy"], "age": st["comfy_age"], "online": st["comfy_online"]})
+            return 200, {"comfy": st["comfy"], "age": st["comfy_age"], "online": st["comfy_online"]}
         if parts == ["builds"]:
-            return self.send_json({"builds": store.builds()})
+            return 200, {"builds": store.builds()}
         if parts == ["tags"]:
-            return self.send_json(self.app.registry.get())
+            return 200, self.app.registry.get()
         if parts == ["renders"]:
             builds = {b["id"]: b for b in store.builds()}
             rows = store.rows("renders")
@@ -2429,56 +2562,55 @@ class PublicHandler(Base):
                              "engine": v.get("engine"), "seconds_per_frame": None, "t": v["t"],
                              "build_title": b.get("title"), "project": b.get("project"), "video_row": True})
             rows.sort(key=lambda r: r["t"])
-            return self.send_json({"renders": rows})
+            return 200, {"renders": rows}
         if parts == ["tree"]:
             arch = (qs.get("archived") or ["0"])[0] in ("1", "true", "yes")
-            return self.send_json(tree_of(store.builds(), self.app.projects.get(), self.app.pipelines.get(),
-                                          self.app.registry, archived=arch))
+            return 200, tree_of(store.builds(), self.app.projects.get(), self.app.pipelines.get(),
+                                self.app.registry, archived=arch)
         if parts == ["projects"]:
-            return self.send_json({"projects": public_projects(self.app.projects.get())})
+            return 200, {"projects": public_projects(self.app.projects.get())}
         if parts == ["pipelines"]:
-            return self.send_json(public_pipelines(self.app.pipelines.get()))
+            return 200, public_pipelines(self.app.pipelines.get())
         if parts == ["assets"]:
             project = (qs.get("project") or [""])[0]
             episode = (qs.get("episode") or [None])[0]
             if not (TAG_VALUE.match(project) or project == NO_PROJECT) or (episode and not TAG_VALUE.match(episode)
                                                                            and episode != SHARED):
-                return self.send_json({"error": "project (and episode) must be slugs"}, 400)
-            return self.send_json(asset_grid(store, project, episode))
+                return 400, {"error": "project (and episode) must be slugs"}
+            return 200, asset_grid(store, project, episode)
         if len(parts) == 3 and parts[0] == "assets":
             if not all(TAG_VALUE.match(x) or x == NO_PROJECT for x in parts[1:]):
-                return self.send_json({"error": "project and asset must be slugs"}, 400)
+                return 400, {"error": "project and asset must be slugs"}
             page = asset_page(store, parts[1], parts[2])
             if page is None:
-                return self.send_json({"error": "no such asset"}, 404)
-            return self.send_json(page)
+                return 404, {"error": "no such asset"}
+            return 200, page
         if parts == ["videos"]:
             f = {k: (qs.get(k) or [""])[0] for k in ("project", "episode", "shot", "asset", "build", "kind")}
             if any(v and not (TAG_VALUE.match(v) or v in (NO_PROJECT, SHARED) or BUILD_ID.match(v))
                    for v in f.values()):
-                return self.send_json({"error": "filters must be slugs"}, 400)
+                return 400, {"error": "filters must be slugs"}
             builds = [b for b in store.builds() if not f["build"] or b["id"] == f["build"]]
-            return self.send_json({"videos": video_rows(store, builds, f)})
+            return 200, {"videos": video_rows(store, builds, f)}
         if len(parts) >= 2 and parts[0] == "builds" and BUILD_ID.match(parts[1]):
             b = store.build(parts[1])
             if not b:
-                return self.send_json({"error": "no such build"}, 404)
+                return 404, {"error": "no such build"}
             if len(parts) == 2:
-                return self.send_json({"build": b, "steps": store.rows("steps", parts[1]),
-                                       "renders": store.rows("renders", parts[1]),
-                                       "jobs": store.rows("jobs", parts[1]),
-                                       "videos": video_rows(store, [b])})
+                return 200, {"build": b, "steps": store.rows("steps", parts[1]),
+                             "renders": store.rows("renders", parts[1]), "jobs": store.rows("jobs", parts[1]),
+                             "videos": video_rows(store, [b])}
             if len(parts) == 3 and parts[2] in ("steps", "renders", "jobs"):
-                return self.send_json({parts[2]: store.rows(parts[2], parts[1])})
+                return 200, {parts[2]: store.rows(parts[2], parts[1])}
             if len(parts) == 3 and parts[2] == "videos":
-                return self.send_json({"videos": video_rows(store, [b])})
+                return 200, {"videos": video_rows(store, [b])}
             if len(parts) == 3 and parts[2] == "files":
                 files = media_files(self.app.media, parts[1])
-                return self.send_json({"build": parts[1], "files": files, "total": sum(x["size"] for x in files),
-                                       "zip_max": self.app.zip_max})
+                return 200, {"build": parts[1], "files": files, "total": sum(x["size"] for x in files),
+                             "zip_max": self.app.zip_max}
             if len(parts) == 3 and parts[2] == "zip":
-                return self.send_zip(parts[1])
-        return self.send_json({"error": "not found"}, 404)
+                return None, lambda: self.send_zip(parts[1])
+        return 404, {"error": "not found"}
 
     def send_zip(self, bid):
         """The whole build as a ZIP (stored, zip64, streamed: no temp file, no Content-Length). At most MAX_ZIPS at
@@ -2742,8 +2874,13 @@ class IngestHandler(Base):
             ev = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return self.send_json({"error": "invalid JSON"}, 400)
+        key = self.headers.get(KEY_HEADER)
+        if key is not None:
+            key = key.strip()
+            if not INGEST_KEY.match(key):
+                return self.send_json({"error": f"{KEY_HEADER} must match [A-Za-z0-9._:-]{{8,128}}"}, 400)
         try:
-            return self.send_json(self.app.ingest_event(ev))
+            return self.send_json(self.app.ingest_event(ev, key))
         except BadEvent as e:
             return self.send_json({"error": str(e)}, 400)
         except sqlite3.Error as e:

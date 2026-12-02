@@ -2,7 +2,7 @@
 --preset with verified / segmented / upscaled encode and the free-disk check, render --scene (blendscene.py),
 playblast, bench (SSIM, flicker, pick rule), flicker. A fake Blender and a fake ffmpeg (tests/fastfakes.py): nothing
 renders. Blender-gated part: every preset applies to a factory scene with nothing skipped (background, no render)."""
-import collections, json, os, re, subprocess, tempfile, textwrap, unittest
+import collections, json, os, re, subprocess, sys, tempfile, textwrap, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -129,6 +129,25 @@ class TestPresets(unittest.TestCase):
             self.assertIn(frag, errs)
         with self.assertRaises(rp.PresetError):
             rp.get("nope")
+
+    def test_workbench_auto_exposure(self):
+        # #187: playblast-wb of a Cycles-lit .blend was nearly black; the preset probes one frame and lifts the exposure
+        self.assertEqual(rp.get("playblast-wb")["auto_exposure"], {"target": 0.09, "max_stops": 3.0})
+        for name in ("final", "cycles-fast", "cycles-fast2", "eevee-fast", "playblast-eevee"):
+            self.assertIsNone(rp.get(name).get("auto_exposure"), name)
+        self.assertEqual(rp.exposure_stops(0.0225, 0.09, 3.0), 2.0)
+        self.assertEqual(rp.exposure_stops(0.001, 0.09, 3.0), 3.0, "capped")
+        self.assertEqual(rp.exposure_stops(0.5, 0.09, 3.0), 0.0, "a bright frame is never darkened")
+        self.assertEqual(rp.exposure_stops(None, 0.09, 3.0), 0.0)
+        self.assertEqual(rp.exposure_stops(0.0, 0.09, 3.0), 0.0)
+        # opaque pixels only; sRGB-encoded 0.5 is 0.214 linear
+        self.assertAlmostEqual(rp.mean_luminance([0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0]), 0.2140, places=3)
+        self.assertIsNone(rp.mean_luminance([1.0, 1.0, 1.0, 0.0]))
+        data = rp.load()
+        for bad in ({"target": 0.09}, {"target": 2, "max_stops": 3.0}, {"target": 0.09, "max_stops": 9}, 2.0):
+            doc = json.loads(json.dumps(data))
+            doc["presets"]["playblast-wb"]["auto_exposure"] = bad
+            self.assertTrue(any("playblast-wb.auto_exposure" in e for e in rp.validate(doc)), bad)
 
     def test_render_size(self):
         p = rp.get("cycles-fast")
@@ -844,6 +863,54 @@ class TestPresetsInBlender(unittest.TestCase):
         r = subprocess.run([BLENDER, "-b", "--factory-startup", blend, "--python-exit-code", "1", "-P", str(BL / script),
                             "--"] + args, capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
         return r
+
+    def test_playblast_wb_of_a_dark_agx_scene_is_exposed(self):
+        # #187 on a real Workbench render (through blender.py: it takes the GPU lock): a plane of albedo 0.008 under AgX
+        # + a contrast look came out near black; now Standard + probed exposure. A bright scene gets 0 stops.
+        from PIL import Image
+        cli = str(BL / "blender.py")
+        if SCRATCH:
+            os.makedirs(os.path.join(SCRATCH, "tmp"), exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=os.path.join(SCRATCH, "tmp") if SCRATCH else None) as tmp:
+            got = {}
+            for tag, albedo in (("dark", 0.008), ("bright", 0.6)):
+                blend = os.path.join(tmp, f"{tag}.blend")
+                script = textwrap.dedent(f"""
+                    import bpy
+                    sc = bpy.context.scene
+                    for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+                    bpy.ops.mesh.primitive_plane_add(size=50)
+                    m = bpy.data.materials.new("m"); m.diffuse_color = ({albedo}, {albedo}, {albedo}, 1.0)
+                    bpy.context.object.data.materials.append(m)
+                    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam)
+                    cam.location = (0, 0, 5); sc.camera = cam
+                    sc.world = bpy.data.worlds.new("w")
+                    sc.render.engine = "CYCLES"; sc.render.resolution_x, sc.render.resolution_y = 160, 90
+                    sc.view_settings.view_transform = "AgX"; sc.view_settings.look = "AgX - Medium High Contrast"
+                    sc.frame_start, sc.frame_end = 1, 2
+                    bpy.ops.wm.save_as_mainfile(filepath={blend!r})
+                    """)
+                r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr",
+                                    script], capture_output=True, text=True, timeout=300, encoding="utf-8",
+                                   errors="replace")
+                self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+                out = os.path.join(tmp, tag)
+                r = subprocess.run([sys.executable, cli, "render", "--scene", blend, "--preset", "playblast-wb",
+                                    "--frames", "1", "--no-mp4", "--timeout", "600", "--out", out],
+                                   capture_output=True, text=True, timeout=900, encoding="utf-8", errors="replace")
+                self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+                info = json.loads(Path(out, "render.json").read_text())
+                px = Image.open(os.path.join(out, "beauty", "0001.png")).convert("L").getpixel((80, 45))
+                got[tag] = (info["workbench_view"], px)
+            view, px = got["dark"]
+            self.assertEqual((view["view_transform"], view["file_view"]["view_transform"]), ("Standard", "AgX"))
+            self.assertGreater(view["exposure"], 1.0, view)     # (the studio light's specular adds to the albedo)
+            self.assertLessEqual(view["exposure"], 3.0, view)
+            self.assertTrue(view["sky_background"])
+            self.assertGreater(px, 60, "the dark plane reads as mid grey, not black")
+            view, px = got["bright"]
+            self.assertEqual(view["exposure"], 0.0, view)
+            self.assertGreater(px, 110)
 
     def test_lod_default_profile_and_scene_mode_preset(self):
         # #155: no preset -> LOD off (the file's look is kept); with a preset -> auto. scene_mode applies --preset

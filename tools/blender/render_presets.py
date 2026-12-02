@@ -5,6 +5,7 @@ scene, `render --preset NAME` uses it as is.
   load() -> the json · validate(data) -> errors · names() · get(name) -> merged preset (`base` resolved)
   render_size(preset, (W, H)) -> (w, h) · needs_upscale(preset, spec, render) · apply(scene, preset, say) -> skipped
   profile(preset) -> {"profile", "profile_sha256"} for render.json (#130) · device_env(preset) -> env for gpudevice
+  workbench_exposure(bpy, scene, preset, probe_png) -> render.json `workbench_view` (#187: `auto_exposure`)
 
 Every preset names its GPU `device` (#130: "optix" | "cuda"; there is no CPU value, and gpudevice.py refuses the CPU
 anyway; FILM_BLENDER_DEVICE, when set, still wins for a diagnosis run and render.json records what was used) and its
@@ -55,7 +56,10 @@ RENDER_KEYS = {"use_simplify": bool, "simplify_subdivision_render": int, "use_co
 SECTIONS = {"cycles": CYCLES_KEYS, "eevee": EEVEE_KEYS, "workbench": WORKBENCH_KEYS, "render": RENDER_KEYS}
 FIELDS = {"note", "base", "engine", "device", "outputs", "render_height", "upscale", "samples", "adaptive_threshold",
           "denoise", "png_compression", "motion_blur", "persistent_data", "mist", "requires_bench", "measured",
-          "measured_v1_flycam", *SECTIONS}
+          "measured_v1_flycam", "auto_exposure", *SECTIONS}
+# auto_exposure (Workbench presets, #187): {"target": mean scene-linear luminance aimed at, "max_stops": upper limit}
+AUTO_EXPOSURE_KEYS = ("target", "max_stops")
+WORKBENCH_SKY = (0.55, 0.62, 0.70)          # display background of a Workbench playblast whose world is still default
 REQUIRED = ("engine", "device", "outputs", "render_height", "upscale", "samples", "denoise", "mist", "requires_bench")
 # measured_v1_flycam (2026-11-30, flycam2 v07, a deleted scene): flat numbers
 MEASURED_KEYS = {"seconds_per_frame", "minutes_per_shot", "frames", "size", "instances", "ssim", "flicker_vs_final",
@@ -134,6 +138,10 @@ def _check_one(name, p, err):
                 err.append(f"presets.{name}.{sec}.{k}: not a whitelisted attribute")
             elif not _type_ok(v, keys[k]):
                 err.append(f"presets.{name}.{sec}.{k}: must be {keys[k].__name__}")
+    ae = p.get("auto_exposure")
+    if ae is not None and not (isinstance(ae, dict) and set(ae) == set(AUTO_EXPOSURE_KEYS) and _num(ae["target"])
+                               and 0 < ae["target"] < 1 and _num(ae["max_stops"]) and 0 < ae["max_stops"] <= 6):
+        err.append(f"presets.{name}.auto_exposure: null or an object {{target: 0..1, max_stops: 0..6}}")
     if "device" in p and p["device"] not in DEVICES:
         err.append(f"presets.{name}.device: {p['device']!r} is not one of {', '.join(DEVICES)} (GPU only, #115)")
     if "outputs" in p:
@@ -346,6 +354,74 @@ def viewport_colors(bpy):
         except (AttributeError, KeyError, TypeError):
             continue
     return n
+
+
+def exposure_stops(mean_luminance, target, max_stops):
+    """Stops to add so that a frame of mean scene-linear luminance `mean_luminance` reaches `target`: 0..max_stops
+    (a frame that is bright enough is never darkened)."""
+    import math
+    if not mean_luminance or mean_luminance <= 0:
+        return 0.0
+    return round(min(float(max_stops), max(0.0, math.log2(float(target) / mean_luminance))), 2)
+
+
+def mean_luminance(rgba):
+    """Mean scene-linear luminance (Rec.709) of the opaque pixels of a flat sRGB-encoded RGBA list; None = none."""
+    total, n = 0.0, 0
+    for i in range(0, len(rgba) - 3, 4):
+        if rgba[i + 3] > 0.5:
+            lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgba[i:i + 3]]
+            total += 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+            n += 1
+    return total / n if n else None
+
+
+def workbench_exposure(bpy, scene, preset, probe_png, say=print):
+    """Issue #187: a Workbench playblast of a scene authored for Cycles was nearly black. Workbench shows the
+    materials' viewport colours under a studio light of about 1: albedos of 0.01-0.15 that a strong sun and the file's
+    view transform (AgX + a contrast look) expose correctly in Cycles stay dark. With `auto_exposure` in the preset:
+    view transform Standard without a look, one small probe frame of the current frame (transparent film, so the
+    background does not count), exposure = stops that bring its mean scene-linear luminance to `target` (0..max_stops,
+    never negative), and a world still on Blender's default grey becomes a light neutral sky. The scene in memory only.
+    -> render.json `workbench_view` (None when the preset has no auto_exposure or the engine is not Workbench)."""
+    ae = (preset or {}).get("auto_exposure")
+    if not ae or scene.render.engine != "BLENDER_WORKBENCH":
+        return None
+    r, vs, im = scene.render, scene.view_settings, scene.render.image_settings
+    was = {"view_transform": vs.view_transform, "look": vs.look, "exposure": round(vs.exposure, 3)}
+    vs.view_transform = "Standard"
+    try:
+        vs.look = "None"
+    except TypeError:
+        pass
+    vs.exposure, vs.gamma = 0.0, 1.0
+    keep = (r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath, r.film_transparent, im.color_mode,
+            r.use_compositing)
+    h = 90
+    r.resolution_x, r.resolution_y, r.resolution_percentage = _even(keep[0] * h / float(max(keep[1], 1))), h, 100
+    r.film_transparent, im.color_mode, r.use_compositing, r.filepath = True, "RGBA", False, probe_png
+    mean = None
+    try:
+        bpy.ops.render.render(write_still=True)
+        img = bpy.data.images.load(probe_png)
+        mean = mean_luminance(list(img.pixels))
+        bpy.data.images.remove(img)
+    finally:
+        (r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath, r.film_transparent, im.color_mode,
+         r.use_compositing) = keep
+    stops = exposure_stops(mean, ae["target"], ae["max_stops"])
+    vs.exposure = stops
+    sky = False
+    w = scene.world
+    if w is not None and all(abs(c - 0.05) < 1e-3 for c in w.color):       # Blender's default viewport world colour
+        w.color = tuple(c / 2.0 ** stops for c in WORKBENCH_SKY)
+        sky = True
+    info = {"view_transform": "Standard", "look": "None", "exposure": stops, "target": ae["target"],
+            "max_stops": ae["max_stops"], "probe_mean_luminance": round(mean, 5) if mean is not None else None,
+            "probe_frame": scene.frame_current, "sky_background": sky, "file_view": was}
+    say(f"preset {preset.get('name', '?')}: Workbench view Standard, exposure +{stops:g} stops (probe mean luminance "
+        f"{info['probe_mean_luminance']}, target {ae['target']}; the file had {was['view_transform']} / {was['look']})")
+    return info
 
 
 def apply(scene, preset, say=print):

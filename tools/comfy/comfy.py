@@ -51,6 +51,8 @@
   python tools/comfy/comfy.py run pixal3d --image <front on white>.png [--views LEFT,BACK,RIGHT] --out <asset>_raw_v<NN>.glb
                      [--fov DEG] [--steps 20] [--cfg 7.5] [--seed N] [--voxel-res 1024|1536] [--faces 200000]
                      [--texture-size 1024|2048|4096] [--allow-bg] (--ledger L.csv | --no-ledger) [--dry-run]
+  python tools/comfy/comfy.py run mesh-solid --mesh <asset>_raw_v<NN>.glb --out <asset>_solid_v<NN>.glb [--remesh-res 512]
+                     [--fill 20] [--holes 0.03] [--drop-small 0.01] [--revoxel RES] (--ledger L.csv | --no-ledger) [--dry-run]
   python tools/comfy/comfy.py interrupt (--prompt-id ID | --ledger L.csv)     stop our own job(s), never a global stop
   python tools/comfy/comfy.py free        POST /free: ComfyUI unloads its models (after a failed --keep-models batch);
                                           starts nothing, queues nothing; takes the GPU lock without waiting
@@ -88,9 +90,12 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
   pixal3d  Pixal3D (int8, TencentARC, MIT): TRELLIS.2 with pixel-aligned (back-projected) image features, closer to
            the input; FOV of the input from MoGe-3 (or --fov). --views LEFT,BACK,RIGHT ('_' skips) switches to
            pixal3d-mv (front + 1-3 views 90 degrees apart, framed at one common scale here). tools/comfy/pixal3d.py.
+  mesh-solid a mesh soup (a raw image-to-3D GLB) -> one closed shell: core RemeshMesh (solid) -> FillHoles, no model
+           weights, geometry only (#201; tools/comfy/mesh_solid.py). Ledger kind image, model comfy:mesh-solid.
 Module workflows: a meta with "module": "<stem>" runs tools/comfy/<stem>.py (run/describe); a flag of another workflow
 (MODULE_FLAGS: --octree, --allow-bg, --detail, --fov, --edge, --refine, --video, --work-px, --voxel-res, --faces,
---texture-size, --views) is refused (exit 2) before anything else.
+--texture-size, --views, --mesh, --remesh-res, --fill, --holes, --drop-small, --revoxel) is refused (exit 2) before
+anything else.
 H3 rules: length = 17k+5 frames at 24 fps (`--seconds` is snapped up); the start frame is center-cropped to the canvas
 aspect and resized with Lanczos to exactly the canvas in a temp file before upload (the node would stretch it; the source file is
 never touched); CFG-distilled: no negative prompt (--negative is refused); 20 steps; --turbo (Lightning LoRA, few
@@ -198,6 +203,8 @@ ALLOWED_NODES = frozenset({
     # Pixal3D (pixal3d, pixal3d-mv: pixel-aligned TRELLIS.2 from one image or 2-4 views; tools/comfy/pixal3d.py;
     # also MoGe's LoadMoGeModel/MoGeInference/MoGeGeometryToFOV/PreviewAny for the FOV of one image)
     "Pixal3DConditioning", "Pixal3DMultiViewConditioning",
+    # mesh-solid (a mesh soup -> one closed shell, core mesh nodes, no model; tools/comfy/mesh_solid.py; also SaveGLB)
+    "Load3D", "Get3DComponents", "RemeshMesh", "FillHoles", "GetMeshInfo",
 })
 # /object_info's python_module of a class: core nodes come from these modules. A paid API/partner node
 # (comfy_api_nodes) or a custom node that registered a class under a core name is refused before anything is sent.
@@ -1703,7 +1710,7 @@ def run_argv(a, seed):
         if tok.startswith("--seed=") or tok == "--dry-run":
             continue
         out.append(tok)
-    return out + ["--seed", str(seed)]
+    return out + (["--seed", str(seed)] if seed is not None else [])      # moge, da3, mesh-solid have no seed
 
 
 def workflow_sha(wid):
@@ -2128,6 +2135,12 @@ MODULE_FLAGS = {
     "faces": ("trellis2", "pixal3d", "pixal3d-mv"),
     "texture_size": ("trellis2", "pixal3d", "pixal3d-mv"),
     "views": ("pixal3d", "pixal3d-mv"),
+    "mesh": ("mesh-solid",),
+    "remesh_res": ("mesh-solid",),
+    "fill": ("mesh-solid",),
+    "holes": ("mesh-solid",),
+    "drop_small": ("mesh-solid",),
+    "revoxel": ("mesh-solid",),
 }
 
 
@@ -3822,6 +3835,19 @@ r.add_argument("--voxel-res", type=int, default=None,
 r.add_argument("--faces", type=int, default=None, help="trellis2, pixal3d: triangle budget of the GLB (default 200000)")
 r.add_argument("--texture-size", type=int, default=None,
                help="trellis2, pixal3d: PBR texture size 1024 | 2048 | 4096 (default 2048)")
+r.add_argument("--mesh", default=None, metavar="IN.glb",
+               help="mesh-solid: the raw mesh to close (a GLB of pixal3d, trellis2 or hunyuan3d)")
+r.add_argument("--remesh-res", type=int, default=None,
+               help="mesh-solid: voxel grid of the remesh, 32..2048 (default 512; 256 ~ 100k faces, 512 ~ 1M)")
+r.add_argument("--fill", type=float, default=None,
+               help="mesh-solid: cost of closing an opening, 0..1000 (default 20; lower closes larger openings)")
+r.add_argument("--holes", type=float, default=None,
+               help="mesh-solid: FillHoles closes holes up to this perimeter (default 0.03; 0 = off)")
+r.add_argument("--drop-small", type=float, default=None,
+               help="mesh-solid: drop shells below this share of the largest one's faces (default 0.01; 0 = keep all)")
+r.add_argument("--revoxel", type=int, default=None, metavar="RES",
+               help="mesh-solid: a second remesh pass at RES (sdf, manifold dual contouring) after FillHoles; "
+                    "not measured on the lab PC yet")
 r.add_argument("--out", required=True,
                help="<clips>/<name>_v<NN>.mp4 | <concepts>/<id>_v<NN>.png | <dir>/<id>_v<NN>.png | "
                     "<asset>_raw_v<NN>.glb | <dir>/<name>_v<NN>.glb (moge) | <dir>/<name>_depth_v<NN> (da3 --video) "

@@ -13,6 +13,8 @@ Qwen-Image-Edit 2511 (`qwen-edit`, mục "Sửa ảnh") và **phôi 3D** của s
 | `hybrid.py` | chuỗi shot lai: khung khoá Blender → Qwen-Image-Edit → kiểm bằng mắt → H3 nối khung → ghép (mục "Chuỗi shot lai"); concept: `tools/concept.py` |
 | `mesh3d.py` | `run` của workflow ảnh → 3D (`hunyuan3d`): kiểm nền, vuông hoá ảnh vào, tải GLB (Pillow + numpy) |
 | `pixal3d.py` | `run pixal3d` / `pixal3d-mv`: một ảnh (FOV từ MoGe-3) hoặc mặt trước + 1–3 góc dựng cùng tỉ lệ (mục "Phôi Pixal3D") |
+| `mesh_solid.py` | `run mesh-solid`: lưới vụn → một vỏ kín bằng node lõi `RemeshMesh` (solid) → `FillHoles`, không cần model (mục "Làm kín lưới") |
+| `sheet_split.py` | cắt bảng nhiều góc thành ảnh từng góc cho `pixal3d --views` + số đo lọc seed (`split`), kiểm bộ góc theo clay của chính góc đó (`check`); chỉ CPU, không gọi ComfyUI (mục "Bảng nhiều góc") |
 | `comfy.lock.json` | ComfyUI portable ghim phiên bản (tuỳ chọn) + tên, thư mục, kích thước các file model theo bộ (`minimax-h3`, `qwen-image`, `qwen-image-edit-2511`, `hunyuan3d-2.1`; sha256 chưa ghim: `null`), nguồn Hugging Face (`hf`) và giấy phép của bộ (`sets`) |
 | `workflows/<id>.json` | graph ComfyUI dạng **API** (không subgraph, không node bị bypass), giá trị mặc định do lab đặt |
 | `workflows/<id>.meta.json` | bản đồ tham số (node → input), luật khung hình/kích thước, phần tuỳ chọn, ref và guide |
@@ -55,7 +57,8 @@ model chung của Desktop. `--offline` chặn các
 | `qwen-t2i` | `comfy:qwen-image` (kind `image`) | chỉ chữ: `--prompt`/`--prompt-file` (file chữ UTF-8), `--negative`, `--size WxH` | `qwen_image_2512_fp8_e4m3fn` (mục "Tạo ảnh concept") |
 | `qwen-edit` | `comfy:qwen-edit` (kind `image`) | `--image` ảnh cần sửa, tuỳ chọn `--ref` (tối đa 2), `--prompt`, `--lightning 4` hoặc `8`, `--denoise`, `--size WxH` | `qwen_image_edit_2511_fp8mixed` (mục "Sửa ảnh") |
 | `hunyuan3d` | `comfy:hunyuan3d` (kind `image`) | `--image` concept nền trắng, `--octree 256\|512`, `--steps`, `--cfg`, `--seed`, `--allow-bg` | `hunyuan_3d_v2.1` (mục "Tạo phôi 3D") |
-| `pixal3d` / `pixal3d-mv` | `comfy:pixal3d` / `comfy:pixal3d-mv` (kind `image`) | `--image` (mặt trước) nền trắng, tuỳ chọn `--views TRÁI,SAU,PHẢI`, `--fov`, `--steps`, `--cfg`, `--seed`, `--voxel-res`, `--faces`, `--texture-size`, `--allow-bg` | `pixal3d_int8_convrot` / `pixal3d_multiview_int8_convrot` + `dino_v3_L_naf_fp32` (mục "Phôi Pixal3D") |
+| `mesh-solid` | `comfy:mesh-solid` (kind `image`) | `--mesh` GLB thô, `--remesh-res`, `--fill`, `--holes`, `--drop-small`, `--revoxel` | không có (node lõi; mục "Làm kín lưới") |
+| `pixal3d` / `pixal3d-mv` | `comfy:pixal3d` / `comfy:pixal3d-mv` (kind `image`) | `--image` (mặt trước) nền trắng, tuỳ chọn `--views TRÁI,SAU,PHẢI` (nền trắng hoặc PNG RGBA đã tách nền), `--fov`, `--steps`, `--cfg`, `--seed`, `--voxel-res`, `--faces`, `--texture-size`, `--allow-bg` | `pixal3d_int8_convrot` / `pixal3d_multiview_int8_convrot` + `dino_v3_L_naf_fp32` (mục "Phôi Pixal3D") |
 
 Cả hai dùng chung text encoder `qwen3vl_32b_minimax_h3_nvfp4_awq` (`CLIPLoader` type `minimax`), VAE hình
 `minimax_h3_video_vae_int8_convrot`, VAE tiếng `minimax_h3_audio_vae_fp32`; đầu ra mp4 H.264 có tiếng
@@ -181,7 +184,10 @@ python tools/comfy/comfy.py run qwen-edit --image <render>.png --ref <concept>.p
 
 - `--image` = ảnh 1 (ảnh được sửa); `--ref` = ảnh 2, 3 ("Picture 2/3" trong prompt), tối đa 2 (model đọc tối đa 3 ảnh).
   Ảnh tải lên nguyên trạng; graph thu ảnh 1 về ~1 MP (giữ tỉ lệ, bội 16), làm việc ở đó rồi phóng **Lanczos** về cỡ
-  ảnh vào. `--size WxH` đổi cỡ ra (64–4096; khác tỉ lệ thì cắt giữa, có cảnh báo).
+  ảnh vào. `--size WxH` đổi cỡ ra (64–4096). Khác tỉ lệ ảnh vào (#197): lệch tới 2 lần thì cắt giữa, có cảnh báo; lệch
+  hơn 2 lần thì **từ chối** (ảnh dọc → bảng ngang 2048×768 từng mất gần hết nội dung) cho tới khi chọn `--fit pad`
+  (đệm nền trắng quanh ảnh 1 cho đúng tỉ lệ `--size` trong file tạm rồi mới tải lên, không mất gì; sidecar ghi
+  `fit`, `inputs.image1.padded`) hoặc `--fit crop` (cắt giữa như cũ). `--fit` không kèm `--size` bị từ chối.
 - Mặc định **40 bước, cfg 4** (thật nhất, ~4 phút). `--lightning 4` / `--lightning 8`: LoRA lightx2v, 4 / 8 bước, cfg 1
   (~20 s / ~30 s); 4 bước thường đủ, 8 không hơn rõ. `--steps`, `--cfg` đè mặc định.
 - `--denoise` (mặc định 1.0): 1.0 vẽ lại hẳn (sửa được khối, nhưng trôi giữa các khung); 0.6–0.85 giữ dáng của ảnh 1,
@@ -228,6 +234,11 @@ python tools/comfy/comfy.py models --fetch qwen-image-edit-2511 --yes   # sau kh
   sai hash → `<file>.bad`. Thiếu chỗ (giữ lại 2 GB) → từ chối. Tên file chỉ xử lý trong Python; lock có tên chứa ký tự
   điều khiển (`\r`…), khoảng trắng đầu/cuối, `..` hay dấu `/` trong tên file → từ chối. Tên bộ gõ ở dòng lệnh được cắt
   khoảng trắng/xuống dòng (có cảnh báo).
+- **Bộ của `tools/geo3d/geo3d.lock.json`** (#235; `hunyuan3d-omni`, `dinov2-large`, `unirig`, `hunyuan3d-part`):
+  `models --set <bộ>` liệt kê file của bộ dưới thư mục trọng số geo3d (có / thiếu / sai cỡ, mã thoát 1 khi thiếu) kèm
+  giấy phép và dòng registry; `models --fetch <bộ>` **chỉ in kế hoạch** (file, GB, nguồn HF ghi trong lock, ổ trống),
+  không liên lạc mạng; `--fetch <bộ> --yes` bị từ chối (mã 2): comfy.py không bao giờ tải trọng số geo3d. Tên bộ có ở
+  cả hai lock thì lock của comfy thắng; `--lock L` (lock khác) không đọc lock geo3d.
 - Bộ có nguồn HF: `qwen-image-edit-2511` (Comfy-Org/Qwen-Image-Edit_ComfyUI + lightx2v/Qwen-Image-Edit-2511-Lightning;
   cần bộ `qwen-image`), `hunyuan3d-2.1` (Comfy-Org/hunyuan3D_2.1_repackaged; giấy phép Tencent Hunyuan Community, không
   áp dụng EU/UK/Hàn Quốc), `pixal3d` + `pixal3d-mv` (Comfy-Org/Pixal3D, MIT; sha256 ghim = LFS oid; cần bộ `trellis2` cho
@@ -294,6 +305,11 @@ python tools/comfy/comfy.py run pixal3d --image <truoc>.png --views <trai>.png,<
   gửi bằng `--allow-bg` (nền không trắng) vẫn đo cả ảnh như trước.
 - **Nhiều góc** (`--views`, hoặc `run pixal3d-mv`): `--image` là mặt **trước**, `--views` là các góc **trái, sau, phải**
   theo thứ tự (ô trống hoặc `_` bỏ một góc: `--views ,sau.png`; ít nhất một), cách nhau 90°, cùng độ cao, nền trắng.
+  **PNG RGBA đã tách nền** (#195; chỉ đường nhiều góc): file có kênh alpha thật (có điểm < 255) thì mask lấy từ
+  alpha (≥ 128 = vật), không dùng ngưỡng 235 – sinh vật lông trắng, ảnh cắt từ bảng nền tối không còn phải ghép nền
+  trắng rồi nén sáng; kiểm viền đổi thành "98 % viền 2 % phải trong suốt"; sidecar ghi `mask: "alpha"` từng góc; có thể
+  trộn góc RGBA với góc nền trắng. PNG RGBA không có điểm trong suốt nào vẫn đi đường nền trắng. Đường một ảnh
+  (`pixal3d` không `--views`) không đổi: alpha bị dàn lên nền trắng như trước.
   Các góc được dựng **cùng một tỉ lệ** tại chỗ (cạnh = 1,1 × kích thước vật lớn nhất của mọi góc, mỗi góc canh giữa vật
   của nó; template chính thức cắt từng góc riêng nên thân dài bị co khác nhau giữa góc trước và góc bên), ghép lên nền
   đen, 1024 px, rồi `Pixal3DMultiViewConditioning` với `--fov` (mặc định 20°: render rig gần trực giao, đa số model sinh
@@ -305,6 +321,63 @@ python tools/comfy/comfy.py run pixal3d --image <truoc>.png --views <trai>.png,<
   nền; số đỉnh/tam giác, texture, graph, giây GPU). Ledger `kind image`, `model comfy:pixal3d` hoặc `comfy:pixal3d-mv`,
   ghi chú `seed; steps; voxel; faces; texture; fov=moge|<độ>[; views=front+left+...]`, chi phí 0.
 - Số đo trên máy chủ lab (RTX 5070 Ti 16 GB, 2026-12-01) và khuyến nghị: `docs/MODELS.md`.
+
+## Bảng nhiều góc (`sheet_split.py`: `split`, `check`)
+
+Chỉ CPU (numpy, Pillow, scipy): không gọi ComfyUI, không GPU, không ghi ledger. Nâng từ script thí nghiệm của lab
+(`grid_split.py`, `row_split.py`, `sheet_check.py`, `sheet_consistency.py`; #196, #191).
+
+```bash
+python tools/comfy/sheet_split.py split <bang_2x2>.png --out <dir> --slug <slug>            # ô: trước, trái, sau, phải
+python tools/comfy/sheet_split.py split <bang>.jpg --out <dir> --slug <slug> --order front,right,back,left \
+    --panels "13,123,533,585;545,123,1108,585;13,647,533,1128;545,647,1108,1128" --rgba    # bảng nền tối, có khung
+python tools/comfy/sheet_split.py split <hang_clay>.png --out <dir> --slug <slug> --layout 1x3 --order front,left,back \
+    --scale common --mirror right=left --bg-thr 170 --shadow 9                              # hàng clay trực giao
+python tools/comfy/sheet_split.py check --dir <dir> --slug <slug> --clay-dir <proxy_dir> --out <dir>/<slug>_check_v01.json
+```
+
+- `split`: dò ô theo **rãnh trống** của bảng nền trắng (`--layout HÀNGxCỘT`, mặc định `2x2`; không cắt cứng giữa bảng
+  nên đuôi dài không bị xén); bảng nền tối hoặc có khung cần `--panels` (hộp trong của từng ô, theo thứ tự đọc; thiếu
+  thì từ chối). `--order` = góc của từng ô theo thứ tự đọc (`_` bỏ ô). Tách nền: nền trắng theo màu (xám sáng nối với
+  viền, kể cả bóng đổ mềm, và khe trắng kín giữa chân); vật **xám** (render clay) tự chuyển sang tách theo độ sáng
+  (`--bg-thr N`, mặc định 228; `--shadow SD` xoá bóng đổ mềm); nền tối theo vùng tối không ngả đỏ.
+- Mỗi góc ra một ảnh vuông `--size` (1536), lề ≥ `--margin` (6 %), chân cùng một dòng. `--scale height` (mặc định): mọi
+  góc về **một chiều cao** (bảng AI vẽ mỗi ô một tỉ lệ); `--scale common`: một tỉ lệ chung (bảng trực giao). Không
+  `--rgba`: ghép nền `#FFFFFF`, điểm trên vật có mọi kênh > `--cap` (225) bị nén về 225 (ngưỡng 235 sẽ đục lỗ);
+  `--rgba`: PNG tách nền, màu giữ nguyên, dùng thẳng cho `pixal3d --views`. `--mirror right=left`: góc phải = góc trái
+  lật gương. Không bao giờ ghi đè (`--version N`).
+- Số đo trong `<slug>_split_v<NN>.json` để **lọc seed**: chênh chiều cao thô giữa các ô, IoU lật gương (trước/sau với
+  chính nó, trước ↔ sau lật, trái ↔ phải lật và **không lật**), phía đầu của từng góc, điểm trắng trên vật, lỗ kín, lề,
+  viền. `flags` nêu cái lệch (ngưỡng `SEED_LIMITS`): ô vẽ khác tỉ lệ (> 10 %), mặt trước/sau không đối xứng (< 0,60:
+  đuôi quét ngang hoặc góc 3/4), ô "phải" là bản sao ô trái, hai ô ngang cùng phía đầu. `--strict`: có cờ thì mã thoát 1.
+  `--part TÊN=#RRGGBB[:TOL]` đếm điểm ảnh gần một màu trong từng góc (`--part-views` = góc phải có); chỉ là phép thử
+  màu: không tách được hoả châu cam khỏi lửa cam.
+- `check` (#191): mỗi góc kiểm **với clay của chính góc đó** (`--clay-dir`: `<slug>_mask_<góc>_v<NN>.png`, không có thì
+  `<slug>_clay_<góc>_v<NN>.png`; hoặc `--clay GÓC=FILE`): IoU bóng ≥ 0,85, chiều cao lệch ≤ 2 %, dòng chân lệch ≤ 1 %;
+  thêm lề ≥ 5 %, viền 2 % trắng (hoặc trong suốt) ≥ 98 %, không lỗ trắng, không điểm ≥ 235 trên vật. Chênh chiều cao và
+  IoU gương **giữa các góc** chỉ được ghi lại, không tự làm trượt: rig phối cảnh FOV 20 cho vật dài lệch 13 % ngay
+  trên clay; một cặp chỉ trượt khi gương kém hơn chính cặp clay của nó quá 0,05. Không có clay: chỉ chạy các kiểm ảnh
+  từng góc (có ghi chú). Mã thoát 0 đạt, 1 trượt, 2 từ chối.
+
+## Làm kín lưới (`mesh-solid`)
+
+```bash
+python tools/comfy/comfy.py run mesh-solid --mesh <slug>_raw_v01.glb --out <slug>_solid_v01.glb --ledger L --dry-run
+python tools/comfy/comfy.py run mesh-solid --mesh <slug>_raw_v01.glb --out <slug>_solid_v01.glb --remesh-res 512 --ledger L
+```
+
+- Graph (node lõi, không model, #201): `Load3D` → `Get3DComponents` → `RemeshMesh` (`sign_mode solid`, `--fill 20`,
+  lưới voxel `--remesh-res 512`: 256 ≈ 100 nghìn mặt, 512 ≈ 1 triệu) → `FillHoles` (`--holes 0.03`) → `GetMeshInfo` →
+  `SaveGLB`. Đúng graph thí nghiệm zhulong-geo đã chạy qua API ngày 2026-12-01 (256/512/1024: 2,0/2,0/4,0 s, 1 mảnh,
+  0 cạnh hở). Bản nối vào `comfy.py` **chưa chạy trên server thật** (`"verified": false`).
+- Kết quả ở 512 còn ~117 cạnh chung hơn 2 mặt (chỗ hai tấm chạm): **chưa manifold**. Thí nghiệm voxel lại trong Blender
+  (`python tools/blender/blender.py mesh-prep`); `--revoxel RES` nối thêm một lượt `RemeshMesh` (`sdf`, manifold) sau
+  `FillHoles` – lượt này **chưa đo trên máy lab**.
+- Texture của lưới vào không còn sau remesh (đầu ra chỉ là hình học). File vào được tải lên `input/3d` của ComfyUI với
+  tên riêng từng lần chạy, kèm một PNG trắng 4 px mà `Load3D` đòi. `RemeshMesh` chạy trên GPU: vẫn lấy khoá GPU.
+- Đầu ra `<out>.glb` + `<out>.glb.json` (tham số, sha256 và số đỉnh/tam giác của lưới vào, số của lưới ra, dòng
+  `GetMeshInfo`, graph, giây GPU, bước tiếp). Ledger `kind image`, `model comfy:mesh-solid`, ghi chú `res; fill; holes;
+  drop_small[; revoxel]`, chi phí 0. Job không có seed: `--resume` chạy lại đúng lệnh đã ghi.
 
 ## Mã thoát và ledger
 
@@ -411,7 +484,9 @@ khung/kích thước, cắt ảnh, dry-run, đường thành công (file + sidec
 `interrupted`, `models --verify`, `install --dry-run`, `start`; `tests/test_comfy_ark.py` kiểm luật chi phí 0 và khoá
 ledger khi không có `fcntl` (Windows); `tests/test_comfy_edit.py` kiểm `qwen-edit` (allow list, nối graph theo
 image/ref/lightning/denoise/size, từ chối `--negative` ở cfg 1, không ghi đè, ledger, module node trên server);
-`tests/test_comfy_pixal3d.py` kiểm `pixal3d`/`pixal3d-mv` (graph, MoGe ↔ `--fov`, `--views`, khung cùng tỉ lệ, sidecar,
-ledger) và schema khoá `tools`; `tests/test_comfy_models.py` kiểm `--inventory`/`--suggest-clean` và `--fetch` với một server Hugging Face giả (kế hoạch
+`tests/test_comfy_pixal3d.py` kiểm `pixal3d`/`pixal3d-mv` (graph, MoGe ↔ `--fov`, `--views`, khung cùng tỉ lệ, góc RGBA,
+sidecar, ledger) và schema khoá `tools`; `tests/test_comfy_sheet.py` kiểm `sheet_split.py` trên bảng dựng bằng code
+(ô, mask, cờ lọc seed, `check` theo clay); `tests/test_comfy_meshsolid.py` kiểm `mesh-solid` (graph đúng bản đã chạy,
+node lõi, tải lên, sidecar, ledger, `--resume`); `tests/test_comfy_models.py` kiểm `--inventory`/`--suggest-clean` và `--fetch` với một server Hugging Face giả (kế hoạch
 không liên lạc gì, tải tiếp `Range`, sai hash, không ghi đè, tên có `\r`). Không cần GPU, chạy được trong WSL. Graph thật chỉ được xác nhận khi chạy với
 `/object_info` của server thật (`"verified": false` trong meta cho tới lúc đó).

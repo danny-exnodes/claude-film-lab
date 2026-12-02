@@ -334,6 +334,26 @@ và máy quay, khởi động việc**; render dài luôn chạy bằng `blender
 | Lệnh `execute_blender_code` không trả gì, hoặc bị cắt | Chỉ giá trị gán vào biến `result` (kiểu dict) được trả về, `print` không về; mỗi lệnh chờ tối đa 300 s | Gán `result = {...}`; việc dài hơn 300 s không chạy qua MCP |
 | Giữa phiên không có công cụ `mcp__blender__*` (GUI mở sau khi phiên bắt đầu), hoặc đang ở trong subagent | Phiên Claude Code chỉ nạp công cụ MCP lúc khởi động; subagent (`film-3d-artist`) không có các công cụ đó | `python tools/blender/mcp_call.py --list`, `mcp_call.py get_objects_summary`, `mcp_call.py execute_blender_code --code-file look.py`, `mcp_call.py get_screenshot_of_window_as_image --out shot_v01.png` (không ghi đè). Server: `FILM_BLENDER_MCP_CMD`, không có thì `blender-mcp` trên PATH; cổng khác: `--port` |
 
+### Phiên MCP nền của agent (`blender.py mcp-session`, cổng 9881–9889, #232)
+
+Mỗi agent dựng model một Blender nền riêng giữ cảnh trong bộ nhớ: `python tools/blender/blender.py mcp-session
+start|call|stop|list` (`tools/blender/mcp_session.py`; cách dùng: `blender-method.md` mục "Blender MCP và script nền").
+Trạng thái và log: `out/_mcp/sessions/session_<cổng>.json|.log` của checkout chính (`FILM_MCP_DIR`). CPU, không render,
+không lấy khoá GPU.
+
+| Triệu chứng | Nguyên nhân | Xử lý |
+|---|---|---|
+| `refused: port 9876 is the owner's Blender GUI` | Cổng 9876 thuộc GUI của chủ lab | Bỏ `--port` (tự chọn cổng trống thấp nhất trong 9881–9889) |
+| `refused: agent <tên> already has a session on port N` | Mỗi agent một phiên | Dùng tiếp (`mcp-session call`) hoặc `mcp-session stop` rồi `start` lại |
+| `refused: no free port in 9881-9889` | Chín phiên đang mở, hoặc phiên cũ chưa dừng | `mcp-session list`; agent đã xong thì `mcp-session stop --port N --force` (chỉ phiên chính, sau khi chắc agent đó đã xong) |
+| `list` in `unmanaged: something listens here without a state file` | Cổng do công cụ khác mở (script `mcp_session.sh` cũ của dự án, GUI phụ) | Không đụng: `mcp-session` bỏ qua cổng đó và không bao giờ dừng tiến trình không do nó mở. Chủ của tiến trình tự dừng |
+| `start`: `port N not listening after 90 s` hoặc `Blender exited with … before the MCP add-on listened` | Add-on MCP chưa cài/bật, hoặc Blender lỗi lúc khởi động (dòng cuối của log được in ra) | `blender.py mcp-status`; đọc `session_<cổng>.log`. Blender đã bị dừng và cổng đã trả, `start` lại được ngay |
+| `call` thoát 2: `the code renders (bpy.ops.render.*)` / `bakes` / `needs a Blender window` | Phiên nền không render, không bake, không có cửa sổ | Render, turntable, bake: `blender.py …` dưới khoá GPU. Still xem nhanh: `start --allow-render` (Workbench/EEVEE ≤ 960×540) khi đạo diễn cho phép. Chụp viewport: GUI của chủ lab qua `mcp_call.py` |
+| `call` thoát 124: `the call did not finish in N s … the session was stopped` | Lệnh chạy quá `--timeout`; Blender không ngắt giữa chừng được nên phiên bị dừng, cảnh chưa lưu mất | `start` lại từ `.blend` đã lưu, chia việc nhỏ hơn, `--timeout` tối đa 300; việc dài hơn chạy bằng script (`blender -b … -P`), không qua MCP |
+| `call`: `the session on port N ended during the call: film-mcp-session: refused …` hoặc `film-pathguard: refused …` | Mã trong phiên khởi động render/bake bằng đường khác (`mcp_guard.py`), hoặc render/lưu `.blend` ra ngoài lab hay lên C: (`pathguard.py`): guard kết thúc Blender | Lý do nằm ở dòng đó và trong log. `start` lại; ghi vào đường dẫn tuyệt đối trên D: trong lab |
+| `stop`: `pid N is alive but its command line does not show this session … nothing killed` | Pid trong file trạng thái đã được Windows cấp lại cho tiến trình khác | Đúng như thiết kế: không dừng tiến trình không chứng minh được là của phiên. Kiểm bằng `mcp-session list`; xoá tay file `session_<cổng>.json` khi chắc phiên đã chết |
+| Phiên cũ còn lại sau khi agent bị ngắt | Agent không kịp `stop` | Phiên có Blender đã chết tự được dọn ở lệnh kế tiếp; phiên còn sống bị `start` dừng sau 6 giờ không dùng (`FILM_MCP_IDLE_MAX_H`, 0 = không bao giờ); dừng ngay: `mcp-session stop --port N --force` |
+
 ## ComfyUI (`tools/comfy/`, clip MiniMax H3 local, `video_engine: comfy`)
 
 Comfy Desktop của chủ lab: bản cài `%LOCALAPPDATA%\Comfy-Desktop\ComfyUI-Installs\ComfyUI` (`FILM_COMFY_HOME`), model ở

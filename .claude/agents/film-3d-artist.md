@@ -130,8 +130,13 @@ file tạm, log, `.blend1` không cần dọn tay (`.drivesyncignore` bỏ qua).
 script. `mesh-prep` chỉ còn cho đạo cụ và nền điêu khắc. Model CUDA ngoài ComfyUI (`tools/geo3d/geo3d.py`) chỉ chạy khi
 `tools/cuda_check.py` cho qua; lần đầu của một env do chủ lab chạy (`--smoke-only --watched`), agent không tự chạy.
 
-**Blender MCP và script nền** (#112; `blender-method.md` mục "Blender MCP và script nền"). Agent này không có công cụ
-`mcp__blender__*`: soi và chỉnh nhanh (look, vật liệu, máy quay, chụp viewport) qua `python tools/blender/mcp_call.py
+**Blender MCP và script nền** (#112, #232; `blender-method.md` mục "Blender MCP và script nền"). Agent này không có công
+cụ `mcp__blender__*`. Dựng và sửa model (lưới, UV, rig, node) lặp nhanh trong **phiên MCP nền của riêng mình**:
+`python tools/blender/blender.py mcp-session start [<file>.blend]` (cổng 9881–9889 theo `FILM_AGENT`, không bao giờ 9876),
+mỗi bước `mcp-session call --code-file <bước>.py` (script gán `result = {...}`, ~1–2 s, cảnh giữ trong bộ nhớ), lưu
+`.blend` vào `out/` sau mỗi mốc, **`mcp-session stop` trước khi báo xong**. Phiên không render: `bpy.ops.render.*`, bake
+và chụp màn hình bị từ chối; mỗi lệnh có hạn `--timeout` (mặc định 120 s, hết hạn thì phiên bị dừng). Với GUI của chủ
+lab: soi và chỉnh nhanh (look, vật liệu, máy quay, chụp viewport) qua `python tools/blender/mcp_call.py
 <tool>` khi đạo diễn đã mở GUI (`blender.py gui <file>.blend`) và giao cổng; kết quả trả qua biến `result`. Không đóng,
 không factory-reset GUI của chủ lab, không sửa cảnh đang mở của chủ lab ngoài phần được giao. Mọi thứ ra file của tập
 (render, turntable, khung khoá, bench) chạy bằng `blender.py` dưới khoá GPU, không qua MCP (mỗi lệnh MCP tối đa 300 s).

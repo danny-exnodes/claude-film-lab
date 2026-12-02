@@ -120,6 +120,15 @@ python tools/comfy/comfy.py free        # POST /free: ComfyUI trả VRAM (sau l�
   (mã 2, chưa gửi gì, không dòng ledger) khi chờ quá; `FILM_GPU_QUEUE=0` tắt hàng đợi. Lấy được khoá thì kiểm lại
   đầu ra (lần chạy khác cùng `--out` có thể đã xong trong lúc chờ: mã 2, chưa gửi gì, không dòng ledger); lúc tải về
   không bao giờ ghi đè file vừa xuất hiện.
+- **Kiểm đường dẫn và dung lượng trước khoá** (#175): ngay trước khi vào hàng đợi GPU, `--out` phải qua
+  `tools/pathsafe.py` (`check_output`: không đường dẫn tương đối từ thư mục ngoài lab, không nằm trên ổ hệ thống ngoài
+  lab) và `tools/storage.py` (`preflight`: số khung × cỡ khung, GLB giữ sẵn 150 MB; ổ dữ liệu giữ 5 GB, ổ C: giữ
+  40 GB, đầu ra dài không bao giờ lên ổ C:). Không đạt: mã 2, chưa gửi gì, không dòng ledger. In một dòng `storage: …`.
+  Khoá được xin với `reclaim=False` tường minh (job comfy cần model của nó).
+- **`/free` trước khi chờ** (#168): khi `run` phải chờ sau một job không phải của `comfy.py` (render Blender, bench) và
+  ComfyUI đang rảnh (`GET /queue` rỗng), nó gọi `POST /free` trước khi chờ: model do lần `--keep-models` trước để lại
+  (~8 GB) không chiếm VRAM của người đang giữ khoá suốt thời gian chờ. Không gọi khi người giữ là một job comfy hay
+  ComfyUI đang có job; lỗi chỉ là cảnh báo.
 - **Giải phóng VRAM**: hết job (thành công hay lỗi), trước khi nhả khoá, `run` gọi `POST /free`
   (`unload_models`, `free_memory`) để việc kế tiếp (render Blender) có đủ 16 GB. `--keep-models` bỏ bước này khi chạy
   nhiều job comfy liên tiếp (lần sau khỏi nạp lại model 20 GB); job cuối của loạt thì bỏ cờ.
@@ -275,6 +284,10 @@ python tools/comfy/comfy.py run pixal3d --image <truoc>.png --views <trai>.png,<
 - **Một ảnh**: kiểm nền trắng, cắt, alpha từ nền trắng như `trellis2`; `ImageCropToMask` đệm ×1,1 (vật chiếm 1/1,1 khung,
   rig của model). FOV ngang của camera do MoGe-3 ước trên ảnh đã cắt (`MoGeGeometryToFOV`, cách của template chính
   thức; ghi vào sidecar) hoặc `--fov ĐỘ` (render biết ống kính: không nạp MoGe).
+- **Kiểm clean plate trên ảnh nền trắng** (#193): khi ảnh đã qua kiểm nền trắng, số đo clean plate (`pixal3d`,
+  `trellis2`) chỉ lấy trên điểm ảnh của **vật** (tương phản, độ sáng, clipped, độ nét; không đo haze), dòng in ra ghi
+  `subject on white`, sidecar ghi `plate.scope = "subject"`. Trang trắng không còn bị báo hazy / bright / clipped. Ảnh
+  gửi bằng `--allow-bg` (nền không trắng) vẫn đo cả ảnh như trước.
 - **Nhiều góc** (`--views`, hoặc `run pixal3d-mv`): `--image` là mặt **trước**, `--views` là các góc **trái, sau, phải**
   theo thứ tự (ô trống hoặc `_` bỏ một góc: `--views ,sau.png`; ít nhất một), cách nhau 90°, cùng độ cao, nền trắng.
   Các góc được dựng **cùng một tỉ lệ** tại chỗ (cạnh = 1,1 × kích thước vật lớn nhất của mọi góc, mỗi góc canh giữa vật

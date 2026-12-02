@@ -109,7 +109,11 @@ GPU queue: `run` (not --dry-run) holds the lab's GPU lock (tools/gpu_run.py) fro
 end of the job, waiting while a Blender render or another job holds it; FILM_GPU_WAIT=S refuses after S seconds
 (exit 2, nothing sent), FILM_GPU_QUEUE=0 turns the queue off. Once the lock is taken the output checks run again
 (another run with the same --out may have finished during the wait: exit 2, nothing sent, no ledger row), and the
-download never replaces a file that appeared meanwhile. Before the lock is released: POST /free (unload_models,
+download never replaces a file that appeared meanwhile. Right before the lock (#175): --out passes tools/pathsafe.py
+check_output and tools/storage.py preflight (frames x size, + MESH_MB for a GLB; exit 2, nothing sent), and the lock is
+asked with reclaim=False. When the run has to wait behind a job that is not comfy.py's and ComfyUI is idle, it sends
+POST /free before the wait (#168: models left by an earlier --keep-models run would slow the holder down for the
+whole wait). Before the lock is released: POST /free (unload_models,
 free_memory) so the next holder (a Blender render) gets the 16 GB VRAM (--keep-models skips it, for a batch of
 consecutive comfy runs); when polling lost the server, up to LOST_WAIT (10 min) waiting for our prompt to leave
 ComfyUI's queue (else the ledger note says it may still run).
@@ -1169,11 +1173,88 @@ def write_json_atomic(path, obj):
     os.replace(tmp, path)
 
 
+def _lab_tool(name):
+    """tools/<name>.py by path (pathsafe, storage), or None when this checkout lacks it or it cannot load."""
+    if name not in _LAB_TOOLS:
+        mod, path = None, os.path.join(os.path.dirname(HERE), name + ".py")
+        if os.path.isfile(path):
+            try:
+                import importlib.util
+                sp = importlib.util.spec_from_file_location("film_comfy_" + name, path)
+                mod = importlib.util.module_from_spec(sp)
+                sp.loader.exec_module(mod)
+            except Exception as e:          # noqa: BLE001  (a guard that cannot load must not stop every run)
+                warn(f"tools/{name}.py did not load ({type(e).__name__}: {e}): its check is skipped")
+                mod = None
+        _LAB_TOOLS[name] = mod
+    return _LAB_TOOLS[name]
+
+
+_LAB_TOOLS = {}
+OUT_SIZE = (1920, 1080)     # out_gate(): the frame size assumed when a workflow does not give one
+MESH_MB = 150.0             # out_gate(): MB reserved for a GLB and its sidecar files (image-to-3D, geometry)
+
+
+def out_gate(a, frames=1, size=None, *, mp4=False, extra_mb=0.0):
+    """#175, right before the GPU lock (hours may pass in the queue; nothing was sent yet): --out must pass
+    tools/pathsafe.py check_output (no relative path from a folder outside the lab, no drive-relative path, nothing
+    on the system drive outside the lab roots) and tools/storage.py preflight (frames x size as PNG, + the mp4, +
+    extra_mb for a mesh; the disk keeps its margin, system drive 40 GB; a long output never goes to the system
+    drive). Refusal: exit 2, nothing sent, no ledger row. -> the preflight record (None without tools/storage.py)."""
+    out = getattr(a, "out", None)
+    if not isinstance(out, str) or not out:
+        return None
+    ps = _lab_tool("pathsafe")
+    if ps is not None:
+        why = ps.check_output(out, what="--out")
+        if why:
+            refuse(f"{why}; nothing sent, no ledger row")
+    st = _lab_tool("storage")
+    if st is None:
+        return None
+    frames = max(1, int(frames or 1))
+    try:
+        r = st.preflight(out, frames, tuple(int(x) for x in (size or OUT_SIZE)), mp4=bool(mp4) and frames > 1,
+                         exr_mb=(float(extra_mb) / frames) or None)
+    except Exception as e:                  # noqa: BLE001  (an estimate: a broken one warns, the run goes on)
+        warn(f"storage preflight failed ({type(e).__name__}: {e}): not checked")
+        return None
+    if not r["ok"]:
+        refuse(f"{r['why']}; nothing sent, no ledger row")
+    print(f"storage: {r['line']}", flush=True)
+    return r
+
+
+def free_before_queue(owner):
+    """gpu_lock's on_wait callback (#168): this run has to wait for the GPU. When the holder is not one of comfy.py's
+    own jobs (a Blender render, a bench) and ComfyUI has nothing running or pending, the models an earlier
+    `run --keep-models` left in VRAM (~8 GB) only slow the holder down for as long as we wait: POST /free now, before
+    the wait. Skipped while a comfy job holds the GPU (/free would unload the models under it) or ComfyUI has a job
+    or does not answer. Best effort: never raises. -> True when /free was sent."""
+    try:
+        label = (owner or {}).get("label") or ""
+        if owner and gpu_run.COMFY_LABEL.search(label):
+            return False
+        if gpu_run.comfy_idle(base_url()) is not True:
+            return False
+        call("POST", "/free", {"unload_models": True, "free_memory": True}, timeout=10)
+        journal("free", reason="before-queue")
+        who = gpu_run.describe(owner) if owner else "jobs ahead in the queue"
+        print(f"comfy: ComfyUI is idle and the GPU is held by {who}: models unloaded (POST /free) before waiting in "
+              "the GPU queue", file=sys.stderr, flush=True)
+        return True
+    except Exception as e:                  # noqa: BLE001  (advisory: the wait goes on either way)
+        warn(f"could not unload ComfyUI's models before waiting for the GPU ({type(e).__name__}: {e})")
+        return False
+
+
 def hold_gpu(wid, eta=None):
     """Take the lab's GPU lock (tools/gpu_run.py) until main() returns: waits in the GPU queue while a Blender render
     or another job holds it. Refusal (exit 2, nothing sent, no ledger row) when it stays busy for FILM_GPU_WAIT
     seconds. eta: the job's GPU estimate (s; default: the one auto_timeout() was given), shown by `gpu_run.py
-    status`; a long job (over LONG_JOB) says that it holds the GPU for the whole run, model loading included."""
+    status`; a long job (over LONG_JOB) says that it holds the GPU for the whole run, model loading included.
+    Before the wait: free_before_queue() (#168). reclaim=False (#175): a comfy job needs ComfyUI's models, gpu_lock
+    must never POST /free for it (so far only implied by the label)."""
     agent = (os.environ.get("FILM_AGENT") or "").strip()
     label = f"{agent + ': ' if agent else ''}comfy run {wid}"
     eta = eta if eta is not None else JOB_ETA.get("est")
@@ -1181,7 +1262,8 @@ def hold_gpu(wid, eta=None):
         print(f"long job (~{eta / 60:.0f} min): the GPU is held for the whole run (docs: local-video.md, long jobs)",
               flush=True)
     try:
-        GPU_HOLD.enter_context(gpu_run.gpu_lock(label, gpu_run.default_wait(), eta=eta))
+        GPU_HOLD.enter_context(gpu_run.gpu_lock(label, gpu_run.default_wait(), eta=eta, on_wait=free_before_queue,
+                                                reclaim=False))
     except gpu_run.GpuBusy as e:
         refuse(f"{e} (FILM_GPU_WAIT); nothing sent")
 
@@ -1968,6 +2050,7 @@ def run(a):
         refuse(f"/object_info failed ({e}); nothing sent")
     if problems:
         refuse("the server cannot run this graph, nothing sent:\n  " + "\n  ".join(problems))
+    out_gate(a, plan["frames"], (w, h), mp4=True)
     hold_gpu(wid)
     recheck_outputs(a, plan["frames_dir"] if a.keep_frames else None)
     rid = ark.new_req()
@@ -2361,6 +2444,7 @@ def run_image(a, wid, template, meta, wf_sha):
         refuse(f"/object_info failed ({e}); nothing sent")
     if problems:
         refuse("the server cannot run this graph, nothing sent:\n  " + "\n  ".join(problems))
+    out_gate(a, 1, (plan["width"], plan["height"]))
     hold_gpu(wid)
     recheck_outputs(a)
     rid = ark.new_req()

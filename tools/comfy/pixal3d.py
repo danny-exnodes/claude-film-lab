@@ -167,7 +167,7 @@ def plan(c, a, meta, wid, geo):
     inp = meta["input"]
     p["bg"] = check_image(c, a.image, inp, a.allow_bg, "front" if views else "input")
     p["view_bg"] = {name: check_image(c, path, inp, a.allow_bg, name) for name, path in views.items()}
-    p["plate"] = geo.plate_check(a.image)
+    p["plate"] = geo.plate_check(a.image, inp["white"] if p["bg"]["ok"] else None)      # #193
     p["estimate"] = float((meta.get("estimate") or {}).get("seconds", 300))
     return p
 
@@ -264,6 +264,7 @@ def run(c, a, wid, template, meta, wf_sha):
         c.refuse(f"/object_info failed ({e}); nothing sent")
     if problems:
         c.refuse("the server cannot run this graph, nothing sent:\n  " + "\n  ".join(problems))
+    c.out_gate(a, 1, (2048, 2048), extra_mb=c.MESH_MB)      # #175: path + disk before the GPU queue
     c.hold_gpu(wid)
     c.recheck_outputs(a)
     rid = c.ark.new_req()

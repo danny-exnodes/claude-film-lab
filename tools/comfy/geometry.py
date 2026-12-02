@@ -33,22 +33,63 @@ GENERIC = (("--last", "last"), ("--ref", "ref"), ("--guide", "guide"), ("--ref-s
            ("--cfg", "cfg"), ("--seed", "seed"))
 
 
+CLIP_FRAMES_GATE = 300      # frames reserved on disk for a da3 --video run (16-bit depth PNGs)
+
+
 def generic_flags(a, allowed=()):
     """The generic run flags given that this workflow does not take."""
     return [flag for flag, dest in GENERIC if flag not in allowed and getattr(a, dest, None) not in (None, False)]
 
 
-def plate_check(path):
-    """tools/env/plate.py's clean-plate verdict of an image, None when the module is missing or the image unreadable."""
+def _plate_mod():
+    import importlib.util
+    sp = importlib.util.spec_from_file_location("film_env_plate", PLATE)
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
+
+
+def subject_metrics(rgb, white):
+    """Clean-plate metrics of a subject on a plain white background (#193), measured on the subject's pixels only
+    (every channel > `white` (0..255) is background): contrast, brightness, clipped and sharpness of the subject;
+    haze is not measurable without a scene (0). None when no subject pixel is found."""
+    import numpy as np
+    from scipy.ndimage import binary_erosion, laplace
+    fg = ~(rgb > white / 255.0).all(axis=2)
+    if not fg.any():
+        return None
+    y = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    inner = binary_erosion(fg, iterations=2)                 # the silhouette edge against white is not "sharpness"
+    lap = laplace(y)[inner if inner.any() else fg]
+    v = y[fg]
+    return {"haze": 0.0, "contrast": round(float(v.std()), 4), "sharpness": round(float(lap.var()), 6),
+            "brightness": round(float(v.mean()), 4), "clipped": round(float(((v < 0.02) | (v > 0.98)).mean()), 4),
+            "size": [int(rgb.shape[1]), int(rgb.shape[0])], "subject_share": round(float(fg.mean()), 4)}
+
+
+def plate_check(path, subject_white=None):
+    """tools/env/plate.py's clean-plate verdict of an image, None when the module is missing or the image unreadable.
+    subject_white (0..255): the image is a subject on a plain white background (the image-to-3D workflows, once their
+    background check passed): the white page is not haze, brightness or clipping (#193: every correct sheet image
+    was warned as hazy/bright/clipped), so the verdict is taken on the subject's pixels only ("scope": "subject")."""
     if not os.path.isfile(PLATE):
         return None
     try:
-        import importlib.util
-        sp = importlib.util.spec_from_file_location("film_env_plate", PLATE)
-        mod = importlib.util.module_from_spec(sp)
-        sp.loader.exec_module(mod)
-        rep = mod.check(path)
-        rep["line"] = mod.line(path, rep)
+        mod = _plate_mod()
+        if subject_white is None:
+            rep = mod.check(path)
+            rep["line"] = mod.line(path, rep)
+            return rep
+        m = subject_metrics(mod.load_rgb(path), subject_white)
+        if m is None:
+            return None
+        rep = mod.verdict(m)
+        rep["scope"] = "subject"
+        if rep["status"] == "ok":
+            rep["line"] = f"clean plate ok (subject on white, measured on the subject only): {path}"
+        else:
+            rep["line"] = (f"clean plate WARN (subject on white, measured on the subject only): {path}: "
+                           + "; ".join(rep["reasons"]) + " (the subject must be clear, evenly lit, high contrast)")
         return rep
     except Exception:                       # noqa: BLE001  (a check only: never blocks a run)
         return None
@@ -428,6 +469,10 @@ def run(c, a, wid, template, meta, wf_sha):
         c.refuse(f"/object_info failed ({e}); nothing sent")
     if problems:
         c.refuse("the server cannot run this graph, nothing sent:\n  " + "\n  ".join(problems))
+    if p["video"]:              # #175: path + disk before the GPU queue (a clip's frame count is not known yet)
+        c.out_gate(a, CLIP_FRAMES_GATE, p["size"])
+    else:
+        c.out_gate(a, 1, p["size"], extra_mb=c.MESH_MB)
     c.hold_gpu(wid)
     taken = outputs_taken(p, a)
     if taken:

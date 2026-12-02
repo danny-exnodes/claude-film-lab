@@ -216,6 +216,62 @@ class TestRun(Case):
         self.assertIn("views=front+left+back", rows[-1]["note"])
 
 
+class TestPlateOnWhite(Case):
+    """#193: the clean-plate check of a subject on a white page is taken on the subject, not on the page."""
+
+    def sheet(self, name="sheet.png", fill=None):
+        """A sheet image as the standard asks: a small textured subject, whole, on a pure white 1536 px page."""
+        a = np.full((1536, 1536, 3), 255, np.uint8)
+        yy, xx = np.mgrid[0:560, 0:400]
+        check = np.where(((yy // 40) + (xx // 40)) % 2 == 0, 50, 190).astype(np.uint8)      # 40 px checker
+        body = np.dstack([check, check, check]) if fill is None else np.full((560, 400, 3), fill, np.uint8)
+        a[488:1048, 568:968] = body
+        path = self.tmp / name
+        Image.fromarray(a, "RGB").save(path)
+        return str(path)
+
+    def test_a_correct_white_sheet_is_not_hazy_bright_or_clipped(self):
+        geo = comfy.comfy_module("geometry")
+        img = self.sheet()
+        whole = geo.plate_check(img)                               # the scene check: the bug's three reasons
+        self.assertEqual(whole["status"], "WARN")
+        self.assertEqual([r.split(" ")[0] for r in whole["reasons"]], ["hazy", "bright", "clipped"])
+        rep = geo.plate_check(img, 235)
+        self.assertEqual((rep["status"], rep["reasons"], rep["scope"]), ("ok", [], "subject"))
+        self.assertEqual(rep["metrics"]["haze"], 0.0)
+        self.assertAlmostEqual(rep["metrics"]["subject_share"], 560 * 400 / 1536 ** 2, places=2)
+        self.assertIn("clean plate ok (subject on white", rep["line"])
+
+    def test_a_poor_subject_still_warns(self):
+        geo = comfy.comfy_module("geometry")
+        rep = geo.plate_check(self.sheet("flat.png", fill=(12, 12, 12)), 235)      # a flat, nearly black subject
+        self.assertEqual(rep["status"], "WARN")
+        why = " ".join(rep["reasons"])
+        self.assertIn("low contrast", why)
+        self.assertIn("dark", why)
+        self.assertNotIn("hazy", why)
+        self.assertIn("measured on the subject only", rep["line"])
+        blank = self.tmp / "blank.png"
+        Image.new("RGB", (64, 64), (255, 255, 255)).save(blank)
+        self.assertIsNone(geo.plate_check(str(blank), 235))                         # no subject: no verdict
+
+    def test_run_prints_no_plate_warning_for_a_white_sheet(self):
+        img = self.sheet()
+        for wid, out in (("pixal3d", self.glb), ("trellis2", str(self.tmp / "assets" / "t_raw_v01.glb"))):
+            with self.subTest(wid=wid):
+                code, text, err = self.run_comfy("run", wid, "--image", img, "--seed", "9", "--out", out, "--ledger",
+                                                 self.ledger, "--dry-run")
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("clean plate WARN", text + err)
+                self.assertIn("clean plate ok (subject on white", text)
+        dirty = np.full((800, 800, 3), 200, np.uint8)                               # grey page: not a white sheet
+        dirty[300:500, 300:500] = 60
+        Image.fromarray(dirty, "RGB").save(self.tmp / "dirty.png")
+        code, text, err = self.run_p("--allow-bg", "--dry-run", image=str(self.tmp / "dirty.png"))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("subject on white", text)                                  # the whole-image check as before
+
+
 class TestLock(test_comfy.ComfyCase):
     def test_pixal3d_sets(self):
         lock = comfy.load_lock()

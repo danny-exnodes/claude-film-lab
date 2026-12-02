@@ -121,7 +121,7 @@ def plan(c, a, meta, wid, geo):
     if not bg["ok"]:
         c.warn(f"--allow-bg: {a.image} has a non-white border ({bg['white_share']:.1%} white): expect a worse mesh")
     p["bg"] = bg
-    p["plate"] = geo.plate_check(a.image)
+    p["plate"] = geo.plate_check(a.image, inp["white"] if bg["ok"] else None)      # #193
     p["estimate"] = float((meta.get("estimate") or {}).get("seconds", 240))
     return p
 
@@ -192,6 +192,7 @@ def run(c, a, wid, template, meta, wf_sha):
         c.refuse(f"/object_info failed ({e}); nothing sent")
     if problems:
         c.refuse("the server cannot run this graph, nothing sent:\n  " + "\n  ".join(problems))
+    c.out_gate(a, 1, (2048, 2048), extra_mb=c.MESH_MB)      # #175: path + disk before the GPU queue
     c.hold_gpu(wid)
     c.recheck_outputs(a)
     rid = c.ark.new_req()

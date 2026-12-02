@@ -2508,8 +2508,13 @@ class PublicHandler(Base):
     def _api(self, path, qs):
         parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/")]
         if parts[0] in self.CACHED and (len(parts) == 1 or parts[0] == "assets"):
-            # the key holds only the parameters the routes read: ?_=<random> cannot fill the cache
-            key = "/".join(parts) + "?" + urllib.parse.urlencode([(k, qs[k][0]) for k in self.CACHED_QS if qs.get(k)])
+            # A decoded segment with a slash (/api/assets/a%2Fb) is no route; it must never share a key with the real
+            # path /api/assets/a/b (cache poisoning), so it is refused and the key is the JSON of the decoded parts
+            # (unambiguous), plus only the parameters the routes read, in the fixed order of CACHED_QS: ?_=<random>
+            # cannot fill the cache and the parameter order does not matter.
+            if any("/" in x or "\\" in x or "\0" in x for x in parts):
+                return self.send_json({"error": "not found"}, 404)
+            key = json.dumps([parts, [(k, qs[k][0]) for k in self.CACHED_QS if qs.get(k)]], ensure_ascii=True)
             if len(key) > 600:
                 return self.send_json({"error": "query too long"}, 400)
             got = self.app.api_cache.get(self.app.data_rev(), key, lambda: self._api_data(parts, qs))

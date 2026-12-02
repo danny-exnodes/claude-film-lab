@@ -61,6 +61,43 @@ class TestApiCache(ServerCase):
         self.assertEqual(self.request("HEAD", "/api/tree")[2], b"")
         self.assertEqual(self.get("/api/tree?" + "project=" + "a" * 700)[0], 400)
 
+    def test_an_encoded_slash_cannot_poison_another_path(self):
+        """/api/assets/shk%2Fhuy decodes to one segment 'shk/huy': it is refused before the cache and never shares
+        an entry with the real page /api/assets/shk/huy; the key is canonical in its query."""
+        self.ok({"type": "build", "build": "shk-huy", "title": "Huy", "project": "shk", "asset": "huy",
+                 "pipeline": "creature-blender"})
+        self.ok({"type": "step", "build": "shk-huy", "label": "mesh", "glb": "shk-huy/a.glb", "pipeline_step": "mesh"})
+        for bad in ("/api/assets/shk%2Fhuy", "/api/assets/shk%5Chuy", "/api/assets%2Fshk/huy", "/api/tree%2Fx",
+                    "/api/assets/shk%2Fhuy/x"):
+            self.assertEqual(self.get(bad)[0], 404, bad)
+        self.assertEqual(self.stats()["size"], 0, "a refused path makes no cache entry")
+        code, _, body = self.get("/api/assets/shk/huy")                 # asked after the poisoning attempt
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["asset"]["id"], "huy")
+        self.assertEqual(self.get("/api/assets/shk%2Fhuy")[0], 404, "and the real page's entry is not served for it")
+        # distinct paths and queries are distinct entries; the same query in another order is the same entry
+        cache = self.app.api_cache
+        keys = set(cache.items)
+        self.assertEqual(len(keys), 1)
+        self.get("/api/videos?project=shk&episode=q01t03")
+        self.get("/api/videos?episode=q01t03&project=shk")
+        self.get("/api/videos?episode=q01t03&project=shk&junk=1")
+        self.assertEqual(len(cache.items), 2)
+        good = self.get("/api/videos?project=shk&episode=q01t03")
+        # one value that looks like two parameters: its own entry (a 400), never the entry of the real query
+        self.assertEqual(self.get("/api/videos?project=shk%26episode%3Dq01t03")[0], 400)
+        self.assertEqual(len(cache.items), 3)
+        again = self.get("/api/videos?project=shk&episode=q01t03")
+        self.assertEqual((again[0], again[2]), (200, good[2]))
+        self.assertEqual(self.get("/api/assets?project=shk")[0], 200)
+        self.assertEqual(self.get("/api/assets/shk")[0], 404)
+        self.assertEqual(self.get("/api/assets?project=shk")[0], 200, "a two-part path has its own entry")
+        self.assertEqual(len(set(cache.items)), len(cache.items))
+        for key in cache.items:                       # every key decodes back to exactly one (parts, query)
+            parts, query = json.loads(key)
+            self.assertFalse([x for x in parts if "/" in x or "\\" in x])
+            self.assertEqual([k for k, _ in query], sorted(k for k, _ in query))
+
     def test_a_hand_edited_table_invalidates(self):
         self.ok({"type": "build", "build": "shk-huy", "title": "Huy", "project": "shk"})
         self.assertNotIn("Sơn Hải Kinh", self.get("/api/tree")[2].decode())

@@ -236,3 +236,45 @@ Render lại cùng 28 khung hai lần (cùng file, cùng preset, OptiX):
 | 5 Bench | `bench` M/L ở trên; `flicker` trên mp4 25/30 fps: trước đây tua theo 24 fps lấy sai khung (25 fps: 21..26, 30 fps: 25..30 thay vì 20..25), nay chọn theo số khung → đúng ở mọi fps |
 | 6 Mist compositor | đồ thị đúng trên 5.3 (`ShaderNodeMix`/`ShaderNodeMath`, input 6/7 = `A_Color`/`B_Color`, output 2 = `Result_Color`; nay nối theo identifier) và **chạy khi render**: bench S `--mist compositor`, khung 60, compositing bật/tắt khác tới 0,46 (xa mờ sương rõ) → đạt. Lưu ý: `--mist compositor` / `cycles-fast-cmist` trên file có hộp sương volume dùng `depth` mặc định 8 km nên sương gần như mất trên cảnh 2 km (bench M: mờ xa biến mất, flicker chủ thể 1,71) – cần suy `depth` từ mật độ volume bị thay (issue đề xuất) |
 | 7 Preset trong Blender | `TestPresetsInBlender` (Windows) 3/3 OK, không `preset_skipped` |
+
+## Đợt 3 (2026-12-02): sửa lỗi preset trên bench-v2 (#187, #183, #184) và một lần bench M sau OIDN GPU
+
+Chủ lab cắt phạm vi giữa đợt: **không đo lại `measured`** (#190 hoãn), không render video dài. Khối `measured` của
+`render_presets.json` vì thế **giữ nguyên số 2026-12-01** (Cycles còn là số OIDN CPU, `playblast-wb` và
+`cycles-fast-cmist` còn là số trước khi sửa). Bảng dưới là **một** lần `blender.py bench` M đã chạy xong trước khi cắt
+(28 khung, OptiX, OIDN GPU mặc định, cảnh M dựng lại sau #184 – `digest` không đổi), chỉ để định hướng; L chưa đo lại
+(lần L đầu có đỉnh VRAM cả card 11 GB không rõ nguồn, lần lặp bị dừng theo lệnh – không dùng số nào của L).
+
+| Tải | Preset | s/khung (2026-12-01 → 12-02) | SSIM | flicker × | SSIM chủ thể | flicker chủ thể × | kết luận của bench |
+|---|---|---|---|---|---|---|---|
+| M | `final` | 6,98 → 4,09 | 1 | 1 | 1 | 1 | tham chiếu |
+| M | `cycles-fast` | 2,14 → 0,73 | 0,950 | 1,374 | 0,903 | 1,37 | trượt (flicker) |
+| M | `cycles-fast2` | 1,08 → 0,93 | 0,975 | 1,158 | 0,961 | 1,04 | đạt → `picked` |
+| M | `eevee-fast` | 0,40 → 0,39 | 0,893 | 1,048 | 0,569 → **0,613** | 0,89 | trượt (chủ thể, #184) |
+| M | `playblast-wb` | 0,50 → 0,49 | 0,227 → **0,494** | 1,64 | −0,04 | 1,46 | (xem chuyển động) |
+| M | `playblast-eevee` | 0,36 → 0,33 | 0,827 | 1,353 | 0,537 → 0,581 | 1,02 | (xem chuyển động) |
+| M | `cycles-fast-cmist` | 1,91 → 0,59 | 0,940 → **0,954** | 1,40 → 1,23 | 0,900 | 1,71 → 1,59 | trượt (flicker chủ thể) |
+
+- **OIDN GPU đổi thứ tự tốc độ:** `cycles-fast` (8 spp) nay nhanh hơn `cycles-fast2` (16 spp) ở M (0,73 so với 0,93 s);
+  câu "`cycles-fast2` nhanh gấp 2 `cycles-fast`" ở trên chỉ đúng khi `cycles-fast` còn khử nhiễu CPU. `cycles-fast2` vẫn
+  là preset duy nhất qua mọi cổng. Cần một lần đo M + L đầy đủ (#190) trước khi sửa `measured`.
+- **#187 `playblast-wb` tối:** Workbench chỉ hiện màu viewport của vật liệu dưới đèn studio ~1; albedo 0,01–0,15 của
+  cảnh dựng cho Cycles (mặt trời mạnh + AgX Medium High Contrast) ra gần đen (trung bình khung 16/255). Preset có khoá
+  mới `auto_exposure {target 0,09, max_stops 3}`: `blendscene.py` render một khung dò 90 dòng (film trong suốt), đặt
+  view Standard + số stop đưa độ chói tuyến tính trung bình về `target` (không bao giờ âm), nền trời xám sáng khi world
+  còn mặc định; `render.json` `workbench_view`. bench-v2 M: +2,74 stop. Chỉ luồng `.blend` (`blendscene.py`); luồng
+  shot3d.json (`scene.py`, look tự đặt view) không đổi.
+- **#183 sương compositor:** `--mist compositor` thay volume bằng Mist pass sâu cố định 8 km, QUADRATIC, 0,6: ở 2 km
+  chỉ 4 % sương trong khi volume của bench-v2 che 48 %. Nay `mist.volume_optics()` đọc volume bị thay (mật độ ×
+  exp(−z/cao) × 0,5 khi có nhiễu, tại độ cao máy quay; hộp vươn tới đâu) và `fit_compositor()` đặt `depth` =
+  min(2/σ, tầm hộp), `strength` = 1 − exp(−σ·depth), LINEAR (σ·depth < 1,5) hoặc INVERSE_QUADRATIC. bench-v2 M:
+  σ 3,3e-4 /m, hộp 2 317 m → depth 2 317 m, strength 0,534, LINEAR; 3 khung so `final`: SSIM 0,946/0,946/0,976 →
+  0,965/0,967/0,981 (volume `cheap`: 0,973/0,977/0,970). Đồ thị volume lạ → giữ 8 km (`mist.depth_source: default`).
+  Còn lại: trời cũng nhận sương tới `strength` (Mist pass = 1 ở nền), flicker chủ thể 1,59 > 1,5 nên
+  `cycles-fast-cmist` vẫn chưa qua bench.
+- **#184 lông EEVEE:** bản EEVEE của `bench_hair` lấy màu **lông Cycles trông ra sao** (`#94663f`, nhám 0,65) thay vì
+  màu sắc tố `#4a3221`; SSIM chủ thể khung 60/104: 0,41/0,58 → 0,47/0,67, bench M 0,569 → 0,613. Translucent/SSS làm
+  lông ngả cam hoặc tối hơn (6 biến thể, `out/_v2-lab/w3/render/i184/`). Cổng 0,80 **không đạt** chỉ bằng màu: EEVEE
+  không có tán xạ giữa các sợi, bóng đổ cứng giữa sợi, sợi sắc nét trong khi Cycles mờ theo chuyển động.
+
+Dữ liệu thô (không commit): `out/_v2-lab/w3/render/` – `bench_M/`, `before/`, `after/`, `i183/`, `i184/`, `i187/`, `i189/`.

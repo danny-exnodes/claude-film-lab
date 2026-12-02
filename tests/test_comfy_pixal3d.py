@@ -214,6 +214,79 @@ class TestRun(Case):
         rows = self.rows()
         self.assertEqual(rows[-1]["model"], "comfy:pixal3d-mv")
         self.assertIn("views=front+left+back", rows[-1]["note"])
+        self.assertEqual({v["mask"] for v in side["input"]["views"].values()}, {"white"})
+
+
+class TestCutOutViews(Case):
+    """#195: an RGBA view is masked by its alpha, not by the 235 threshold (white fur, views cut from a dark sheet)."""
+
+    def cutout(self, name, w=300, h=500, canvas=(1200, 800), fill=(250, 250, 250), under=(20, 20, 24)):
+        """A near-white subject as a cut-out; the transparent pixels keep a dark colour (the old dark sheet)."""
+        a = np.zeros((canvas[1], canvas[0], 4), np.uint8)
+        a[..., :3] = under
+        cx, cy = canvas[0] // 2, canvas[1] // 2
+        a[cy - h // 2:cy + h // 2, cx - w // 2:cx + w // 2] = (*fill, 255)
+        path = self.tmp / name
+        Image.fromarray(a, "RGBA").save(path)
+        return str(path)
+
+    def test_alpha_is_the_mask(self):
+        m = comfy.comfy_module("pixal3d")
+        front = self.cutout("front.png", w=200)
+        side = self.view("side.png", w=600, h=500)                     # a white-background view beside it
+        dsts = [str(self.tmp / "f_out.png"), str(self.tmp / "s_out.png")]
+        info = m.frame_views([front, side], dsts, size=256)
+        self.assertEqual([i["mask"] for i in info], ["alpha", "white"])
+        self.assertEqual(info[0]["side"], info[1]["side"])             # still one common scale
+        self.assertEqual(info[0]["bbox"], [500, 150, 700, 650])
+        with Image.open(dsts[0]) as im:
+            a = np.asarray(im)
+        self.assertEqual(tuple(a[2, 2]), (0, 0, 0))                    # the dark sheet under alpha 0 is gone
+        self.assertGreater(int(a[128, 128].min()), 240)                # the white subject is kept, not a hole
+        rows = np.nonzero((a > 40).any(axis=2).any(axis=1))[0]
+        self.assertLess(abs((rows.max() - rows.min()) - 500 * 256 / info[0]["side"]), 3)
+        with self.assertRaises(ValueError):
+            m.frame_views([self.cutout("none.png", w=0, h=0)], [str(self.tmp / "x.png")])
+
+    def test_opaque_rgba_is_a_white_background_view(self):
+        m = comfy.comfy_module("pixal3d")
+        p = self.tmp / "opaque.png"
+        with Image.open(self.view("v.png")) as im:
+            im.convert("RGBA").save(p)
+        rgb, alpha = m.read_view(str(p))
+        self.assertIsNone(alpha)
+        self.assertEqual(m.frame_views([str(p)], [str(self.tmp / "o.png")], size=64)[0]["mask"], "white")
+
+    def test_run_takes_cutouts_and_refuses_a_clipped_one(self):
+        f = self.server()
+        front, left = self.cutout("front.png", w=200), self.cutout("left.png", w=600)
+        code, out, err = self.run_comfy("run", "pixal3d", "--image", front, "--views", left, "--seed", "9", "--out",
+                                        self.glb, "--ledger", self.ledger)
+        self.assertEqual(code, 0, err)
+        self.assertIn("mask from the alpha channel (RGBA cut-out): front, left", out)
+        self.assertNotIn("clean plate", out)
+        side = json.loads(Path(self.glb + ".json").read_text(encoding="utf-8"))
+        self.assertEqual({k: v["mask"] for k, v in side["input"]["views"].items()}, {"front": "alpha", "left": "alpha"})
+        self.assertEqual(side["input"]["views"]["left"]["background"]["mask"], "alpha")
+        self.assertIsNone(side["plate"])
+        for data in f.uploads.values():
+            with Image.open(io.BytesIO(data)) as im:
+                a = np.asarray(im)
+            self.assertEqual((im.mode, a.shape[:2]), ("RGB", (1024, 1024)))
+            self.assertGreater(int(a[512, 512].min()), 240)
+        clipped = self.cutout("clipped.png", w=1200)                   # the cut-out runs into both edges
+        out2 = str(self.tmp / "assets" / "giot_raw_v02.glb")
+        code, _, err = self.run_comfy("run", "pixal3d", "--image", front, "--views", clipped, "--seed", "9", "--out",
+                                      out2, "--ledger", self.ledger)
+        self.assertEqual(code, 2)
+        self.assertIn("the cut-out touches the edge", err)
+        self.assertIn("(left)", err)
+
+    def test_one_image_path_is_unchanged(self):
+        self.server()
+        code, out, err = self.run_p("--dry-run", image=self.cutout("front.png", fill=(90, 90, 90)))
+        self.assertEqual(code, 0, err)                                 # flattened on white as before (mesh3d._rgb)
+        self.assertNotIn("alpha channel", out)
 
 
 class TestPlateOnWhite(Case):

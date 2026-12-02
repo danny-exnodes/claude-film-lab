@@ -8,6 +8,8 @@ for --style); no network, no API; ffmpeg only for video in or out. Free.
   python3 tools/compose/grade.py IN --preview before-after.png --style ... [--frame N]
   python3 tools/compose/grade.py --export-lut scene.cube --style ... [--layer scene|subject] [--lut-size 33]
   python3 tools/compose/grade.py --check --style ... [--params shot.json]          # only validate the parameters
+  python3 tools/compose/grade.py IN OUT --params grade_v2.json --params-frame sf02 [--mask M --depth D ...]
+  python3 tools/compose/grade.py --params grade_v2.json [--params-frame sf02] --convert params.json
 
 IN is one image (OUT = a .png), a folder of PNG frames (OUT = a new folder, same file names, or a .mp4; a .png when
 it holds one frame, e.g. a style frame rendered with `blender.py render --frames N --passes depth mask`), a video
@@ -31,6 +33,15 @@ Parameters: style.yaml key `grade:` (or a JSON file with the same shape; --param
 With --style, --params may change part of a style's hue_pull (only its amount); the merge is checked in full.
 Every key is optional; a missing key does nothing (the defaults are neutral: an empty grade returns the input). Keys,
 ranges and meanings: SCHEMA below and .claude/skills/film-compose-shot/references/blender-method.md §7.
+
+"Thuỷ mặc v2" parameter files (#113): --params also takes the JSON of the style-frame script this tool was adapted
+from (top-level "global" + optional "frames", "subject", "masks"; an episode's approved grade, project data). It is
+converted to the schema above (convert_v2, V2_* tables: sat -> saturation + keep_red, fog -> mist, shadow_amt/high_amt,
+fibre_amt, warm, fog_keep/halo/halo_width -> mist_keep/rim/rim_width, paper.seed + the frame's digits -> seed) and is a
+complete grade: a --style given with it is not merged. --params-frame NAME (or a non-numeric --frame NAME) picks
+frames.<NAME> over "global" (and frames.<NAME>.subject over "subject"). A key with no counterpart is refused with its
+path; "masks" (how that script rebuilt a subject mask on Qwen-edited frames) is not converted: pass the mask pass
+(--subject / --mask); only its feather becomes subject.layer.edge. --convert F.json writes the converted block and stops.
 
 Pipeline (display-referred sRGB 0..1, i.e. after Blender's view transform):
   colour, per pixel, one 3D LUT per layer (exactly what --export-lut writes, sampled at 65 points here):
@@ -206,6 +217,139 @@ def resolve(g):
     return scene, subject, int(g.get("seed", 7))
 
 
+# ---------------------------------------------------------------------------- "thuỷ mặc v2" parameter files (#113)
+# The JSON of the style-frame script this tool was adapted from: {"global": {sat, hue_pull, tone, split, fog, paper,
+# vignette}, "frames": {<name>: overrides of global [+ "subject"]}, "subject": {sat, tone, split, hue_pull, fog, layer},
+# "masks": {<name>: mask recipe}}. v2 key -> key here. The fallbacks are the .get() defaults of that script.
+V2_TOP = ("about", "global", "frames", "subject", "masks")
+V2_SAT = {"red_keep": ("keep_red", "gain"), "red_min_sat": ("keep_red", "min_sat")}
+V2_BLOCKS = {
+    "tone": ("tone", {k: k for k in ("pivot", "contrast", "gamma", "black", "white")}),
+    "split": ("split", {"shadow": "shadow", "shadow_amt": "shadow_amount", "high": "highlight",
+                        "high_amt": "highlight_amount"}),
+    "fog": ("mist", {"color": "color", "strength": "amount", "d0": "start", "d1": "falloff", "sky": "sky",
+                     "low_boost": "low", "low_from": "low_from", "max": "max"}),
+    "paper": ("paper", {"amount": "amount", "fibres": "fibres", "fibre_amt": "fibre_amount", "dark": "dark",
+                        "tint": "tint", "seed": None}),                      # seed -> the top-level seed of the grade
+    "vignette": ("vignette", {"amount": "amount", "radius": "radius", "warm": "color"}),
+    "layer": ("layer", {"fog_keep": "mist_keep", "halo": "rim", "halo_width": "rim_width", "opacity": "opacity"}),
+}
+V2_HUE = {"to": "to", "centre": "centre", "width": "width", "amt": "amount"}
+V2_SCENE = ("sat", "hue_pull", "tone", "split", "fog", "paper", "vignette")
+V2_SUBJECT = ("sat", "hue_pull", "tone", "split", "fog", "layer")
+V2_FOG_DEFAULTS = {"sky": 0.25, "max": 0.85}
+
+
+def is_v2(pj):
+    """True for a "thuỷ mặc v2" parameter file (top-level "global"), not the grade: schema of this tool."""
+    return isinstance(pj, dict) and "global" in pj and "scene" not in pj and "grade" not in pj
+
+
+def _v2_layer(src, where, allowed, errs):
+    """One v2 layer (global merged with a frame, or the subject overrides) -> blocks of the schema of this tool. Only
+    the keys present are written; unknown keys go to errs with their path."""
+    out = {}
+    if not isinstance(src, dict):
+        errs.append(f"{where}: must be a mapping")
+        return out
+    for name, block in src.items():
+        w = f"{where}.{name}"
+        if name not in allowed:
+            errs.append(f"{w}: no counterpart in grade.py (known here: {', '.join(allowed)})")
+        elif not isinstance(block, dict):
+            errs.append(f"{w}: must be a mapping")
+        elif name == "sat":
+            for k, v in block.items():
+                if k == "global" or k in BANDS:
+                    out.setdefault("saturation", {})[k] = v
+                elif k in V2_SAT:
+                    out.setdefault(V2_SAT[k][0], {})[V2_SAT[k][1]] = v
+                else:
+                    errs.append(f"{w}.{k}: no counterpart in grade.py (known: global, {', '.join(BANDS)}, "
+                                f"{', '.join(V2_SAT)})")
+        elif name == "hue_pull":
+            for pname, pull in block.items():
+                if not isinstance(pull, dict):
+                    errs.append(f"{w}.{pname}: must be a mapping {{to, centre, width, amt}}")
+                    continue
+                for k, v in pull.items():
+                    if k in V2_HUE:
+                        out.setdefault("hue_pull", {}).setdefault(pname, {})[V2_HUE[k]] = v
+                    else:
+                        errs.append(f"{w}.{pname}.{k}: no counterpart in grade.py (known: {', '.join(V2_HUE)})")
+        else:
+            to, keys = V2_BLOCKS[name]
+            for k, v in block.items():
+                if k not in keys:
+                    errs.append(f"{w}.{k}: no counterpart in grade.py (known: {', '.join(keys)})")
+                elif keys[k] is not None:
+                    out.setdefault(to, {})[keys[k]] = v
+    return out
+
+
+def convert_v2(P, frame=None, notes=None):
+    """A "thuỷ mặc v2" parameter dict -> a grade block of this tool ({seed, scene, subject}), for one of its frames
+    or (frame None) for "global" alone. Refused with every key that has no counterpart; notes (a list) gets what was
+    left out on purpose. The result still goes through validate() (ranges)."""
+    errs, notes = [], notes if notes is not None else []
+    if not isinstance(P.get("global"), dict):
+        raise Refused("v2 grade: 'global' must be a mapping")
+    for k in P:
+        if k not in V2_TOP:
+            errs.append(f"{k}: no counterpart in grade.py (known top-level keys: {', '.join(V2_TOP)})")
+    frames = P.get("frames") or {}
+    if not isinstance(frames, dict):
+        raise Refused("v2 grade: 'frames' must be a mapping")
+    over = {}
+    if frame is not None:
+        if frame not in frames:
+            raise Refused(f"--params-frame {frame}: not in 'frames' (there: {', '.join(sorted(frames)) or 'none'})")
+        if isinstance(frames[frame], dict):
+            over = frames[frame]
+        else:
+            errs.append(f"frames.{frame}: must be a mapping")
+    elif frames:
+        notes.append(f"'frames' has overrides for {', '.join(sorted(frames))}: none applied (pick one with "
+                     "--params-frame NAME)")
+    glob = merge(P["global"], {k: v for k, v in over.items() if k != "subject"})
+    scene = _v2_layer(glob, "global" if frame is None else f"global+frames.{frame}", V2_SCENE, errs)
+    # that script always spares saturated reds (red_keep 1.1 when unset) and fills these mist defaults
+    scene["keep_red"] = merge({"amount": 1.0, "gain": 1.1}, scene.get("keep_red") or {})
+    if "mist" in scene:
+        scene["mist"] = merge(V2_FOG_DEFAULTS, scene["mist"])
+    split = glob.get("split") if isinstance(glob.get("split"), dict) else {}
+    if "paper" in scene and "high" in split:             # its paper tint is the highlight colour
+        scene["paper"]["color"] = split["high"]
+    g = {"scene": scene}
+    gpaper = P["global"].get("paper")
+    seed = gpaper.get("seed", 7) if isinstance(gpaper, dict) else 7
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        errs.append(f"global.paper.seed: {seed!r} must be an integer")
+    else:                                                # as that script: the digits of the frame name + paper.seed
+        g["seed"] = int(re.sub(r"\D", "", frame or "") or "7") + seed
+    sub, fsub = P.get("subject"), over.get("subject")
+    if sub is not None or fsub is not None:
+        if (sub is not None and not isinstance(sub, dict)) or (fsub is not None and not isinstance(fsub, dict)):
+            errs.append("subject: must be a mapping")
+        else:
+            subject = _v2_layer(merge(sub or {}, fsub or {}), "subject", V2_SUBJECT, errs)
+            for pname, pull in (subject.get("hue_pull") or {}).items():      # a partial pull inherits the scene pull
+                subject["hue_pull"][pname] = merge(scene.get("hue_pull", {}).get(pname, {}), pull)
+            g["subject"] = subject
+    masks = P.get("masks") or {}
+    if isinstance(masks, dict) and masks:
+        cfg = masks.get(frame) if frame is not None else None
+        feather = isinstance(cfg, dict) and "feather" in cfg and "subject" in g
+        if feather:
+            g["subject"].setdefault("layer", {})["edge"] = cfg["feather"]
+        notes.append("'masks' (the mask recipe for Qwen-edited frames: box, dilate, dark, sat, diff, ...) is not "
+                     "converted: give the subject mask with --subject <asset> or --mask <png>"
+                     + (f"; masks.{frame}.feather became subject.layer.edge" if feather else ""))
+    if errs:
+        raise Refused(f"v2 grade: {len(errs)} key(s) cannot be converted:\n  " + "\n  ".join(errs))
+    return g
+
+
 def load_style_grade(style):
     """The grade: block of styles/<id>/style.yaml (style = folder or the style.yaml itself)."""
     path = Path(style)
@@ -230,8 +374,10 @@ def load_style_grade(style):
     return y["grade"], str(path)
 
 
-def load_params(style=None, params=None):
-    """Grade block from --style and/or --params (JSON deep-merged over the style). Refused on any error."""
+def load_params(style=None, params=None, frame=None, notes=None):
+    """Grade block from --style and/or --params (JSON deep-merged over the style). Refused on any error.
+    A "thuỷ mặc v2" --params file (is_v2) is converted (convert_v2, frame = --params-frame) and stands alone: the
+    block of the style is checked but not merged. notes: a list that receives what the conversion left out."""
     if not style and not params:
         raise Refused("pass --style styles/<id> (style.yaml grade:) and/or --params <file>.json")
     g, srcs = {}, []
@@ -250,6 +396,21 @@ def load_params(style=None, params=None):
             raise Refused(f"--params {params}: not valid JSON: {e}")
         if isinstance(pj, dict) and "grade" in pj and set(pj) <= {"grade"}:
             pj = pj["grade"]
+        if is_v2(pj):
+            notes = notes if notes is not None else []
+            try:
+                cg = convert_v2(pj, frame, notes)
+            except Refused as e:
+                raise Refused(f"{params}: {e}")
+            errs = validate(cg)
+            if errs:
+                raise Refused(f"{params} (converted from the v2 schema):\n  " + "\n  ".join(errs))
+            if style:
+                notes.append(f"{params} is a complete v2 grade: the grade: block of {srcs[0]} is not merged")
+            return cg, [f"{params} (v2{', frame ' + frame if frame else ''})"]
+        if frame is not None:
+            raise Refused(f"--params-frame {frame}: {params} has no frames (only a v2 grade file has: global / "
+                          "frames / subject)")
         errs = validate(pj, partial=bool(style))
         if errs:
             raise Refused(f"{params}:\n  " + "\n  ".join(errs))
@@ -258,6 +419,8 @@ def load_params(style=None, params=None):
         if errs:
             raise Refused(f"{params} over {srcs[0]}:\n  " + "\n  ".join(errs))
         srcs.append(str(params))
+    elif frame is not None:
+        raise Refused(f"--params-frame {frame}: needs --params <v2 grade file>.json")
     return g, srcs
 
 
@@ -850,6 +1013,11 @@ def refuse_existing(path):
         raise Refused(f"{p} already exists: not overwriting (pick a new name, _v<NN>)")
 
 
+def frame_arg(text):
+    """--frame: a frame number, or the name of a v2 params frame (then --preview shows frame 1)."""
+    return int(text) if re.fullmatch(r"[+-]?\d+", text) else text
+
+
 def parse(argv):
     ap = argparse.ArgumentParser(prog="grade.py", description="Two-layer ink-wash grade + .cube export (free, local).",
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n")[1])
@@ -865,7 +1033,10 @@ def parse(argv):
     ap.add_argument("--subject", nargs="+", help="asset id(s) of a render folder: mask/<asset>/ is the subject")
     ap.add_argument("--fps", type=float, help="fps of an .mp4 written from frames (default: render.json fps or 24)")
     ap.add_argument("--preview", help="write one frame side by side (before | after) to this .png and stop")
-    ap.add_argument("--frame", type=int, default=1, help="frame number for --preview (1 = first)")
+    ap.add_argument("--frame", type=frame_arg, default=1,
+                    help="frame number for --preview (1 = first); a name (sf02) = --params-frame")
+    ap.add_argument("--params-frame", metavar="NAME", help="a v2 grade --params file (global/frames/subject): use frames.<NAME> over global")
+    ap.add_argument("--convert", metavar="F.json", help="write the v2 --params converted to the schema here, stop")
     ap.add_argument("--export-lut", help="write the colour part as a .cube 3D LUT")
     ap.add_argument("--layer", choices=("scene", "subject"), default="scene", help="which layer --export-lut writes")
     ap.add_argument("--lut-size", type=int, default=33, help="LUT_3D_SIZE of --export-lut (2-129, default 33)")
@@ -886,7 +1057,27 @@ def remove_path(p):
 
 
 def run(a):
-    g, srcs = load_params(a.style, a.params)
+    pframe = getattr(a, "params_frame", None)
+    if isinstance(a.frame, str):                  # --frame sf02: the name of a v2 params frame
+        if pframe and pframe != a.frame:
+            raise Refused(f"--frame {a.frame} and --params-frame {pframe} name two frames")
+        pframe, a.frame = a.frame, 1
+    notes = []
+    g, srcs = load_params(a.style, a.params, pframe, notes)
+    for n in notes:
+        print(f"grade: note: {n}", file=sys.stderr)
+    convert = getattr(a, "convert", None)
+    if convert:
+        if not (a.params and " (v2" in srcs[-1]):
+            raise Refused("--convert needs --params <v2 grade file>.json (global / frames / subject)")
+        if a.input or a.export_lut or a.preview:
+            raise Refused("--convert only writes the converted parameters: drop IN/OUT, --preview, --export-lut")
+        refuse_existing(convert)
+        Path(convert).parent.mkdir(parents=True, exist_ok=True)
+        with open(convert, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(g, indent=1, ensure_ascii=False) + "\n")
+        print(f"converted {srcs[-1]} -> {convert} (use it as --params)")
+        return 0
     if a.check:
         scene, subject, seed = resolve(g)
         print(f"grade: ok ({' + '.join(srcs)}): layers scene{' + subject' if subject else ''}, seed {seed}")

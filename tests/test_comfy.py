@@ -1394,6 +1394,126 @@ class TestGpuSafety(ComfyCase):
         self.assertIn("could not ask ComfyUI to unload its models", err)
         self.owner_gone()
 
+    def gpu_holder(self, label):
+        """Another process holding the GPU lock under `label` (released at cleanup)."""
+        hold = ("import sys, time; sys.path.insert(0, sys.argv[1]); import gpu_run\n"
+                f"with gpu_run.gpu_lock({label!r}):\n"
+                "    print('held', flush=True); time.sleep(30)\n")
+        env = {k: v for k, v in os.environ.items() if k != "FILM_GPU_HELD"}
+        p = subprocess.Popen([sys.executable, "-c", hold, str(REPO / "tools")], stdout=subprocess.PIPE, text=True,
+                             env=env)
+        self.addCleanup(lambda: (p.kill(), p.wait(), p.stdout.close()))
+        self.assertEqual(p.stdout.readline().strip(), "held")
+        return p
+
+    def test_models_are_freed_before_waiting_behind_another_job(self):
+        """#168: a `run` that has to queue behind a job that is not comfy.py's frees the models an earlier
+        --keep-models run left in VRAM before it waits; never under a comfy job, never while ComfyUI has a job."""
+        f = self.server()
+        os.environ["FILM_GPU_WAIT"] = "0.3"
+        p = self.gpu_holder("blender render s21")
+        code, _, err = self.run_still()
+        self.assertEqual(code, 2, err)                          # the wait ran out: nothing sent
+        self.assertEqual(f.frees, [{"unload_models": True, "free_memory": True}])
+        self.assertIn("before waiting in the GPU queue", err)
+        self.assertIn("blender render s21", err)
+        self.assertEqual(f.prompts, [])
+        self.assertFalse(os.path.exists(self.ledger))
+        free = f.calls.index(("POST", "/free"))
+        self.assertEqual(f.calls[free - 1], ("GET", "/queue"), "asked ComfyUI whether it is idle first")
+        f.pending.append("someone-elses-prompt")                # ComfyUI has a job: its models stay
+        code, _, err = self.run_still()
+        self.assertEqual((code, len(f.frees)), (2, 1), err)
+        self.assertNotIn("before waiting in the GPU queue", err)
+        f.pending.clear()
+        f.drop_posts.add("/free")                               # /free fails: a warning, the wait goes on
+        code, _, err = self.run_still()
+        self.assertEqual(code, 2, err)
+        self.assertIn("could not unload ComfyUI's models before waiting", err)
+        self.assertIn("the GPU is still busy", err)
+        f.drop_posts.clear()
+        p.kill()
+        p.wait()
+        self.gpu_holder("film-animator: comfy run h3-i2v")      # a comfy job holds the GPU: /free would hurt it
+        code, _, err = self.run_still()
+        self.assertEqual((code, len(f.frees)), (2, 1), err)
+        self.assertNotIn("before waiting in the GPU queue", err)
+
+    def test_free_before_queue_never_raises(self):
+        os.environ["FILM_COMFY_URL"] = "http://127.0.0.1:9"     # nothing listens: not idle, nothing sent
+        self.assertFalse(comfy.free_before_queue({"label": "blender render"}))
+        self.assertFalse(comfy.free_before_queue(None))
+        f = self.server()
+        self.assertTrue(comfy.free_before_queue(None))          # jobs ahead in the queue, lock free, ComfyUI idle
+        self.assertEqual(len(f.frees), 1)
+        self.assertFalse(comfy.free_before_queue({"label": "comfy run qwen-t2i"}))
+        self.assertEqual(len(f.frees), 1)
+
+    def test_gpu_lock_never_reclaims_under_a_comfy_run(self):
+        """#175: hold_gpu passes reclaim=False itself (not only implied by the label) and the #168 callback."""
+        seen = {}
+        real = comfy.gpu_run.gpu_lock
+
+        def lock(label, wait=None, **kw):
+            seen.update(kw, label=label)
+            return real(label, wait, **kw)
+        f = self.server()
+        with mock.patch.object(comfy.gpu_run, "gpu_lock", lock), mock.patch.dict(os.environ, {"FILM_GPU_RECLAIM": "1"}):
+            code, _, err = self.run_still()
+        self.assertEqual(code, 0, err)
+        self.assertIs(seen["reclaim"], False)
+        self.assertIs(seen["on_wait"], comfy.free_before_queue)
+        self.assertEqual(seen["label"], "film-animator: comfy run qwen-t2i")
+        self.assertEqual(len(f.frees), 1, "only the /free before the lock is released")
+
+    def test_out_gate_refuses_before_the_gpu_lock(self):
+        """#175: tools/pathsafe.py + tools/storage.py preflight right before the GPU lock: exit 2, nothing sent."""
+        f = self.server()
+        order = []
+        real_gate, real_hold = comfy.out_gate, comfy.hold_gpu
+        with mock.patch.object(comfy, "out_gate", lambda *a, **k: (order.append("gate"), real_gate(*a, **k))[1]), \
+                mock.patch.object(comfy, "hold_gpu", lambda wid: (order.append("hold"), real_hold(wid))[1]):
+            code, out, err = self.run_still()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(order, ["gate", "hold"])
+        self.assertRegex(out, r"storage: ~[0-9.]+ GB for 1 frame\(s\), [0-9.]+ GB free")
+        n = len(f.prompts)
+        with mock.patch.dict(os.environ, {"FILM_STORAGE_FAKE_FREE_GB": "1"}):       # 1 GB free < the 5 GB margin
+            code, _, err = self.run_still(out=str(self.tmp / "concepts" / "b_v01.png"))
+            self.assertEqual(code, 2, err)
+            self.assertIn("not enough disk", err)
+            self.assertIn("nothing sent, no ledger row", err)
+            code, _, err = self.run_clip()
+            self.assertEqual(code, 2, err)                                          # the video path too
+            self.assertIn("not enough disk", err)
+            self.assertEqual(self.run_still("--dry-run", out=str(self.tmp / "concepts" / "c_v01.png"))[0], 0)
+        self.assertEqual(len(f.prompts), n)
+        self.assertEqual(len(self.rows()), 2, "only the first run's pending + final row")
+        self.owner_gone()
+        ps = comfy._lab_tool("pathsafe")
+        with mock.patch.object(ps, "check_output", return_value="--out x: on the system drive C: outside the lab"):
+            code, _, err = self.run_still(out=str(self.tmp / "concepts" / "d_v01.png"))
+        self.assertEqual(code, 2, err)
+        self.assertIn("on the system drive C: outside the lab; nothing sent, no ledger row", err)
+        self.assertEqual(len(f.prompts), n)
+
+    def test_out_gate_arguments(self):
+        import argparse
+        st = comfy._lab_tool("storage")
+        a = argparse.Namespace(out=str(self.tmp / "clips" / "x_v01.mp4"))
+        with mock.patch.object(st, "preflight", wraps=st.preflight) as pre:
+            self.assertTrue(comfy.out_gate(a, 124, (1280, 768), mp4=True)["ok"])
+            self.assertEqual(pre.call_args.args, (a.out, 124, (1280, 768)))
+            self.assertEqual(pre.call_args.kwargs, {"mp4": True, "exr_mb": None})
+            comfy.out_gate(a, 1, None, extra_mb=comfy.MESH_MB)                      # a GLB: MB reserved, default size
+            self.assertEqual(pre.call_args.args, (a.out, 1, comfy.OUT_SIZE))
+            self.assertEqual(pre.call_args.kwargs, {"mp4": False, "exr_mb": comfy.MESH_MB})
+        self.assertIsNone(comfy.out_gate(argparse.Namespace(out=None)))
+        with mock.patch.dict(comfy._LAB_TOOLS, {"storage": None, "pathsafe": None}):   # an older checkout: no guard
+            self.assertIsNone(comfy.out_gate(a, 10, (64, 64)))
+        with mock.patch.object(st, "preflight", side_effect=RuntimeError("boom")):  # a broken estimate only warns
+            self.assertIsNone(comfy.out_gate(a))
+
     def test_lost_server_keeps_the_lock_until_the_prompt_left_the_queue(self):
         f = self.server()
         f.history_status = 500

@@ -81,8 +81,10 @@ Mesh ảnh → 3D (`tools/comfy/comfy.py run hunyuan3d`) là "súp tam giác": k
 `mesh-prep` biến nó thành **nền điêu khắc** (phần Blender chạy CPU ngoài khoá; chỉ turntable lấy khoá GPU; quy trình: `.claude/skills/film-compose-shot/references/blender-method.md` §8):
 1. báo cáo lưới của file gốc (không cần Blender, `meshcheck.py`: numpy + Pillow): tam giác, đỉnh (gộp đỉnh trùng vị trí),
    cạnh hở (một mặt = lỗ), cạnh dùng chung quá hai mặt, số mảnh rời và các mảnh lớn nhất, kín hay không;
-2. Blender (`meshprep.py`): nhập GLB, voxel remesh (`--voxel auto` = cạnh dài nhất / 300, ~1,3 cm trên con 4 m; `0` = bỏ)
-   cho một lớp da kín, xoá mảnh rời nhỏ hơn `--min-island` (tỉ lệ số đỉnh, mặc định 0,002), QuadriFlow về
+2. Blender (`meshprep.py`): nhập GLB, gộp đỉnh trùng rồi **vá mọi vòng cạnh hở** (#189: voxel remesh là level set
+   OpenVDB, lưới hở không có "bên trong" nên trả về rỗng hoặc mảnh vụn tuỳ lưới voxel rơi thế nào – hộp thiếu một tam
+   giác từng mất hẳn, mảnh vụn được giữ làm model; `prep.json` `holes`), voxel remesh (`--voxel auto` = cạnh dài nhất /
+   300, ~1,3 cm trên con 4 m; `0` = bỏ, khi đó không vá) cho một lớp da kín, xoá mảnh rời nhỏ hơn `--min-island` (tỉ lệ số đỉnh, mặc định 0,002), QuadriFlow về
    `--quad-faces` quad (mặc định 20000; QuadriFlow lỗi thì tự giảm mặt và ghi cảnh báo) hoặc `--decimate N` tam giác →
    `<tên>_prep.glb` + `<tên>_prep.blend` (bản gốc ẩn trong collection `source`, làm nguồn bake) + `prep.json`;
    tên bỏ đuôi `_raw` của file vào (`ho-giao_raw_v01.glb` → `ho-giao_v01_prep.glb`);
@@ -150,7 +152,9 @@ cũng lặp lại từng byte**. Cùng spec + cùng máy + cùng Blender/driver,
 
 Hệ quả: so render (golden, bench, duyệt lại) dùng SSIM/flicker hoặc `digest` cảnh, không dùng sha256 của PNG Cycles,
 normal, line. `render --resume` không so byte: nó dựa vào sổ `journal.jsonl` (sha256 của spec, cờ, preset) và giữ các khung
-đã xong, nên khung Cycles của lần chạy trước và lần tiếp tục có thể lệch nhau ở mức nhiễu trên (không thấy bằng mắt).
+đã xong (từ #176 cả `render --scene FILE.blend [--preset P]` và `render <shot3d.json> --preset P` của `fastcli`: sổ ghi
+sha256 của file nguồn, preset + `profile_sha256`, cờ, khung; không dùng cùng `--segment`/`--delete-frames`; mp4 của lần
+tiếp tục chỉ mã hoá bằng ffmpeg trên toàn bộ khung), nên khung Cycles của lần chạy trước và lần tiếp tục có thể lệch nhau ở mức nhiễu trên (không thấy bằng mắt).
 Cache hay bỏ qua việc theo hash đầu ra chỉ được dựa vào pass cùng byte (depth, mask, beauty EEVEE, mp4 của khung đó);
 cache theo đầu vào (spec, cờ, preset, file `.blend`) thì dùng được cho mọi pass. Test `test_blender_render` kiểm still
 EEVEE hai lần cùng byte và mp4 hai lần cùng byte.

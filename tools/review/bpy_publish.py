@@ -11,7 +11,8 @@ Every function returns True when the event was delivered and never raises: witho
 it returns False and the script goes on. Nothing here renders.
 - review(build=None, title=None, kind="model", tags=None): the cached client.Review of the build (FILM_REVIEW_BUILD
   when build is None); None when there is no build id.
-- publish_step(label, image=None, glb=None, stats=None): one step (an image and/or a GLB).
+- publish_step(label, image=None, glb=None, stats=None): one step (an image and/or a GLB; a GLB is published
+  through glbstep.py like publish_glb, with `stats` added).
 - publish_glb(label, path, preview=None, sidecar=None, concept=None): a GLB file through tools/review/glbstep.py
   (light preview as the step, the full file on request, mesh sidecar, triangle budget).
 - publish_scene(label, objects=None, preview=True, animations="auto"): exports the scene (or objects) as GLB into the
@@ -86,9 +87,18 @@ def _rv():
 
 
 def publish_step(label, image=None, glb=None, stats=None):
+    """One step. A GLB goes through glbstep like publish_glb (#157: mesh sidecar, triangle budget, the same bytes
+    twice in a row are one step); `stats` are added to glbstep's, `image` rides along. A step that brings an image
+    or stats of its own is never dropped as a repeat (the same model with a new turntable image is a new step)."""
     try:
         rv = _rv()
-        return bool(rv and rv.step(label, glb=glb, image=image, stats=stats))
+        if not rv:
+            return False
+        if glb and os.path.isfile(str(glb)):
+            kw = {"image": image} if image else {}
+            return bool(_glbstep().publish_glb(rv, label, str(glb), extra_stats=stats,
+                                               dedupe=not (image or stats), **kw))
+        return bool(rv.step(label, glb=glb, image=image, stats=stats))
     except Exception as e:
         _say(f"step {label!r} not published ({type(e).__name__}: {e})")
         return False

@@ -318,5 +318,184 @@ class TestCli(TmpDirCase, unittest.TestCase):
         self.assertIn("scene + subject; mist on", so)
 
 
+
+def v2_params():
+    """A synthetic "thuỷ mặc v2" file (the schema of an episode's style-frame grade script, #113): no project data."""
+    return {
+        "about": "synthetic fixture",
+        "global": {
+            "sat": {"global": 0.7, "green": 0.5, "blue": 0.55, "red_keep": 1.12, "red_min_sat": 0.3},
+            "hue_pull": {"green": {"to": "#6E8467", "centre": 100, "width": 40, "amt": 0.45},
+                         "red": {"to": "#B02E22", "centre": 6, "width": 12, "amt": 0.4}},
+            "tone": {"pivot": 0.42, "contrast": 0.88, "gamma": 1.0, "black": 0.045, "white": 0.94},
+            "split": {"shadow": "#1A1714", "shadow_amt": 0.35, "high": "#EFE6D3", "high_amt": 0.3},
+            "fog": {"color": "#E6DDCB", "strength": 0.45, "d0": 6, "d1": 40, "low_boost": 0.0, "low_from": 0.5},
+            "paper": {"amount": 0.055, "fibres": 900, "fibre_amt": 0.6, "dark": 0.35, "tint": 0.0, "seed": 7},
+            "vignette": {"amount": 0.22, "radius": 0.55, "warm": "#5a4630"}},
+        "subject": {
+            "sat": {"global": 1.0, "green": 0.75, "red_keep": 1.25},
+            "tone": {"pivot": 0.45, "contrast": 1.18, "black": 0.012, "white": 0.95},
+            "split": {"shadow_amt": 0.2, "high_amt": 0.12},
+            "layer": {"fog_keep": 0.25, "halo": 0.3, "halo_width": 14, "opacity": 1.0}},
+        "masks": {"sf04": {"dilate": 0.025, "dark": 0.35, "sat": 0.6, "diff": 0.15, "feather": 2.5}},
+        "frames": {
+            "sf02": {"sat": {"green": 0.55}},
+            "sf04": {"sat": {"global": 0.85, "red_keep": 1.05}, "hue_pull": {"red": {"amt": 0.5}},
+                     "fog": {"strength": 0.3, "d0": 10, "sky": 0.25}, "paper": {"amount": 0.045},
+                     "subject": {"layer": {"halo": 0.0}, "hue_pull": {"red": {"amt": 0.2}}}}}}
+
+
+class TestV2Params(TmpDirCase, unittest.TestCase):
+    """--params in the "thuỷ mặc v2" schema (global / frames / subject / masks) is converted, never guessed (#113)."""
+
+    def write(self, d, name="grade_v2.json"):
+        p = self.tmp / name
+        p.write_text(json.dumps(d), encoding="utf-8")
+        return p
+
+    def test_keys_are_mapped_to_the_core_schema(self):
+        notes = []
+        g = grade.convert_v2(v2_params(), None, notes)
+        self.assertEqual(grade.validate(g), [])
+        sc, su = g["scene"], g["subject"]
+        self.assertEqual(sc["saturation"], {"global": 0.7, "green": 0.5, "blue": 0.55})
+        self.assertEqual(sc["keep_red"], {"amount": 1.0, "gain": 1.12, "min_sat": 0.3})
+        self.assertEqual(sc["hue_pull"]["green"], {"to": "#6E8467", "centre": 100, "width": 40, "amount": 0.45})
+        self.assertEqual(sc["split"], {"shadow": "#1A1714", "shadow_amount": 0.35, "highlight": "#EFE6D3",
+                                       "highlight_amount": 0.3})
+        self.assertEqual(sc["mist"], {"sky": 0.25, "max": 0.85, "color": "#E6DDCB", "amount": 0.45, "start": 6,
+                                      "falloff": 40, "low": 0.0, "low_from": 0.5})     # sky, max: defaults of the script
+        self.assertEqual(sc["paper"], {"amount": 0.055, "fibres": 900, "fibre_amount": 0.6, "dark": 0.35, "tint": 0.0,
+                                       "color": "#EFE6D3"})
+        self.assertEqual(sc["vignette"], {"amount": 0.22, "radius": 0.55, "color": "#5a4630"})
+        self.assertEqual(su["saturation"], {"global": 1.0, "green": 0.75})
+        self.assertEqual(su["keep_red"], {"gain": 1.25})
+        self.assertEqual(su["split"], {"shadow_amount": 0.2, "highlight_amount": 0.12})
+        self.assertEqual(su["layer"], {"mist_keep": 0.25, "rim": 0.3, "rim_width": 14, "opacity": 1.0})
+        self.assertEqual(g["seed"], 14)                                # no frame: 7 + paper.seed, as the script
+        self.assertTrue(any("'frames' has overrides for sf02, sf04" in n for n in notes), notes)
+        self.assertTrue(any("'masks'" in n and "--mask" in n for n in notes), notes)
+        scene, subject, _ = grade.resolve(g)                           # the subject inherits what it does not set
+        self.assertEqual(subject["keep_red"], {"amount": 1.0, "min_sat": 0.3, "gain": 1.25})
+        self.assertEqual(subject["mist"], scene["mist"])
+
+    def test_a_frame_overrides_global_and_subject(self):
+        notes = []
+        g = grade.convert_v2(v2_params(), "sf04", notes)
+        self.assertEqual(grade.validate(g), [])
+        sc, su = g["scene"], g["subject"]
+        self.assertEqual((sc["saturation"]["global"], sc["keep_red"]["gain"]), (0.85, 1.05))
+        self.assertEqual(sc["hue_pull"]["red"], {"to": "#B02E22", "centre": 6, "width": 12, "amount": 0.5})
+        self.assertEqual((sc["mist"]["amount"], sc["mist"]["start"], sc["mist"]["falloff"]), (0.3, 10, 40))
+        self.assertEqual(sc["paper"]["amount"], 0.045)
+        self.assertEqual(g["seed"], 4 + 7)                             # digits of the frame name + paper.seed
+        self.assertEqual(su["layer"], {"mist_keep": 0.25, "rim": 0.0, "rim_width": 14, "opacity": 1.0, "edge": 2.5})
+        self.assertEqual(su["hue_pull"]["red"], {"to": "#B02E22", "centre": 6, "width": 12, "amount": 0.2})
+        self.assertTrue(any("masks.sf04.feather became subject.layer.edge" in n for n in notes), notes)
+        self.assertEqual(grade.convert_v2(v2_params(), "sf02")["scene"]["saturation"]["green"], 0.55)
+
+    def test_keys_without_a_counterpart_are_refused_with_their_path(self):
+        bad = v2_params()
+        bad["global"]["fog"]["wobble"] = 1
+        bad["global"]["sat"]["teal"] = 0.5
+        bad["subject"]["layer"]["glow"] = 0.2
+        bad["subject"]["paper"] = {"amount": 0.1}
+        bad["lut"] = "x.cube"
+        with self.assertRaises(grade.Refused) as cm:
+            grade.convert_v2(bad)
+        msg = str(cm.exception)
+        for part in ("5 key(s)", "global.fog.wobble", "global.sat.teal", "subject.layer.glow", "subject.paper", "lut:"):
+            self.assertIn(part, msg)
+        with self.assertRaises(grade.Refused) as cm:
+            grade.convert_v2(v2_params(), "sf09")
+        self.assertIn("not in 'frames' (there: sf02, sf04)", str(cm.exception))
+        out_of_range = v2_params()
+        out_of_range["global"]["tone"]["white"] = 0.2
+        code, _, err = run_main(grade.main, ["--check", "--params", str(self.write(out_of_range))])
+        self.assertEqual(code, 2)
+        self.assertIn("grade.scene.tone.white: 0.2 is out of range 0.5-1", err)
+
+    def test_cli_check_frame_and_convert(self):
+        p = self.write(v2_params())
+        code, out, err = run_main(grade.main, ["raw.png", "out.png", "--params", str(p), "--frame", "sf02", "--check"])
+        self.assertEqual(code, 0, err)                                 # the command of the issue: exit 0
+        self.assertIn("(v2, frame sf02)): layers scene + subject, seed 9", out)
+        code, out, err = run_main(grade.main, ["--check", "--params", str(p), "--params-frame", "sf04"])
+        self.assertEqual((code, "seed 11" in out), (0, True), err)
+        code, _, err = run_main(grade.main, ["--check", "--params", str(p), "--params-frame", "sf04", "--frame", "sf02"])
+        self.assertEqual((code, "name two frames" in err), (2, True))
+        # a v2 file stands alone: the grade of the style is not merged into it
+        code, out, err = run_main(grade.main, ["--check", "--style", str(STYLE), "--params", str(p)])
+        self.assertEqual((code, "is not merged" in err), (0, True), err)
+        self.assertEqual(grade.load_params(str(STYLE), str(p))[0], grade.load_params(None, str(p))[0])
+        # frames only exist in v2 files
+        core = self.write({"scene": {"mist": {"amount": 0.1}}}, "core.json")
+        for argv in (["--check", "--params", str(core), "--params-frame", "sf02"],
+                     ["--check", "--style", str(STYLE), "--frame", "sf02"],
+                     ["--params", str(core), "--convert", str(self.tmp / "c.json")]):
+            code, _, err = run_main(grade.main, argv)
+            self.assertEqual(code, 2, argv)
+        self.assertFalse((self.tmp / "c.json").exists())
+        conv = self.tmp / "sub" / "params_sf04.json"
+        code, out, err = run_main(grade.main, ["--params", str(p), "--params-frame", "sf04", "--convert", str(conv)])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(conv.read_text(encoding="utf-8")), grade.convert_v2(v2_params(), "sf04"))
+        self.assertEqual(grade.load_params(None, str(conv))[0], grade.load_params(None, str(p), "sf04")[0])
+        code, _, err = run_main(grade.main, ["--params", str(p), "--params-frame", "sf04", "--convert", str(conv)])
+        self.assertEqual((code, "not overwriting" in err), (2, True))
+
+    def test_v2_grades_like_the_same_parameters_written_in_the_core_schema(self):
+        core = {"seed": 11,
+                "scene": {"saturation": {"global": 0.85, "green": 0.5, "blue": 0.55},
+                          "keep_red": {"amount": 1.0, "gain": 1.05, "min_sat": 0.3},
+                          "hue_pull": {"green": {"to": "#6E8467", "centre": 100, "width": 40, "amount": 0.45},
+                                       "red": {"to": "#B02E22", "centre": 6, "width": 12, "amount": 0.5}},
+                          "tone": {"pivot": 0.42, "contrast": 0.88, "gamma": 1.0, "black": 0.045, "white": 0.94},
+                          "split": {"shadow": "#1A1714", "shadow_amount": 0.35, "highlight": "#EFE6D3",
+                                    "highlight_amount": 0.3},
+                          "mist": {"color": "#E6DDCB", "amount": 0.3, "start": 10, "falloff": 40, "sky": 0.25,
+                                   "max": 0.85, "low": 0.0, "low_from": 0.5},
+                          "paper": {"amount": 0.045, "fibres": 900, "fibre_amount": 0.6, "dark": 0.35},
+                          "vignette": {"amount": 0.22, "radius": 0.55, "color": "#5A4630"}},
+                "subject": {"saturation": {"global": 1.0, "green": 0.75}, "keep_red": {"gain": 1.25},
+                            "hue_pull": {"red": {"to": "#B02E22", "centre": 6, "width": 12, "amount": 0.2}},
+                            "tone": {"pivot": 0.45, "contrast": 1.18, "black": 0.012, "white": 0.95},
+                            "split": {"shadow_amount": 0.2, "highlight_amount": 0.12},
+                            "layer": {"mist_keep": 0.25, "rim": 0.0, "rim_width": 14, "opacity": 1.0, "edge": 2.5}}}
+        self.assertEqual(grade.validate(core), [])
+        img = frame((150, 60, 50))
+        depth = grade.read_depth_array(depth_pass(), (0.5, 100))
+        mask = mask_pass() / 255.0
+        a = grade.Grader(grade.convert_v2(v2_params(), "sf04")).frame(img, depth, mask)
+        b = grade.Grader(core).frame(img, depth, mask)
+        self.assertEqual(a.tobytes(), b.tobytes())
+        other = grade.Grader(grade.convert_v2(v2_params(), "sf02")).frame(img, depth, mask)
+        self.assertNotEqual(a.tobytes(), other.tobytes())
+
+    def test_a_v2_file_grades_an_image_from_the_cli(self):
+        img, dep, msk = self.tmp / "f.png", self.tmp / "d.png", self.tmp / "m.png"
+        Image.fromarray(frame((150, 60, 50))).save(img)
+        Image.fromarray(depth_pass()).save(dep)
+        Image.fromarray(mask_pass()).save(msk)
+        p = self.write(v2_params())
+        args = [str(img), "OUT", "--params", str(p), "--params-frame", "sf04", "--depth", str(dep), "--depth-range",
+                "0.5", "100", "--mask", str(msk)]
+        outs = []
+        for name in ("a.png", "b.png"):
+            args[1] = str(self.tmp / name)
+            code, so, err = run_main(grade.main, args)
+            self.assertEqual(code, 0, err)
+            self.assertIn("scene + subject; mist on", so)
+            outs.append((self.tmp / name).read_bytes())
+        self.assertEqual(outs[0], outs[1])
+        # --frame N stays the preview frame number; a name picks the params frame (preview of frame 1)
+        code, _, err = run_main(grade.main, [str(img), "--preview", str(self.tmp / "p.png"), "--params", str(p),
+                                             "--frame", "sf04"])
+        self.assertEqual(code, 0, err)
+        code, _, err = run_main(grade.main, [str(img), "--preview", str(self.tmp / "p2.png"), "--style", str(STYLE),
+                                             "--frame", "2"])
+        self.assertEqual((code, "IN has 1 frame(s)" in err), (2, True))
+
+
 if __name__ == "__main__":
     unittest.main()

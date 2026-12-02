@@ -11,7 +11,10 @@ only (Windows, RTX); each model runs in its own venv from its own checkout (tool
         %LOCALAPPDATA%/film-lab-models into the shared Comfy models folder (<FILM_COMFY_MODELS or
         %LOCALAPPDATA%/Comfy-Desktop/ComfyUI-Shared/models>/geo3d, #143, spec V2-B1 5.1): same drive only, one rename
         per <org>__<repo> folder, nothing copied, nothing deleted; --yes (after the owner approved the plan) renames,
-        then checks every moved folder (files, bytes) and the lock sizes (sha256 where pinned)
+        then checks every moved folder (files, bytes) and the lock sizes (sha256 where pinned). The plan also lists
+        the lock files that still live outside the shared folder (#172: UniRig's opt-350m config under
+        <main checkout>/../.ai3d/hf, or FILM_GEO3D_OPT350M): a small folder (<= EXTRA_COPY_MAX) is COPIED there
+        (another drive is fine: the source stays), checked against the lock (size, sha256)
   python tools/geo3d/geo3d.py parts segment <mesh.glb> --out <dir> (--ledger L | --no-ledger) [--point-num 100000]
                               [--prompt-num 400] [--threshold 0.95] [--seed 42] [--device cuda|cpu]
         P3-SAM -> <stem>_parts_all.glb (face colours), parts/<stem>_pNN_<name>.glb, parts.json, aabb.npy, face_ids.npy
@@ -58,6 +61,7 @@ import importlib.util
 import json
 import ntpath
 import os
+import shutil
 import re
 import subprocess
 import sys
@@ -244,7 +248,8 @@ def weight_path(root, m):
 
 
 def weight_rows(model, root, lock=None):
-    """[(entry, path, state, ok)] of the lock files a model needs."""
+    """[(entry, path, state, ok)] of the lock files a model needs. An entry with "optional": true (#172: a file that
+    still lives outside the shared folder and that the runner can do without) is ok while it is missing."""
     lock = lock or load_lock()
     rows = []
     for m in lock["models"]:
@@ -252,7 +257,10 @@ def weight_rows(model, root, lock=None):
             continue
         p = weight_path(root, m) if root else None
         if not p or not os.path.isfile(p):
-            rows.append((m, p, "missing", False))
+            if m.get("optional"):
+                rows.append((m, p, "not in the shared folder yet (models --migrate)", True))
+            else:
+                rows.append((m, p, "missing", False))
             continue
         size = os.path.getsize(p)
         ok = m.get("size") is None or size == m["size"]
@@ -756,6 +764,62 @@ def migrate_plan(src, dst):
     return plan
 
 
+# Lock folders that were never in the old store (#172): {"name": the lock's dir, "env": an override of the source,
+# "default": the source under <main checkout>/.. }. They are small (configs): copied, never moved.
+EXTRAS = ({"name": "facebook__opt-350m", "env": "FILM_GEO3D_OPT350M", "default": (".ai3d", "hf", "opt-350m")},)
+EXTRA_COPY_MAX = 50 * 1024 ** 2         # bytes: a bigger folder is not "a config": refused (move it by hand)
+
+
+def extra_source(x, env=None):
+    env = os.environ if env is None else env
+    v = (env.get(x["env"]) or "").strip()
+    return os.path.abspath(v) if v else os.path.join(lab_parent(), *x["default"])
+
+
+def extras_plan(dst, lock=None, env=None):
+    """-> [{name, from, to, files, bytes, state, why}] for EXTRAS (reads only). state: copy | present (the lock files
+    are already in the shared folder) | conflict (the target exists without them: left alone) | no-source |
+    too-big | no-target."""
+    lock = lock or load_lock()
+    out = []
+    for x in EXTRAS:
+        entries = [e for e in lock["models"] if e.get("dir") == x["name"]]
+        if not entries:
+            continue                        # the lock does not name it: nothing to plan
+        src = extra_source(x, env)
+        item = {"name": x["name"], "from": src, "to": os.path.join(dst, x["name"]) if dst else None, "files": 0,
+                "bytes": 0, "state": "copy", "why": ""}
+        if not dst:
+            item.update(state="no-target", why="no target (LOCALAPPDATA / FILM_COMFY_MODELS unset)")
+        elif all(os.path.isfile(weight_path(dst, e)) for e in entries):
+            item.update(state="present", why="already in the shared folder")
+        elif os.path.exists(item["to"]):
+            item.update(state="conflict", why="the target exists without the lock's files: left alone")
+        elif not os.path.isdir(src):
+            item.update(state="no-source", why=f"source not found (set {x['env']})")
+        else:
+            item["files"], item["bytes"] = tree_size(src)
+            miss = [e["file"] for e in entries if not os.path.isfile(weight_path(os.path.dirname(src), dict(
+                e, dir=os.path.basename(src))))]
+            if miss:
+                item.update(state="no-source", why=f"the source lacks {', '.join(miss)}")
+            elif item["bytes"] > EXTRA_COPY_MAX:
+                item.update(state="too-big", why=f"{gb(item['bytes'])} is more than a config folder "
+                                                 f"({EXTRA_COPY_MAX // 1024 ** 2} MB): move it by hand")
+        out.append(item)
+    return out
+
+
+def copy_extra(item):
+    """Copy one planned extra (state copy) into the shared folder; the source stays. A failed copy leaves no
+    half-written target (copied to <to>.part first)."""
+    part = item["to"] + ".part"
+    if os.path.exists(part):
+        raise OSError(f"{part} exists (an earlier copy stopped): remove it by hand")
+    shutil.copytree(item["from"], part)
+    os.rename(part, item["to"])
+
+
 def verify_moved(moves, lock=None):
     """After the renames: each target has the same files and bytes, and every lock file under it has its size (and
     sha256 where the lock pins one). -> list of problems."""
@@ -785,11 +849,18 @@ def cmd_models(a):
         root = models_root()
         print(f"weights folder in use: {root}" + (" (FILM_GEO3D_MODELS)" if os.environ.get("FILM_GEO3D_MODELS") else ""))
         print(f"  place since #143: {new}" + ("" if root == new else "  <- not yet: models --migrate"))
+        lock = load_lock()
         for model in MODELS:
-            rows = weight_rows(model, root)
-            print(f"  {model}: {sum(1 for x in rows if x[3])}/{len(rows)} lock files ok")
+            rows = weight_rows(model, root, lock)
+            status = ", ".join(f"{s}: {(lock['sets'].get(s) or {}).get('status') or 'no status'}"
+                               for s in MODELS[model]["sets"])
+            print(f"  {model}: {sum(1 for x in rows if x[3])}/{len(rows)} lock files ok  [{status}]")
+            for m, _p, state, ok in rows:
+                if ok and state != "ok":
+                    print(f"    {m['dir']}/{m['file']}: {state}")
         return 0
     plan = migrate_plan(old, new)
+    extras = extras_plan(new)
     print(f"geo3d models --migrate: {old}  ->  {new}")
     for m in plan["moves"]:
         verb = "rename" if m["state"] == "move" else "SKIP (target exists)"
@@ -797,9 +868,18 @@ def cmd_models(a):
     todo = [m for m in plan["moves"] if m["state"] == "move"]
     print(f"total: {len(todo)} folder(s), {gb(sum(m['bytes'] for m in todo))} renamed on the same drive; nothing "
           f"copied, nothing deleted (the empty {old} stays)")
+    copies = [x for x in extras if x["state"] == "copy"]
+    if extras:
+        print("lock files outside the shared folder (#172): copied, the source stays")
+        for x in extras:
+            verb = "copy" if x["state"] == "copy" else f"SKIP ({x['why']})"
+            size = f"{x['files']:4} files {x['bytes']:>9} B" if x["state"] in ("copy", "too-big") else ""
+            print(f"  {verb:22} {x['name']:28} {size}   {x['from']} -> {x['to']}")
+    # with something to copy, an old store that is already empty or gone is not a refusal (#143 is done on the lab PC)
+    fatal = [p for p in plan["problems"] if plan["moves"] or not copies or "different drives" in p]
     for p in plan["problems"]:
-        print(f"REFUSED: {p}")
-    if plan["problems"]:
+        print(f"{'REFUSED' if p in fatal else 'old store'}: {p}")
+    if fatal:
         return REFUSED
     if not a.yes:
         print("plan only: run again with --yes after the owner approved it")
@@ -808,6 +888,30 @@ def cmd_models(a):
         print(f"REFUSED: --yes moves the owner's models: main session only (FILM_AGENT={os.environ['FILM_AGENT']})")
         return REFUSED
     os.makedirs(new, exist_ok=True)
+    copied = []
+    for x in copies:
+        try:
+            copy_extra(x)
+        except OSError as e:
+            print(f"geo3d: copy {x['from']} failed ({e}); stopped, nothing renamed", file=sys.stderr)
+            return FAILED
+        copied.append(x)
+        print(f"  copied {x['name']} (the source {x['from']} stays)")
+    bad = verify_moved(copied)
+    for b in bad:
+        print(f"CHECK FAILED: {b}")
+    if bad:
+        # a copy that failed its check must not look "present" to the next plan or to a runner: set it aside
+        # (renamed, nothing deleted; the source is untouched)
+        for x in copied:
+            aside = x["to"] + ".failed"
+            if any(b.startswith(x["to"]) for b in bad) and os.path.isdir(x["to"]) and not os.path.exists(aside):
+                os.rename(x["to"], aside)
+                print(f"  set aside: {aside} (check it, then remove it by hand)")
+        return FAILED
+    if copied and not todo:
+        print(f"checked: {len(copied)} copied folder(s), files and bytes as the source; lock sizes ok")
+        return 0
     done = []
     for m in todo:
         try:

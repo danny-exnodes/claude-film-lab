@@ -110,6 +110,100 @@ tính vào trần nào. Cách dùng:
   checkout chính, một khoá cho mọi worktree): `blender.py` và `comfy.py run` tự lấy khoá; lệnh GPU khác chạy qua
   `python tools/gpu_run.py --label <việc> -- <lệnh>`.
 
+## Model 3D ngoài ComfyUI (`tools/geo3d/`, #98)
+
+Ba model chủ lab duyệt tải 2026-11-27 để thử; không có node trong ComfyUI core nên chạy bằng `tools/geo3d/geo3d.py`, mỗi
+model một venv và một checkout riêng, trọng số theo `tools/geo3d/geo3d.lock.json`. Mọi lần chạy GPU qua khoá
+`tools/gpu_run.py` và `tools/cuda_check.py` (từ chối env có extension CUDA không hợp GPU, #102); ledger `local:*`, 0 đ.
+**Chưa model nào trong ba model có kết quả dùng được trên máy chủ lab** – bảng ghi đúng trạng thái đó:
+
+| Model | Lệnh | Việc | Dung lượng / VRAM | Giấy phép | Trạng thái trên máy chủ lab (RTX 5070 Ti, sm_120) |
+|---|---|---|---|---|---|
+| Hunyuan3D-Part: P3-SAM | `geo3d.py parts segment <mesh>.glb` | tách bộ phận (cánh, chân, đuôi, mào) trên phôi liền khối | 0,45 GB | Tencent Hunyuan 3D Community (không áp dụng EU, Anh, Hàn Quốc) | **Không an toàn**: 2 BSOD ngày 2026-11-27 (spconv-cu126 không có kernel `sm_120`, DLL CUDA 12 cạnh torch cu130). `cuda_check` chặn venv đó; chỉ `--device cpu` (chưa đo thời gian). Thay bằng `blender.py mesh-regions` |
+| Hunyuan3D-Part: X-Part | `geo3d.py parts complete <mesh>.glb --aabb …` | dựng lại phần bị che của từng bộ phận | ~9 GB | như trên | chưa chạy |
+| UniRig (VAST-AI) | `geo3d.py rig auto <mesh>.glb [--skin]` | khung xương (+ skin) gợi ý cho chim, thú, sinh vật thần thoại → `bones.json` cho `blender.py auto-rig --landmarks-from` | ~5,8 GB, GPU ≥ 8 GB (theo model card) | MIT | 2026-11-27: ra skeleton trên phôi đã bỏ đế, chưa skin. Bước skeleton không dùng spconv (skin thì có); venv cũ có spconv-cu126 bị chặn, wrapper viết lại 2026-12-01 **chưa chạy lại** |
+| Hunyuan3D-Omni | `geo3d.py omni gen --image … (--skeleton \| --bbox \| --points)` | phôi theo khung xương / hộp bao / điểm (ép cánh xoè đúng dáng) | ~13,5 GB, ~10 GB VRAM (theo model card) + DINOv2-large (Apache-2.0) | Tencent Hunyuan 3D Community | chưa chạy; venv chưa dựng (cần `open3d`, `pymeshlab`: hỏi chủ lab trước khi cài) |
+
+So với model trong ComfyUI (bảng trên): phần mỏng và cánh xoè đã có TRELLIS.2 (thuần torch, 15–53 s mỗi con, 12 job trên
+sm_120 không sự cố driver), phôi bám concept có Pixal3D, tách vùng và rig có `blender.py mesh-regions` / `auto-rig` (CPU).
+Vì vậy ba model này là **dự phòng**, không nằm trên đường chính của quy trình "phôi là chính"
+(`.claude/skills/film-compose-shot/references/blender-method.md` §8). Điều kiện để thử tiếp: spconv có build CUDA ≥ 12.8
+(hoặc shim thuần torch), `geo3d.py <job> … --smoke-only --watched` do chủ lab chạy lần đầu (`docs/RUNBOOK.md` mục "Máy
+BSOD khi chạy model mới"). Lỗi phụ đã xử lý trong wrapper: `auto_mask.py` in chữ Trung làm hỏng stdout cp1252
+(`PYTHONIOENCODING=utf-8`).
+
+## Registry model local: trạng thái kiểm chứng và model đã loại (#226, #134)
+
+Nguồn chuẩn là hai lock: `tools/comfy/comfy.lock.json` (`sets`, `tools`, `candidates`) và `tools/geo3d/geo3d.lock.json`
+(`sets`); bảng dưới chép từ đó (2026-12-02). In lại bất cứ lúc nào: `python tools/comfy/comfy.py models --inventory`
+(chỉ đọc). Nghĩa của từng trường: `tools/comfy/README.md` mục "Registry model".
+
+- `status`: `verified_local` đã chạy/đo trên máy lab · `official_only` chỉ có nguồn chính thức, lab chưa chạy ·
+  `community_only` · `research_only` chỉ nghiên cứu / phi thương mại / giấy phép riêng chưa đọc · `blocked` không chạy
+  được ở lab · "chưa xếp" = `null`.
+- `verified` = ngày lab chạy/đo hoặc đọc giấy phép. **"chưa kiểm" = lời của nguồn ngoài** (nghiên cứu ngoài
+  ngày 2026-12-02 về hệ model local cho V2, chưa kiểm chứng, nằm trên nhánh claude/v2-cleanup; hoặc issue): coi là đầu
+  mối, kiểm lại repo, model card và giấy phép của đúng revision trước khi dựa vào.
+- `commercial`: chỉ ghi `yes` khi giấy phép đã được đọc; `unknown` = **đọc model card trước khi dùng thương mại**.
+- Ứng viên (`candidates`) không có file hay nguồn tải trong lock: `models --fetch <tên>` từ chối, không tải gì. SAM 3.1
+  và Marigold IID là ứng viên `planned`: **chưa cài, chưa tải**; bộ lock chỉ đăng ký khi tới lượt thí nghiệm và chủ lab
+  duyệt kế hoạch tải.
+
+Bộ model của ComfyUI (`comfy.lock.json` → `sets`):
+
+| Tên | status | decision | commercial | verified | Lý do / bằng chứng |
+|---|---|---|---|---|---|
+| `geometry` | verified_local | keep | unknown | 2026-11-27 | cài và chạy thử trên máy lab 2026-11-27 (note của bộ) |
+| `hunyuan3d-2.1` | verified_local | fallback | conditional | 2026-11-26 | docs/MODELS.md: octree 256 + 30 bước ~40 s, đỉnh VRAM ~8,8 GB (chủ lab đo 2026-11-26) |
+| `minimax-h3` | verified_local | keep | unknown | 2026-11-25 | docs/MODELS.md: 1344x768 124 khung 20 bước 713 s (đo 2026-11-25) |
+| `pixal3d` | verified_local | default | conditional | 2026-12-01 | out/_v2-lab/b1/pixal3d/REPORT.md (2026-12-01): Chamfer thấp hơn TRELLIS.2 40 % (1 ảnh), nhanh ~1,5 lần |
+| `pixal3d-mv` | verified_local | default | conditional | 2026-12-01 | out/_v2-lab/b1/pixal3d/REPORT.md (2026-12-01): Chamfer thấp hơn TRELLIS.2 68 % (từ 2 góc), 2 góc đã bằng 4 góc |
+| `qwen-edit-loras` | verified_local | keep | unknown | chưa kiểm | thử P2 Phượng hoàng: LoRA Multiple Angles không xoay được góc nhìn con chim (note của bộ); không ghi ngày |
+| `qwen-image` | verified_local | keep | unknown | chưa kiểm | docs/MODELS.md: 30 bước 1664x928 ~135 s mỗi ảnh (chủ lab đo, không ghi ngày) |
+| `qwen-image-edit-2511` | verified_local | keep | unknown | 2026-11-26 | docs/MODELS.md: 1 MP 40 bước 240-250 s, Lightning 4 bước 17-22 s (chủ lab đo 2026-11-26) |
+| `trellis2` | verified_local | fallback | conditional | 2026-12-01 | out/_v2-lab/b1/pixal3d/REPORT.md (2026-12-01): 79-122 s GPU, đỉnh VRAM 12,8-13,8 GiB; dự phòng cho màng mỏng lớn |
+
+Công cụ CLI (`comfy.lock.json` → `tools`):
+
+| Tên | status | decision | commercial | verified | Lý do / bằng chứng |
+|---|---|---|---|---|---|
+| `instant-meshes` | verified_local | fallback | yes | 2026-12-01 | V2-B1 R01 (#202): cài và chạy trên máy lab 2026-12-01 |
+| `quadwild-bimdf` | verified_local | rejected | conditional | 2026-12-01 | bị loại cho vòng cạnh mặt (mắt/miệng): kết quả tệ hơn (#211); GPL-3.0, chỉ chạy như chương trình riêng |
+| `autoremesher` | verified_local | default | yes | 2026-12-01 | V2-B1 R01 (#202): thắng bài retopo thích nghi trên máy lab 2026-12-01 |
+| `ftetwild` | official_only | planned | unknown | chưa kiểm | chưa chọn bản, chưa tải, chưa chạy |
+
+Model 3D ngoài ComfyUI (`geo3d.lock.json` → `sets`):
+
+| Tên | status | decision | commercial | verified | Lý do / bằng chứng |
+|---|---|---|---|---|---|
+| `dinov2-large` | official_only | planned | unknown | chưa kiểm | chỉ Hunyuan3D-Omni đọc; chưa chạy |
+| `hunyuan3d-omni` | official_only | planned | conditional | chưa kiểm | trọng số có trên máy (cỡ đọc 2026-11-30); chưa chạy, venv omni chưa dựng |
+| `hunyuan3d-part` | blocked | rejected | conditional | 2026-11-27 | cần spconv: spconv-cu126 không có kernel sm_120 cho RTX 5070 Ti, đã gây 2 BSOD với P3-SAM ngày 2026-11-27 (#102); bị chặn tới khi tools/cuda_check.py đạt cho venv này (#152) |
+| `unirig` | blocked | watch | unknown | 2026-12-01 | cần spconv: spconv-cu126 không có kernel sm_120 cho RTX 5070 Ti, đã gây 2 BSOD với P3-SAM ngày 2026-11-27 (#102); bị chặn tới khi tools/cuda_check.py đạt cho venv này (#152) |
+
+Ứng viên không cài (`comfy.lock.json` → `candidates`): đã loại, theo dõi, dự kiến thử, đã xoá.
+
+| Tên | Model | status | decision | commercial | verified | Lý do |
+|---|---|---|---|---|---|---|
+| `sam-3.1` | SAM 3 / 3.1 (Meta; bản Comfy-Org sam3.1_multiplex_fp16, ~1,75 GB theo #114) | research_only | planned | unknown | chưa kiểm | SAM License riêng: đọc trước khi dùng (#114); chưa tải, chưa cài, chưa chạy |
+| `marigold-iid` | Marigold IID Appearance v1-1 (prs-eth) | official_only | planned | unknown | chưa kiểm | chưa tải, chưa cài, chưa chạy; ~5 GB chưa xác minh |
+| `hunyuan3d-2.1-paint` | Hunyuan3D 2.1 Paint (Tencent) | blocked | rejected | conditional | chưa kiểm | công bố cần ~21 GB VRAM cho Paint (card lab 16 GB); Tencent Hunyuan Community License |
+| `sampart3d` | SAMPart3D (Pointcept) | blocked | rejected | unknown | chưa kiểm | cần spconv: không có kernel sm_120 cho RTX 5070 Ti; spconv-cu126 đã gây 2 BSOD với P3-SAM ngày 2026-11-27 (#102, #152); bị chặn tới khi tools/cuda_check.py đạt |
+| `partfield` | PartField (nv-tlabs) | research_only | rejected | no | chưa kiểm | giấy phép phi thương mại theo nghiên cứu ngoài: kiểm lại trước khi cân nhắc |
+| `hy-motion-1.0` | HY-Motion 1.0 (Tencent) | research_only | rejected | unknown | chưa kiểm | chỉ cho chuyển động người, công bố cần 24 GB VRAM; không dùng cho sinh vật |
+| `kirin` | Kirin (chuyển động bốn chân) | research_only | watch | unknown | chưa kiểm | chỉ theo dõi cho Chúc Long hướng d (bốn chân); giấy phép và VRAM chưa kiểm |
+| `tripo-commercial` | Tripo thương mại (H3.1, Texture V3.5, P2.0, Rigging V3) | blocked | rejected | no | chưa kiểm | không có trọng số local công khai (dịch vụ trả tiền): không đưa vào lab |
+| `rife` | RIFE (nội suy khung) | chưa xếp | watch | unknown | chưa kiểm | chưa xếp: link Soooda/RIFE trong nghiên cứu ngoài không phải repo gốc (có vẻ là hzwer/ECCV2022-RIFE): kiểm nguồn và giấy phép trước |
+| `safe-hair` | SAFE-Hair | blocked | rejected | unknown | 2026-12-02 | chưa công bố code; sợi gắn nang tóc trên đầu người mẫu: không dùng được cho rồng |
+| `im2haircut` | Im2Haircut | research_only | rejected | no | 2026-12-02 | CC BY-NC-SA (phi thương mại); gắn đầu người FLAME: không dùng được cho rồng |
+| `neural-haircut` | Neural Haircut | research_only | rejected | no | 2026-12-02 | chỉ cho nghiên cứu; sợi trên đầu FLAME: không dùng được cho rồng |
+| `difflocks` | DiffLocks | research_only | rejected | no | 2026-12-02 | giấy phép phi thương mại (NC scientific); gắn SMPL-X; NATTEN không chạy trên Windows |
+| `gaussian-haircut` | Gaussian Haircut | research_only | rejected | no | 2026-12-02 | CC BY-NC-SA (phi thương mại); đầu người: không dùng được cho rồng |
+| `pc-skeletor` | PC-Skeletor (trích trục từ đám điểm, không phải model AI) | official_only | watch | yes | 2026-12-02 | chỉ xin cài khi P1 thấy >= 30 % guide nằm trên ống phân nhánh và skeleton voxel đứt > 20 % nhánh; chỉ hợp với phần ống |
+| `ltx-2.3` | LTX-2.3 | chưa xếp | removed | unknown | 2026-11-26 | đã xoá khỏi máy chủ lab 2026-11-26 theo bảng kiểm kê chủ lab duyệt (#75); không workflow nào của lab dùng |
+| `wan-animate-2` | Wan Animate 2 | chưa xếp | removed | unknown | 2026-11-26 | đã xoá khỏi máy chủ lab 2026-11-26 theo bảng kiểm kê chủ lab duyệt (#75); không workflow nào của lab dùng |
+| `z-image-turbo` | Z-Image Turbo | chưa xếp | removed | unknown | 2026-11-26 | đã xoá khỏi máy chủ lab 2026-11-26 theo bảng kiểm kê chủ lab duyệt (#75); không workflow nào của lab dùng |
+
 ## Blender (render 3D local)
 
 Blender 5.3 trên máy chủ lab (`tools/blender/blender.py find`), EEVEE (`BLENDER_EEVEE`, cần phiên Windows có GPU) hoặc

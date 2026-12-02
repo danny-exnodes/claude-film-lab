@@ -33,7 +33,11 @@ changed in the last --since hours (default 12) are published, older ones are mar
 two consecutive scans saw the same size and mtime and that mtime is 3 s old (a .blend: 20 s); a publish that the server
 did not take is tried again on the next scan. Only folders and files inside out/<project>/ are read: --dir must be
 relative without '..', and symlinks, junctions and anything whose real path leads outside are skipped.
-Offline-safe like every publisher: without a server it keeps scanning and retries.
+Offline-safe like every publisher: without a server it keeps scanning and retries. While the server does not answer
+(client.server_up(), asked once per scan) an mp4 is not published at all: no ffmpeg poster or 720p proxy is made for
+nothing, the file waits; a proxy made just before a POST failed is kept by the client and used by the retry. Every
+image, GLB and mp4 is sent with an idempotency key (build, path, size, mtime): a publish the server stored although
+the POST timed out is not stored twice by the retry (#156).
 GLB (review-models): one Blender run writes the full GLB (actions with skins when the .blend has any: --animations
 auto), its light <stem>_preview.glb (<= --preview-tris rendered triangles, Draco) and the mesh sidecar <stem>_mesh.json;
 the step shows the preview, the full file loads on request (glbstep.py). A .blend saved again with the same content
@@ -340,8 +344,10 @@ class Unit:
 class Watcher:
     def __init__(self, project, *, episode=None, dirs=None, out_root=None, state_file=None, make_review=None,
                  blender=None, glb=True, max_glb_mb=60.0, decimate=None, since=12.0, clock=time.time,
-                 runner=subprocess.run, registry=None):
+                 runner=subprocess.run, registry=None, probe=None):
         self.project, self.episode = project, episode
+        self.probe = probe             # () -> is the review server up? default client.server_up (real client only)
+        self._up = None                # the answer of this scan
         self.root = os.path.abspath(out_root or client.lab_out(project))
         self.real_root = os.path.realpath(self.root)
         self.dirs = list(dirs) if dirs else list(DEFAULT_DIRS) + [f"{episode or '*'}/{d}" for d in EPISODE_DIRS]
@@ -532,6 +538,32 @@ class Watcher:
     def rel(self, path):
         return os.path.relpath(path, self.root).replace("\\", "/")
 
+    def server_up(self):
+        """Is the review server there? Asked at most once per scan. A Watcher with make_review (a test's fake
+        reviews) and no probe counts as up."""
+        if self.probe is None and self.make_review is not None:
+            return True
+        if self._up is None:
+            try:
+                self._up = bool((self.probe or client.server_up)())
+            except Exception:
+                self._up = False
+            if not self._up and not getattr(self, "_down_said", False):
+                say("the review server does not answer: videos wait (no poster/proxy is encoded meanwhile)")
+            self._down_said = not self._up
+        return self._up
+
+    def key_kw(self, rv, unit, path):
+        """{"key": ...} for a review that takes idempotency keys (client.Review), else {}: the same file state
+        (build, path, size, mtime) is one event on the server however often it is sent."""
+        if getattr(rv, "idempotent", False) is not True:
+            return {}
+        try:
+            st = os.stat(path)
+        except OSError:
+            return {}
+        return {"key": client.event_key(unit.bid, self.rel(path), st.st_size, st.st_mtime_ns)}
+
     def scan(self):
         """One pass over every unit. -> {"published": n, "exported": n, "pending": n}. A new or changed file is
         published on the scan after the one that first saw it with this size and mtime (settled)."""
@@ -539,6 +571,7 @@ class Watcher:
         first = self.state.get("first", False)          # cleared only once a scan's state is saved
         cutoff = now - self.since * 3600 if first else None
         files, budget = self.state["files"], MAX_PER_SCAN
+        self._up = None
         report = {"published": 0, "exported": 0, "pending": 0}
         seen, seen_seq = {}, {}
         for unit in self.units():
@@ -565,8 +598,8 @@ class Watcher:
                 if seq and (self.prev_seq.get(seq[0]) != seq[1:] or now - seq[2] < SEQ_SETTLE):
                     report["pending"] += 1                    # maybe a sequence that is still rendering
                     continue
-                if budget <= 0:
-                    report["pending"] += 1
+                if budget <= 0 or (kind == "video" and not self.server_up()):
+                    report["pending"] += 1                    # no server: an mp4 waits (no ffmpeg for nothing)
                     continue
                 budget -= 1
                 ok = self.publish(unit, path, kind, None, cls)
@@ -595,18 +628,20 @@ class Watcher:
         rv = self.review(unit)
         label = cls.get("label") or os.path.splitext(os.path.basename(path))[0]
         step_kw = {k: v for k, v in (("asset", cls.get("asset")), ("pipeline_step", cls.get("step"))) if v}
+        key_kw = self.key_kw(rv, unit, path)
         if kind == "image":
-            return rv.step(label, image=path, **step_kw)
+            return rv.step(label, image=path, **step_kw, **key_kw)
         if kind == "glb":
             unit.cls = cls
             if hasattr(self, "publish_glb"):
                 return self.publish_glb(unit, path, label)
-            return rv.step(label, glb=path, stats=dict(glb_stats(path), glb_bytes=os.path.getsize(path)), **step_kw)
+            return rv.step(label, glb=path, stats=dict(glb_stats(path), glb_bytes=os.path.getsize(path)), **step_kw,
+                           **key_kw)
         if hasattr(rv, "video"):
             return rv.video(path, label, shot=cls.get("shot"), video_kind=cls.get("video_kind"),
                             asset=cls.get("asset"), pipeline_step=cls.get("step"), engine=cls.get("engine"),
-                            episode=cls.get("episode"))
-        return rv.render(label, video=path, duration=mp4_duration(path), engine="blender")
+                            episode=cls.get("episode"), **key_kw)
+        return rv.render(label, video=path, duration=mp4_duration(path), engine="blender", **key_kw)
 
     # ------------------------------------------------------------------ .blend -> GLB (review-models)
     def glb_opt(self, key):
@@ -696,6 +731,7 @@ class Watcher:
         rv = self.review(unit)
         cls = getattr(unit, "cls", None) or getattr(self, "cls", None) or {}    # the rule's asset + pipeline step (review-core)
         step_kw = {k: v for k, v in (("asset", cls.get("asset")), ("pipeline_step", cls.get("step"))) if v}
+        step_kw.update(self.key_kw(rv, unit, path))
         light = None
         try:
             if self.glb_opt("preview") and self.glb_opt("preview_from_glb"):

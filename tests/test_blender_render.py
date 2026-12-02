@@ -302,9 +302,33 @@ class TestBlenderRender(helpers.TmpDirCase, unittest.TestCase):
         self.assertTrue(rep["prep"]["stats"]["watertight"], rep["prep"]["stats"])
         self.assertTrue(rep["prep"]["blender"]["blender"].startswith("5."))
         self.assertGreater(rep["silhouette"]["prep"]["iou"], 0.85)
+        # issue #189: the hole is capped before the voxel remesh (an open box came back empty: only the debris was
+        # left and kept as the model, IoU 0.38), so the box survives and the tetrahedron is what gets dropped
+        prep = rep["prep"]["blender"]
+        self.assertEqual(prep["holes"], {"boundary_edges_before": 3, "faces_added": 1, "boundary_edges_after": 0})
+        self.assertEqual((prep["stages"]["islands"]["kept"], prep["stages"]["islands"]["removed"]), (1, 1))
+        self.assertAlmostEqual(max(prep["stages"]["final"]["dims"]), 2.0, delta=0.05)
         for name in ("box_v01_prep.glb", "box_v01_prep.blend", "compare.png", "turntable/still_front.png"):
             self.assertTrue((out / name).is_file(), name)
         print(f"\n  real mesh-prep: {rep['prep']['blender']['retopo']} {rep['prep']['blender']['seconds']}")
+
+    def test_mesh_prep_open_box_with_split_vertices(self):
+        # issue #189: a flat-shaded GLB (vertices split per face: every edge is a boundary) with a missing face, at
+        # voxel sizes on and off the box's grid: welded first, one cap, and the box comes back whole each time
+        from test_blender_mesh import split_box, write_glb
+        V, F = split_box()
+        raw = write_glb(self.tmp / "sbox_raw_v01.glb", [(V, F[2:])])
+        for i, voxel in enumerate(("auto", "0.0135", "0.021")):
+            out = self.tmp / f"prep{i}"
+            r = self.cli("mesh-prep", raw, "--out", out, "--voxel", voxel, "--quad-faces", "0", "--no-turntable")
+            self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+            prep = json.loads((out / "prep.json").read_text(encoding="utf-8"))
+            self.assertEqual(prep["holes"]["boundary_edges_after"], 0, prep["holes"])
+            self.assertLess(prep["holes"]["faces_added"], 4, prep["holes"])
+            dims = sorted(prep["stages"]["final"]["dims"])
+            for got, want in zip(dims, (0.5, 1.0, 2.0)):
+                self.assertAlmostEqual(got, want, delta=0.03, msg=f"voxel {voxel}: {dims}")
+            self.assertGreater(prep["stages"]["final"]["faces"], 5000, voxel)
 
     def test_mesh_prep_quadriflow_runs_after_the_voxel_remesh(self):
         # issue #200: Blender 5.3 QuadriFlow refused every voxel-remeshed mesh ("needs to be manifold"; really two

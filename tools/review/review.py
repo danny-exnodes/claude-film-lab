@@ -11,10 +11,12 @@
   python tools/review/review.py watch <project> [--episode q01t03] [--stop|--restart] [--once]  # watch.py, detached
                                [--config watch.json] [--no-preview] [--no-full] [--preview-tris N] [--no-draco]
   python tools/review/review.py url                            # the public URL of port 8790
+  python tools/review/review.py url --file <build>/<file> [--local] [--inline]   # a ready download link (?dl=1, #106)
   python tools/review/review.py status                         # builds, media mount, monitor, watchers, tunnel
   python tools/review/review.py publish-video <mp4> --build ID --label L [--shot sNN] [--engine E] [--version N]
                 [--video-kind K] [--asset A] [--episode EP] [--folder F] [--source K=V ...] [--no-poster] [--no-proxy]
-                [--title T] [--project P] [--open]                # a row of the project's Video section (#82)
+                [--title T] [--project P] [--open] [--link]       # a row of the project's Video section (#82);
+                                    # --link: hard link instead of a copy (same drive, a file never rewritten in place)
   python tools/review/review.py publish-model <glb> --build ID [--label L] [--title T] [--project P] [--open]
                                [--preview] [--concept PNG] [--force-heavy] [--warn-tris N] [--max-tris N]
                                     # WARN > 5 M, refused > 15 M rendered triangles (instances counted), stray bbox
@@ -52,6 +54,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.error
 import urllib.request
 
@@ -899,7 +902,61 @@ def cmd_down(a):
     return 1 if rc or left else 0
 
 
+def media_rel(path, media=None):
+    """--file of `url`: '<build>/<file>' as published (forward or back slashes), or a local path inside the media
+    folder -> the media-relative path with '/'. None when it is neither or leaves the media folder ('..')."""
+    media = os.path.normpath(os.path.abspath(media or media_dir()))
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+
+    def under(p):
+        p = os.path.normpath(os.path.abspath(p))
+        a, b = (p.lower(), media.lower()) if os.name == "nt" else (p, media)
+        return p if a.startswith(b + os.sep) else None
+
+    absolute = os.path.isabs(raw) or bool(re.match(r"^[A-Za-z]:", raw))
+    cand = under(raw) if absolute or os.path.exists(raw) else None        # a local path inside the media folder
+    if cand is None and not absolute:
+        cand = under(os.path.join(media, *re.split(r"[\\/]+", raw)))      # <build>/<file> as the pages show it
+    if cand is None:
+        return None
+    parts = [x for x in re.split(r"[\\/]+", cand[len(media):]) if x]
+    if len(parts) < 2 or not client.BUILD_ID.match(parts[0]):
+        return None
+    return "/".join(parts)
+
+
+def file_url(base, rel, download=True):
+    return f"{base.rstrip('/')}/media/{'/'.join(urllib.parse.quote(x, safe='') for x in rel.split('/'))}" + (
+        "?dl=1" if download else "")
+
+
+def cmd_url_file(a):
+    """`url --file <media path>` (#106): a ready download link (?dl=1: saved, not played) of each published file on
+    the public tunnel; without a tunnel the local link (and exit 1 unless --local)."""
+    media = media_dir()
+    rels = []
+    for f in a.file:
+        rel = media_rel(f, media)
+        if not rel:
+            err(f"refused: --file {f!r} must be <build>/<file> as published, or a file inside {media}")
+            return 2
+        if not os.path.isfile(os.path.join(media, *rel.split("/"))):
+            err(f"refused: {rel} is not in the media folder {media} (publish it first: review.py publish-video ...)")
+            return 2
+        rels.append(rel)
+    url, kind = (None, None) if a.local else current_url()
+    if not url and not a.local:
+        err(f"no public tunnel to 8790 ({kind or 'ngrok'}): local links only (python tools/review/review.py up)")
+    for rel in rels:
+        print(file_url(url or PUBLIC, rel, download=not a.inline))
+    return 0 if url or a.local else 1
+
+
 def cmd_url(a):
+    if getattr(a, "file", None):
+        return cmd_url_file(a)
     url, kind = current_url()
     if not url:
         err(f"no public tunnel to 8790 ({kind or 'ngrok'}); start one with: python tools/review/review.py up")
@@ -1093,6 +1150,8 @@ def _review(a, kind):
     --folder / --asset / --pipeline-step (publish-video, publish-image) go with the build (#80 #81)."""
     tags = parse_tags(a.tag) or None
     extra = {k: getattr(a, k, None) for k in ("folder", "asset", "pipeline_step") if getattr(a, k, None)}
+    if getattr(a, "link", False):          # publish-video --link (#106): hard-link, no second copy on the drive
+        extra["link"] = True
     if a.title or not build_exists(a.build):
         return client.Review(a.build, a.title or a.label or a.build, kind, project=a.project, tags=tags, **extra)
     return client.Review(a.build, None, None, project=a.project, tags=tags, **extra)
@@ -1142,8 +1201,22 @@ def cmd_publish_video(a):
     if not ok:
         err(f"not delivered ({rv.last_error}); is the server up? python tools/review/review.py up --no-ngrok")
         return 1
-    say(f"published {a.mp4} -> build {a.build} ({a.label}{f', {dur:g} s' if dur else ''})")
+    say(f"published {a.mp4} -> build {a.build} ({a.label}{f', {dur:g} s' if dur else ''})"
+        + (f" [{linked_note(a.mp4, rv)}]" if a.link else ""))
     return 0
+
+
+def linked_note(src, rv):
+    """--link: did the media folder get a hard link of src (same file, no extra space) or a copy (another drive, a
+    file system without hard links)?"""
+    try:
+        folder = rv.media_dir()
+        for name in os.listdir(folder):
+            if os.path.samefile(src, os.path.join(folder, name)):
+                return "hard link: no extra space; do not rewrite the source file in place"
+    except OSError:
+        pass
+    return "copied: a hard link needs the same drive as the media folder"
 
 
 def cmd_publish_image(a):
@@ -1511,7 +1584,12 @@ def main(argv=None):
     q = sp.add_parser("down", help="docker compose down (keeps the database volume), stop monitor, watchers, tunnel")
     q.add_argument("--dry-run", action="store_true")
     q.add_argument("--keep-watch", action="store_true", help="leave the watchers running")
-    sp.add_parser("url", help="the public URL (ngrok API, cloudflared metrics or the tailscale funnel)")
+    q = sp.add_parser("url", help="the public URL (ngrok API, cloudflared metrics or the tailscale funnel)")
+    q.add_argument("--file", action="append", default=None, metavar="MEDIA_PATH",
+                   help="print the download link (?dl=1) of a published file: <build>/<file> or a path inside the "
+                        "media folder (repeatable)")
+    q.add_argument("--local", action="store_true", help="--file: the http://127.0.0.1:8790 link, no tunnel needed")
+    q.add_argument("--inline", action="store_true", help="--file: a link that plays/shows the file (no ?dl=1)")
     sp.add_parser("status", help="builds, media mount, monitor, watchers, tunnel")
     pv = sp.add_parser("publish-video", help="publish a .mp4 to a build (marks the build done unless --open)")
     pm = sp.add_parser("publish-model", help="publish a .glb to a build (marks the build done unless --open)")
@@ -1537,6 +1615,9 @@ def main(argv=None):
                     help="source panel: shot3d=, keyframe=, seed=, workflow=, vo= ... (repeatable)")
     pv.add_argument("--no-poster", action="store_true", help="no ffmpeg poster frame")
     pv.add_argument("--no-proxy", action="store_true", help="no 720p proxy for a taller video")
+    pv.add_argument("--link", action="store_true",
+                    help="hard-link the file into the media folder instead of copying it (same drive; for a file "
+                         "that is never rewritten in place: a multi-GB final)")
     q = sp.add_parser("publish-image", help="publish a 4K image or a sheet: JPEG preview + untouched original")
     q.add_argument("image")
     q.add_argument("--build", required=True, help="build id ([A-Za-z0-9][A-Za-z0-9._-]{0,63})")

@@ -1,27 +1,61 @@
 {
- "note": "Trọng số model 3D ngoài ComfyUI (tools/geo3d, #98) dưới FILM_GEO3D_MODELS (mặc định %LOCALAPPDATA%/film-lab-models); kích thước đọc từ file đã cài 2026-11-30; comfy.py models --set/--fetch/--inventory đọc file này",
+ "note": "Trọng số model 3D ngoài ComfyUI (tools/geo3d, #98) dưới FILM_GEO3D_MODELS (mặc định <thư mục model dùng chung của Comfy>/geo3d, #143; kho cũ %LOCALAPPDATA%/film-lab-models chỉ còn đọc dự phòng); kích thước đọc từ file đã cài 2026-11-30; comfy.py models --inventory đọc file này (bảng geo3d + registry: status, decision, commercial, verified, #226); comfy.py models --set/--fetch chưa đọc file này",
  "sets": {
   "hunyuan3d-part": {
    "license": "Tencent Hunyuan 3D Community License: không áp dụng ở EU, Anh (UK), Hàn Quốc; thương mại có điều kiện, ghi nguồn (đọc LICENSE.txt kèm model)",
    "requires": [],
-   "note": "P3-SAM (tách bộ phận, 0,45 GB) + X-Part (dựng lại phần bị che, ~9 GB); chạy bằng tools/geo3d/geo3d.py parts trong venv hy3dpart; P3-SAM gây BSOD 2 lần trên RTX 5070 Ti (sm_120) với spconv-cu126 (#102): cần spconv có sm_120 (CUDA >= 12.8) hoặc --device cpu; sha256 chưa ghim (null): --fetch lấy LFS oid"
+   "note": "P3-SAM (tách bộ phận, 0,45 GB) + X-Part (dựng lại phần bị che, ~9 GB); chạy bằng tools/geo3d/geo3d.py parts trong venv hy3dpart; P3-SAM gây BSOD 2 lần trên RTX 5070 Ti (sm_120) với spconv-cu126 (#102): cần spconv có sm_120 (CUDA >= 12.8) hoặc --device cpu; sha256 chưa ghim (null): --fetch lấy LFS oid",
+   "status": "blocked",
+   "decision": "rejected",
+   "commercial": "conditional",
+   "verified": "2026-11-27",
+   "license_code": null,
+   "license_weights": "Tencent Hunyuan 3D Community License (không áp dụng EU/Anh/Hàn Quốc)",
+   "sources": [],
+   "evidence": "#102 (2 BSOD trên máy lab 2026-11-27), #152",
+   "reason": "cần spconv: spconv-cu126 không có kernel sm_120 cho RTX 5070 Ti, đã gây 2 BSOD với P3-SAM ngày 2026-11-27 (#102); bị chặn tới khi tools/cuda_check.py đạt cho venv này (#152)"
   },
   "unirig": {
    "license": "MIT (VAST-AI-Research/UniRig)",
    "requires": [],
-   "note": "tự sinh khung xương (+ skin) – geo3d.py rig auto trong venv unirig; skeleton đã ra trên phôi bỏ đế (2026-11-27), skin chưa thử; sha256 chưa ghim (null)"
+   "note": "tự sinh khung xương (+ skin) – geo3d.py rig auto trong venv unirig; skeleton đã ra trên phôi bỏ đế (2026-11-27), skin chưa thử; sha256 chưa ghim (null); facebook__opt-350m/config.json (#172): chỉ file cấu hình kiến trúc OPT-350m mà UniRig đọc (không dùng trọng số OPT), hiện còn ở <checkout chính>/../.ai3d/hf/opt-350m: geo3d.py models --migrate in kế hoạch chép vào thư mục dùng chung; giấy phép model card facebook/opt-350m chưa đọc",
+   "status": "blocked",
+   "decision": "watch",
+   "commercial": "unknown",
+   "verified": "2026-12-01",
+   "license_code": "MIT (VAST-AI-Research/UniRig)",
+   "license_weights": "MIT theo mục của lock (chưa đọc lại theo revision)",
+   "sources": [],
+   "evidence": "skeleton đã ra một lần trên phôi bỏ đế (2026-11-27, trước khi có cuda_check); venv unirig bị tools/cuda_check.py từ chối 2026-12-01 (#153)",
+   "reason": "cần spconv: spconv-cu126 không có kernel sm_120 cho RTX 5070 Ti, đã gây 2 BSOD với P3-SAM ngày 2026-11-27 (#102); bị chặn tới khi tools/cuda_check.py đạt cho venv này (#152)"
   },
   "hunyuan3d-omni": {
    "license": "Tencent Hunyuan 3D Community License: không áp dụng ở EU, Anh (UK), Hàn Quốc; thương mại có điều kiện, ghi nguồn (đọc LICENSE.txt kèm model)",
    "requires": [
     "dinov2-large"
    ],
-   "note": "dựng phôi theo khung xương / hộp bao / điểm (~13,5 GB, ~10 GB VRAM) – geo3d.py omni gen; chưa chạy; venv omni chưa dựng; sha256 chưa ghim (null)"
+   "note": "dựng phôi theo khung xương / hộp bao / điểm (~13,5 GB, ~10 GB VRAM) – geo3d.py omni gen; chưa chạy; venv omni chưa dựng; sha256 chưa ghim (null)",
+   "status": "official_only",
+   "decision": "planned",
+   "commercial": "conditional",
+   "verified": null,
+   "license_code": null,
+   "license_weights": "Tencent Hunyuan 3D Community License (không áp dụng EU/Anh/Hàn Quốc)",
+   "sources": [],
+   "evidence": "trọng số có trên máy (cỡ đọc 2026-11-30); chưa chạy, venv omni chưa dựng"
   },
   "dinov2-large": {
    "license": "Apache-2.0 (facebook/dinov2-large)",
    "requires": [],
-   "note": "bộ mã hoá ảnh Hunyuan3D-Omni đọc (không phải TRELLIS.2/DINOv3)"
+   "note": "bộ mã hoá ảnh Hunyuan3D-Omni đọc (không phải TRELLIS.2/DINOv3)",
+   "status": "official_only",
+   "decision": "planned",
+   "commercial": "unknown",
+   "verified": null,
+   "license_code": "Apache-2.0",
+   "license_weights": "Apache-2.0 theo mục của lock (chưa đọc lại theo revision)",
+   "sources": [],
+   "evidence": "chỉ Hunyuan3D-Omni đọc; chưa chạy"
   }
  },
  "models": [
@@ -218,6 +252,21 @@
    "hf": {
     "repo": "VAST-AI/UniRig",
     "path": "data/rigxl/mapping.json",
+    "revision": "main"
+   }
+  },
+  {
+   "set": "unirig",
+   "dir": "facebook__opt-350m",
+   "folder": ".",
+   "file": "config.json",
+   "size": 644,
+   "sha256": "3ec75df0e166476e342cf95226ba775d8155449a7b1e430728b3ca26b425e4ab",
+   "used_by": "geo3d rig auto (model config: llm.pretrained_model_name_or_path)",
+   "optional": true,
+   "hf": {
+    "repo": "facebook/opt-350m",
+    "path": "config.json",
     "revision": "main"
    }
   },

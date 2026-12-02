@@ -39,6 +39,12 @@ Offline-safe: every call returns True/False and never raises into the caller. A 
 timeout the client stays quiet for 15 s (progress/job/step events are skipped; build, render, done and fail are
 always tried) so a render never slows down because the review server is gone.
 
+Re-sent events (#156): step(), render() and video() take key= (an idempotency key, [A-Za-z0-9._:-]{8,128}, sent as
+the header X-Film-Review-Key): the server stores the same key of one build and event type once, so a publisher that
+sends again after a timeout (the watcher) never doubles a step; an older server ignores the header. video() keeps the
+poster and 720p proxy it made for a file (same path, size and mtime) while the Review object lives: a retry after a
+failed POST does not run ffmpeg again. server_up() asks the ingest port's /ingest/health.
+
 Env: FILM_REVIEW_URL (base URL of the ingest port; "off" disables publishing), FILM_REVIEW_MEDIA (media folder),
 FILM_REVIEW_PREVIEW=off (publish images as they are), FILM_FFMPEG (ffmpeg for posters/proxies; "off": none),
 FILM_REVIEW_PROXY=off (no 720p proxy).
@@ -100,6 +106,8 @@ PREVIEW_MIN = 256 * 1024          # smaller images go as they are
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # never through a system proxy
 # Every publisher (this client, monitor.py) sends these; server.py refuses a POST without X-Film-Review: 1.
 INGEST_HEADERS = {"Content-Type": "application/json", "X-Film-Review": "1"}
+KEY_HEADER = "X-Film-Review-Key"   # server.py KEY_HEADER / INGEST_KEY
+INGEST_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}\Z")
 # The same pattern as server.py PATHLIKE (a test keeps the two equal): an absolute path -> its base name.
 PATHLIKE = re.compile(r"(?:\\\\|(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<![\w.:/~-])~?/(?=[^\s/]))"
                       r"(?:[^\\/\"'<>|\r\n]*[\\/])*[^\s\\/\"'<>|]*")
@@ -124,6 +132,31 @@ def ingest_url(base=None):
     if base.endswith("/ingest/event"):
         return base
     return base + "/ingest/event"
+
+
+def server_up(url=None, timeout=1.0):
+    """True when something answers on the review server's ingest port (GET /ingest/health); False when publishing is
+    off, the connection is refused or it times out. A publisher asks before work that is wasted without a server (the
+    watcher's ffmpeg proxies)."""
+    base = ingest_url(url)
+    if not base:
+        return False
+    try:
+        req = urllib.request.Request(base[:-len("/event")] + "/health", method="GET")
+        with _OPENER.open(req, timeout=timeout) as r:
+            r.read()
+        return True
+    except urllib.error.HTTPError:
+        return True                    # something answers on the port (an older server without /ingest/health)
+    except Exception:
+        return False
+
+
+def event_key(*parts):
+    """An idempotency key from what identifies one publish (a path, its size and mtime ...): the same parts give the
+    same key in every process, so a restarted publisher re-sends under the key it used before."""
+    h = hashlib.sha256("\x1f".join(str(x) for x in parts).encode("utf-8", "replace")).hexdigest()
+    return "k-" + h[:40]
 
 
 @functools.lru_cache(maxsize=8)
@@ -476,6 +509,8 @@ def _sha(path):
 class Review:
     """One build on the review server. Every method returns True when the event was delivered."""
 
+    idempotent = True                  # step(), render() and video() take key= (watch.py asks before passing it)
+
     def __init__(self, build_id, title=None, kind="model", project=None, expected_steps=None, *, url=None,
                  media=None, status=None, restart=False, announce=True, tags=None, append=False, preview=None,
                  link=False, folder=None, asset=None, pipeline=None, pipeline_step=None):
@@ -507,6 +542,7 @@ class Review:
         self._quiet_until = 0.0
         self._announced = False
         self._warned = False
+        self._video_made = {}          # (path, size, mtime_ns) -> {"poster": rel, "proxy": rel}: ffmpeg runs once
         if not BUILD_ID.match(self.build):
             self._warn(f"build id {self.build!r} is not valid ([A-Za-z0-9][A-Za-z0-9._-]{{0,63}}): publishing is off")
         if announce:
@@ -548,11 +584,12 @@ class Review:
         return d
 
     def step(self, label, glb=None, image=None, stats=None, n=None, *, meta=None, preview=None, asset=None,
-             pipeline_step=None, original=None):
+             pipeline_step=None, original=None, key=None):
         """One step: a GLB and/or an image (+ stats, + image metadata `meta`: prompt, seed, model, sampler_steps,
         seconds, width, height, workflow, item, items, chosen). preview: publish a large image as a JPEG preview
         (default: on unless FILM_REVIEW_PREVIEW=off). asset / pipeline_step: the asset page's step (#81; default the
-        build's). original: a full-resolution file published untouched beside the preview (publish-image)."""
+        build's). original: a full-resolution file published untouched beside the preview (publish-image).
+        key: idempotency key (event_key()): the server stores a step sent again under the same key once (#156)."""
         try:
             self.n = int(n) if n else self.n + 1
             ev = {"type": "step", "label": str(label)}
@@ -572,11 +609,11 @@ class Review:
                     ev["original"] = rel
             if stats:
                 ev["stats"] = _jsonable(stats)
-            for key, val in (("asset", asset), ("pipeline_step", pipeline_step)):
+            for name, val in (("asset", asset), ("pipeline_step", pipeline_step)):
                 if val and slug(val):
-                    ev[key] = slug(val)
+                    ev[name] = slug(val)
             ev.update(clean_fields(meta, STEP_META, "step meta"))
-            return self._post(ev)
+            return self._post(ev, key)
         except Exception as e:                       # never into the caller
             return self._failed(e)
 
@@ -592,22 +629,22 @@ class Review:
             return self._failed(e)
 
     def render(self, label, video=None, image=None, frames=None, fps=None, duration=None, engine=None,
-               seconds_per_frame=None, preview=None):
+               seconds_per_frame=None, preview=None, key=None):
         try:
             ev = {"type": "render", "label": str(label)}
-            for key, path in (("video", video), ("image", image)):
-                rel = (self.publish_image(path, preview) if key == "image" else self.publish_file(path)) if path else None
+            for name, path in (("video", video), ("image", image)):
+                rel = (self.publish_image(path, preview) if name == "image" else self.publish_file(path)) if path else None
                 if rel:
-                    ev[key] = rel
+                    ev[name] = rel
             if "video" not in ev and "image" not in ev:
                 return self._failed(ValueError("render: no file could be published"))
-            for key, val, conv in (("frames", frames, int), ("fps", fps, float), ("duration", duration, float),
-                                   ("seconds_per_frame", seconds_per_frame, float)):
+            for name, val, conv in (("frames", frames, int), ("fps", fps, float), ("duration", duration, float),
+                                    ("seconds_per_frame", seconds_per_frame, float)):
                 if val is not None:
-                    ev[key] = conv(val)
+                    ev[name] = conv(val)
             if engine:
                 ev["engine"] = str(engine)
-            return self._post(ev)
+            return self._post(ev, key)
         except Exception as e:
             return self._failed(e)
 
@@ -631,12 +668,14 @@ class Review:
 
     def video(self, path, label=None, *, shot=None, engine=None, version=None, video_kind=None, asset=None,
               pipeline_step=None, source=None, poster=None, proxy=None, status=None, image=None, project=None,
-              episode=None, duration=None, fps=None, frames=None, make_poster=True, make_proxy=True):
+              episode=None, duration=None, fps=None, frames=None, make_poster=True, make_proxy=True, key=None):
         """A video of the project's Video section (#82): shot, version, engine, kind, asset, project and episode as
         the path says (video_meta) unless given; duration, size and fps from the mp4 (mp4_info); source = the
         whitelisted keys of the comfy sidecar <mp4>.json plus `source`. poster/image: the poster image, else ffmpeg's
         middle frame (make_poster); proxy: a 720p copy given, else made by ffmpeg when the video is taller than 720
-        (make_proxy, FILM_REVIEW_PROXY). A server without `video` (older container) gets a render instead."""
+        (make_proxy, FILM_REVIEW_PROXY). A server without `video` (older container) gets a render instead.
+        The poster and proxy made for a file are kept (same path, size, mtime): calling again after a failed POST
+        (server down) does not encode again (#156). key: idempotency key, as step()."""
         tmp = None
         try:
             src = str(path)
@@ -691,33 +730,65 @@ class Review:
             if src_meta:
                 ev["source"] = src_meta
             poster = poster or image
-            if not poster and make_poster:
+            made = self._made_for(src)
+            if not poster and made.get("poster"):
+                ev["poster"] = made["poster"]                      # made on an earlier try: no ffmpeg again
+            elif not poster and make_poster:
                 tmp = tempfile.mkdtemp(prefix="review-video-")
                 poster = make_video_poster(src, os.path.join(tmp, os.path.splitext(os.path.basename(src))[0]
                                                              + "_poster.jpg"), info.get("duration"))
+                if poster:
+                    prel = self.publish_image(poster)
+                    if prel:
+                        ev["poster"] = made["poster"] = prel
+                poster = None
             if poster:
                 prel = self.publish_image(poster)
                 if prel:
                     ev["poster"] = prel
-            if not proxy and make_proxy and (info.get("height") or 0) > 720 and _proxy_on():
+            if not proxy and made.get("proxy"):
+                ev["proxy"] = made["proxy"]
+            elif not proxy and make_proxy and (info.get("height") or 0) > 720 and _proxy_on():
                 tmp = tmp or tempfile.mkdtemp(prefix="review-video-")
                 proxy = make_video_proxy(src, os.path.join(tmp, os.path.splitext(os.path.basename(src))[0]
                                                            + "_720p.mp4"))
+                if proxy:
+                    xrel = self.publish_file(proxy)
+                    if xrel:
+                        ev["proxy"] = made["proxy"] = xrel
+                proxy = None
             if proxy:
                 xrel = self.publish_file(proxy)
                 if xrel:
                     ev["proxy"] = xrel
-            if self._post(ev):
+            if self._post(ev, key):
                 return True
             if "unknown event type" in str(self.last_error or ""):     # an older server: the same file as a render
-                return self.render(label, video=src, image=poster, frames=ev.get("frames"), fps=ev.get("fps"),
-                                   duration=ev.get("duration"), engine=engine or ev.get("engine"))
+                img = os.path.join(self.media, *ev["poster"].split("/")) if ev.get("poster") else None
+                return self.render(label, video=src, image=img, frames=ev.get("frames"), fps=ev.get("fps"),
+                                   duration=ev.get("duration"), engine=engine or ev.get("engine"), key=key)
             return False
         except Exception as e:
             return self._failed(e)
         finally:
             if tmp:
                 shutil.rmtree(tmp, ignore_errors=True)
+
+    def _made_for(self, src):
+        """The poster/proxy this Review made for src before (media paths that still exist), keyed by path + size +
+        mtime: a rewritten file gets new ones. Bounded: one Review is one build."""
+        try:
+            st = os.stat(src)
+            sig = (os.path.abspath(src), st.st_size, st.st_mtime_ns)
+        except OSError:
+            return {}
+        if len(self._video_made) > 2000:
+            self._video_made.clear()
+        made = self._video_made.setdefault(sig, {})
+        for k in list(made):
+            if not os.path.isfile(os.path.join(self.media, *made[k].split("/"))):
+                del made[k]
+        return made
 
     def mark(self, project, asset, step, status, file=None, note=None):
         """The director's approval of an asset step (#81): status approved | redo | running | done | clear; file (an
@@ -842,7 +913,7 @@ class Review:
                     pass
 
     # ------------------------------------------------------------------ transport
-    def _post(self, ev):
+    def _post(self, ev, key=None):
         if not self.enabled:
             return False
         try:
@@ -854,11 +925,14 @@ class Review:
                 if not self.announce() and now < self._quiet_until:
                     return False
             ev = dict(ev, build=self.build)
-            for key, limit in TEXT_FIELDS.items():
-                if isinstance(ev.get(key), str):
-                    ev[key] = scrub(ev[key], limit)
+            for name, limit in TEXT_FIELDS.items():
+                if isinstance(ev.get(name), str):
+                    ev[name] = scrub(ev[name], limit)
             body = json.dumps(ev, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(self.url, data=body, method="POST", headers=dict(INGEST_HEADERS))
+            headers = dict(INGEST_HEADERS)
+            if key and INGEST_KEY.match(str(key)):       # a malformed key is not sent (the event still goes)
+                headers[KEY_HEADER] = str(key)
+            req = urllib.request.Request(self.url, data=body, method="POST", headers=headers)
             with _OPENER.open(req, timeout=TIMEOUT) as r:
                 r.read()
             self.last_error = None

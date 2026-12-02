@@ -254,6 +254,7 @@ def run(c, a, wid, template, meta, wf_sha):
         c.refuse(f"/object_info failed ({e}); nothing sent")
     if problems:
         c.refuse("the server cannot run this graph, nothing sent:\n  " + "\n  ".join(problems))
+    c.out_gate(a, 1, (2048, 2048), extra_mb=c.MESH_MB)      # #175: path + disk before the GPU queue
     c.hold_gpu(wid)
     c.recheck_outputs(a)
     rid = c.ark.new_req()

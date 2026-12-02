@@ -10,6 +10,7 @@ không trả giá lại. Thu hoạch theo spec V2 mục 3 (`docs/superpowers/spe
 | `failures.jsonl` | Cơ sở dữ liệu lỗi: triệu chứng → nguyên nhân → cách sửa → kiểm tra chặn | JSON Lines, một lỗi một dòng |
 | `benchmarks-v1.md` | Mọi số đo V1 có nguồn và điều kiện (máy, độ phân giải, spp, engine) | Markdown, theo hạng mục |
 | `bench-v2.md` | Số đo trên cảnh chuẩn `bench-v2` (#127) – do agent bench viết khi có | Markdown |
+| `metrics-candidates.md` | Kiểm chứng giấy phép và điều kiện chạy local của số đo mới cho `evidence.json` (#225): RAFT, LPIPS, depth, Qwen3-VL | Markdown, nghiên cứu |
 
 ## Ranh giới repo ↔ dự án
 - Ở đây chỉ có tri thức **dùng được cho dự án khác**: không tên sinh vật/bối cảnh/kinh văn, không lời khen chê của chủ lab,

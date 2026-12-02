@@ -120,6 +120,15 @@ python tools/comfy/comfy.py free        # POST /free: ComfyUI trả VRAM (sau l�
   (mã 2, chưa gửi gì, không dòng ledger) khi chờ quá; `FILM_GPU_QUEUE=0` tắt hàng đợi. Lấy được khoá thì kiểm lại
   đầu ra (lần chạy khác cùng `--out` có thể đã xong trong lúc chờ: mã 2, chưa gửi gì, không dòng ledger); lúc tải về
   không bao giờ ghi đè file vừa xuất hiện.
+- **Kiểm đường dẫn và dung lượng trước khoá** (#175): ngay trước khi vào hàng đợi GPU, `--out` phải qua
+  `tools/pathsafe.py` (`check_output`: không đường dẫn tương đối từ thư mục ngoài lab, không nằm trên ổ hệ thống ngoài
+  lab) và `tools/storage.py` (`preflight`: số khung × cỡ khung, GLB giữ sẵn 150 MB; ổ dữ liệu giữ 5 GB, ổ C: giữ
+  40 GB, đầu ra dài không bao giờ lên ổ C:). Không đạt: mã 2, chưa gửi gì, không dòng ledger. In một dòng `storage: …`.
+  Khoá được xin với `reclaim=False` tường minh (job comfy cần model của nó).
+- **`/free` trước khi chờ** (#168): khi `run` phải chờ sau một job không phải của `comfy.py` (render Blender, bench) và
+  ComfyUI đang rảnh (`GET /queue` rỗng), nó gọi `POST /free` trước khi chờ: model do lần `--keep-models` trước để lại
+  (~8 GB) không chiếm VRAM của người đang giữ khoá suốt thời gian chờ. Không gọi khi người giữ là một job comfy hay
+  ComfyUI đang có job; lỗi chỉ là cảnh báo.
 - **Giải phóng VRAM**: hết job (thành công hay lỗi), trước khi nhả khoá, `run` gọi `POST /free`
   (`unload_models`, `free_memory`) để việc kế tiếp (render Blender) có đủ 16 GB. `--keep-models` bỏ bước này khi chạy
   nhiều job comfy liên tiếp (lần sau khỏi nạp lại model 20 GB); job cuối của loạt thì bỏ cờ.
@@ -204,7 +213,11 @@ python tools/comfy/comfy.py models --fetch qwen-image-edit-2511 --yes   # sau kh
   của yaml extra_model_paths, `<ComfyUI>/models`), mỗi file một dòng: họ (H3, Qwen-Image, Qwen-Edit, Hunyuan3D, LTX,
   Wan, SeedVR2, Z-Image, other), GB, workflow của lab dùng nó (graph `workflows/*.json` + `workflows` trong lock), bộ
   của lock; cuối là tổng theo họ và dung lượng trống của từng ổ.
-- `--suggest-clean` (chỉ đọc): file không workflow nào của lab và không bộ nào của lock dùng, bản trùng (cùng tên, cùng
+  Cột `status` là trạng thái registry của bộ chứa file (`-` = không thuộc bộ nào). Sau bảng: công cụ CLI của lab,
+  **trọng số của `tools/geo3d/geo3d.lock.json`** (#143: mỗi bộ có bao nhiêu file, GB; file nhận theo đường dẫn
+  `<geo3d>/<org>__<repo>/…`, không theo tên vì tên trùng nhau như `config.json`, `model.ckpt`; họ `geo3d`) và **registry**
+  (mục "Registry model" dưới đây).
+- `--suggest-clean` (chỉ đọc): thư mục trọng số của `geo3d.lock.json` không bao giờ vào danh sách. Ứng viên: file không workflow nào của lab và không bộ nào của lock dùng, bản trùng (cùng tên, cùng
   cỡ), phần tải dở `.part` / hỏng `.bad` (tên `…_.part`: dấu `\r` từ pipe shell, xem RUNBOOK). File lab dùng không bao
   giờ có trong danh sách (trừ bản trùng). Xoá bằng tay sau khi chủ lab đồng ý.
 - `--fetch SET`: **luôn hỏi trước**. Không `--yes` thì chỉ in kế hoạch (không liên lạc mạng): file, có rồi / tải / tải
@@ -275,6 +288,10 @@ python tools/comfy/comfy.py run pixal3d --image <truoc>.png --views <trai>.png,<
 - **Một ảnh**: kiểm nền trắng, cắt, alpha từ nền trắng như `trellis2`; `ImageCropToMask` đệm ×1,1 (vật chiếm 1/1,1 khung,
   rig của model). FOV ngang của camera do MoGe-3 ước trên ảnh đã cắt (`MoGeGeometryToFOV`, cách của template chính
   thức; ghi vào sidecar) hoặc `--fov ĐỘ` (render biết ống kính: không nạp MoGe).
+- **Kiểm clean plate trên ảnh nền trắng** (#193): khi ảnh đã qua kiểm nền trắng, số đo clean plate (`pixal3d`,
+  `trellis2`) chỉ lấy trên điểm ảnh của **vật** (tương phản, độ sáng, clipped, độ nét; không đo haze), dòng in ra ghi
+  `subject on white`, sidecar ghi `plate.scope = "subject"`. Trang trắng không còn bị báo hazy / bright / clipped. Ảnh
+  gửi bằng `--allow-bg` (nền không trắng) vẫn đo cả ảnh như trước.
 - **Nhiều góc** (`--views`, hoặc `run pixal3d-mv`): `--image` là mặt **trước**, `--views` là các góc **trái, sau, phải**
   theo thứ tự (ô trống hoặc `_` bỏ một góc: `--views ,sau.png`; ít nhất một), cách nhau 90°, cùng độ cao, nền trắng.
   Các góc được dựng **cùng một tỉ lệ** tại chỗ (cạnh = 1,1 × kích thước vật lớn nhất của mọi góc, mỗi góc canh giữa vật
@@ -348,6 +365,31 @@ Từ v1.7 (issue #95): `--scene <cảnh>.blend#Camera` render khung khoá từ c
 của cảnh; `--look` bị từ chối); `--ref-mode vl|full` chuyển xuống `qwen-edit` (mặc định `vl` cho thư mục mới; thư mục cũ
 giữ `full` cho tới khi ghi cờ); `--edit-prompt-k k1=F.txt` và `--edit-ref-k k1=a.png|none` là prompt và ref riêng của một
 khung khoá. Bảng chọn denoise và ref: `local-video.md` §8.
+
+## Registry model (#226, #134)
+
+Trạng thái kiểm chứng của mọi model/công cụ, và danh sách model đã xem nhưng **không cài**, để phiên sau khỏi tra lại.
+Nằm ngay trong hai lock (chỉ thêm trường, trường cũ giữ nguyên); `models --inventory` in ra; bảng đọc nhanh:
+`docs/MODELS.md` mục "Registry model local".
+
+| Trường | Ở đâu | Nghĩa |
+|---|---|---|
+| `status` | `sets.<bộ>`, `tools[]`, `candidates[]` của `comfy.lock.json`; `sets.<bộ>` của `geo3d.lock.json` | `verified_local` (đã chạy/đo trên máy lab) · `official_only` (chỉ có nguồn chính thức, lab chưa chạy) · `community_only` (chỉ có bản cộng đồng) · `research_only` (chỉ nghiên cứu / phi thương mại / giấy phép riêng chưa đọc) · `blocked` (không chạy được ở lab) · `null` = chưa xếp |
+| `decision` | như trên | `default` · `fallback` · `keep` · `planned` (dự kiến thử, chưa tải) · `watch` (theo dõi) · `rejected` (đã loại) · `removed` (đã xoá khỏi máy) |
+| `commercial` | như trên | `yes` · `no` · `conditional` · `unknown`. Chỉ ghi `yes` khi giấy phép đã được đọc |
+| `verified` | như trên | ngày `YYYY-MM-DD` lab chạy/đo hoặc đọc giấy phép; `null` = lời của nguồn ngoài, **lab chưa kiểm** |
+| `license_code`, `license_weights` | như trên | một dòng mỗi cái (mã và trọng số hay khác giấy phép); `null` = chưa đọc |
+| `sources` | như trên | URL https (repo chính thức, model card): đầu mối để kiểm lại |
+| `evidence` | như trên | bằng chứng của lab: báo cáo, issue, `docs/MODELS.md` |
+| `reason` | như trên | lý do; **bắt buộc** khi `status` là `blocked` hoặc `decision` là `rejected` / `removed` |
+
+- `candidates` (chỉ `comfy.lock.json`): `{name, title, role, installed: false, …}`. Không có `folder`, `file`, `hf`, `url`,
+  `size`, `sha256` (lock từ chối nếu có), nên `models --fetch <tên>` **không thể** tải một ứng viên (mã 2, không liên lạc
+  mạng). Muốn cài: đăng ký một bộ trong `models` + `sets` sau khi chủ lab duyệt, rồi `--fetch` in kế hoạch như mọi bộ.
+- SAM 3.1 và Marigold IID (#134) nằm ở `candidates` (`decision: planned`): tên file, cỡ, đường dẫn Hugging Face chưa
+  được kiểm nên chưa có bộ lock; đăng ký bộ khi tới lượt thí nghiệm.
+- Lock sai trường (trạng thái lạ, ngày sai, `blocked` không có `reason`, ứng viên trùng tên một bộ) → mọi lệnh đọc lock
+  từ chối (mã 2). `geo3d.lock.json` sai chỉ cảnh báo trong `--inventory` (phần ComfyUI vẫn in).
 
 ## Biến môi trường
 

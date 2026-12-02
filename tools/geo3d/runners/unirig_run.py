@@ -11,8 +11,14 @@ Steps (each a child process of this python, cwd = the checkout, so UniRig's rela
     python -m src.inference.merge (source = skin FBX, target = the mesh) -> rigged GLB (as generate_skin.sh, merge.sh)
 The task files copy the official ones with the lab's changes: absolute local checkpoints, the SDPA model config
 (configs/model/lab_unirig_ar_sdpa.yaml when the checkout has it: no flash-attn wheel on Windows).
+opt-350m (#172): the model config names the folder of the OPT-350m config (the transformer's architecture; its
+weights come from the UniRig checkpoint). When <weights>/facebook__opt-350m/config.json exists (geo3d.lock.json, set
+unirig; put there by `geo3d.py models --migrate`), the runner writes <out>/unirig_model.yaml = the checkout's model
+config with pretrained_model_name_or_path pointing at the shared folder, and the skeleton task names that file
+(run.py joins 'configs/model' with the name: an absolute name wins). Without it: the checkout's config as it is.
 """
 import os
+import re
 import subprocess
 import sys
 import time
@@ -23,14 +29,40 @@ import common  # noqa: E402
 SKELETON_CKPT = ("skeleton", "articulation-xl_quantization_256", "model.ckpt")
 SKIN_CKPT = ("skin", "articulation-xl", "model.ckpt")
 SUFFIX = "obj,fbx,FBX,dae,glb,gltf,vrm"
+OPT_DIR = "facebook__opt-350m"          # geo3d.lock.json, set unirig (#172)
+OPT_LINE = re.compile(r"(?m)^(\s*pretrained_model_name_or_path:\s*).*$")
 
 
-def task_yaml(src, weights, kind):
-    """The text of the task file for kind skeleton|skin (YAML written by hand: no yaml import needed here)."""
+def model_name(src):
+    """The model config of the skeleton task in the checkout: the lab's SDPA one when it is there."""
+    return "lab_unirig_ar_sdpa" if os.path.isfile(os.path.join(src, "configs", "model", "lab_unirig_ar_sdpa.yaml")) \
+        else "unirig_ar_350m_1024_81920_float32"
+
+
+def model_yaml(src, weights):
+    """#172: the checkout's model config with the OPT-350m folder replaced by <weights>/facebook__opt-350m, or None
+    when that folder has no config.json yet, or the checkout's config cannot be read or names no such folder (then
+    the checkout's own config is used unchanged)."""
+    opt = os.path.join(weights, OPT_DIR)
+    if not os.path.isfile(os.path.join(opt, "config.json")):
+        return None
+    try:
+        with open(os.path.join(src, "configs", "model", model_name(src) + ".yaml"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    if not OPT_LINE.search(text):
+        return None
+    path = opt.replace("\\", "/")
+    return OPT_LINE.sub(lambda m: m.group(1) + path, text, count=1)
+
+
+def task_yaml(src, weights, kind, model=None):
+    """The text of the task file for kind skeleton|skin (YAML written by hand: no yaml import needed here).
+    model: the skeleton task's model config (a name under configs/model, or an absolute path without .yaml)."""
     if kind == "skeleton":
         ckpt = os.path.join(weights, "VAST-AI__UniRig", *SKELETON_CKPT).replace("\\", "/")
-        model = "lab_unirig_ar_sdpa" if os.path.isfile(os.path.join(src, "configs", "model", "lab_unirig_ar_sdpa.yaml")) \
-            else "unirig_ar_350m_1024_81920_float32"
+        model = model or model_name(src)
         return f"""mode: predict
 debug: False
 experiment_name: quick_inference_skeleton_articulationxl_ar_256
@@ -152,9 +184,16 @@ def main(argv=None):
     a = ap.parse_args(argv)
     common.bootstrap()
     os.makedirs(a.out, exist_ok=True)
+    model = None
+    text = model_yaml(a.src, a.weights)
+    if text:                                # #172: OPT-350m's config from the shared models folder
+        with open(os.path.join(a.out, "unirig_model.yaml"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        model = os.path.abspath(os.path.join(a.out, "unirig_model")).replace("\\", "/")
+        common.say(f"UniRig model config: {model}.yaml (opt-350m from {os.path.join(a.weights, OPT_DIR)})")
     for kind in ("skeleton", "skin"):
         with open(os.path.join(a.out, f"unirig_{kind}.yaml"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(task_yaml(a.src, a.weights, kind))
+            f.write(task_yaml(a.src, a.weights, kind, model))
     for name, args in steps(a):
         common.say(f"UniRig {name}: {' '.join(args[:2])} ...")
         t0 = time.monotonic()

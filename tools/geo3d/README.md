@@ -25,7 +25,18 @@ các file còn lại viết lại tối thiểu, **chưa chạy trên máy lab**
 - Chuyển: `python tools/geo3d/geo3d.py models --migrate` chỉ in kế hoạch (đổi tên từng thư mục trên cùng ổ C:, không chép,
   không xoá; thư mục đích đã có thì bỏ qua). Chủ lab duyệt rồi mới chạy `--migrate --yes` (phiên chính, không agent):
   sau khi đổi tên kiểm số file, số byte và kích thước theo lock (sha256 nếu lock có ghim).
-- `geo3d.py models` in thư mục đang dùng và số file lock có đủ.
+- `geo3d.py models` in thư mục đang dùng, số file lock có đủ và trạng thái registry của từng bộ (`status` trong
+  `geo3d.lock.json`: `blocked` cho `hunyuan3d-part` và `unirig` tới khi `cuda_check` đạt; các trường: `tools/comfy/README.md`
+  mục "Registry model"). `python tools/comfy/comfy.py models --inventory` liệt kê cả lock này (bảng "geo3d weights").
+- **opt-350m của UniRig (#172)**: model config của UniRig đọc thư mục cấu hình OPT-350m (chỉ `config.json`, 644 byte: kiến
+  trúc transformer; trọng số nằm trong checkpoint UniRig). Lock ghi nó ở bộ `unirig`
+  (`facebook__opt-350m/config.json`, `"optional": true`: thiếu thì chưa chặn lệnh chạy). File hiện còn ở
+  `<checkout chính>/../.ai3d/hf/opt-350m` (đổi bằng `FILM_GEO3D_OPT350M`). `models --migrate` in thêm một dòng **copy**
+  (chép, khác ổ cũng được vì chỉ vài trăm byte; nguồn giữ nguyên; thư mục lớn hơn 50 MB bị từ chối); `--yes` (phiên
+  chính, sau khi chủ lab duyệt) chép rồi kiểm cỡ và sha256 theo lock. Khi file đã ở thư mục dùng chung,
+  `runners/unirig_run.py` ghi `<out>/unirig_model.yaml` (model config của checkout, dòng
+  `pretrained_model_name_or_path` trỏ về thư mục dùng chung) và task skeleton dùng file đó; chưa có thì dùng nguyên
+  config của checkout như trước. **Chưa chạy thật** (venv unirig còn bị `cuda_check` từ chối).
 
 ## Thư mục
 | Đường dẫn | Vai trò |
@@ -42,5 +53,6 @@ các file còn lại viết lại tối thiểu, **chưa chạy trên máy lab**
 ## Còn thiếu (ghi ở #153)
 - `shims_bpy/open3d` (stub cho bước merge của UniRig trong site bpy) chưa đưa vào repo; bản gốc ở `.ai3d/shims_bpy/`.
 - UniRig dùng `configs/model/lab_unirig_ar_sdpa.yaml` (chưa commit, nằm trong checkout) trỏ `opt-350m` ở
-  `D:/Projects/Danny/.ai3d/hf/opt-350m`: model ngoài thư mục dùng chung, chưa có trong lock.
+  `D:/Projects/Danny/.ai3d/hf/opt-350m`: đã có trong lock và trong kế hoạch `models --migrate` (#172); còn lại: chủ lab
+  duyệt rồi chạy `models --migrate --yes`, và chạy thử UniRig khi venv qua được `cuda_check`.
 - venv hy3dpart/unirig cần spconv có kernel sm_120 (vd. bản cu130) trước khi smoke test được phép chạy.

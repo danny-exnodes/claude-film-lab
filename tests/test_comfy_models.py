@@ -147,9 +147,12 @@ class TestInventory(ModelsCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(sorted(p for p in self.tmp.rglob("*")), before, "read-only")
         self.assertIn(f"model folders: [1] {self.models} · [2] {other}", out)
-        self.assertRegex(out, r"(?m)^Wan +0\.00  \[2\] vae/wan_2\.1_vae\.safetensors +-$")
+        self.assertRegex(out, r"(?m)^Wan +0\.00  - +\[2\] vae/wan_2\.1_vae\.safetensors +-$")
+        self.assertRegex(out, r"(?m)^family +GB  status +folder/file +lab$")                 # #226: the status column
         line = lambda name: next(l for l in out.splitlines() if name in l)
         self.assertRegex(line("minimax_h3_fl2va"), r"^H3 .* h3-i2v \(lock set minimax-h3\)$")
+        self.assertRegex(line("minimax_h3_fl2va"), r"^H3 +0\.00  verified_local \[1\] diffusion_models/")
+        self.assertRegex(line("hunyuan_3d_v2.1"), r"^Hunyuan3D +0\.00  verified_local ")
         self.assertRegex(line("qwen_image_edit_2511"), r"^Qwen-Edit .* qwen-edit \(lock set qwen-image-edit-2511\)$")
         self.assertRegex(line("Lightning-8steps"), r"^Qwen-Edit .* qwen-edit ")
         self.assertRegex(line("qwen_2.5_vl"), r"^Qwen-Image .* qwen-edit, qwen-t2i \(lock set qwen-image\)$")
@@ -165,6 +168,87 @@ class TestInventory(ModelsCase):
         self.assertRegex(out, r"families: H3 0\.0 GB \(1\) · Qwen-Edit 0\.0 GB \(2\) · .* total 0\.0 GB in 12 files")
         self.assertRegex(out, r"drives: .* GB free of .* GB")
         self.assertNotIn("clean-up candidates", out)
+
+    def geo3d_lock(self, sets=None, models=None):
+        """A small geo3d lock in place of tools/geo3d/geo3d.lock.json."""
+        lock = {"sets": sets or {"unirig": {"status": "blocked", "reason": "needs spconv (sm_120)"},
+                                 "dinov2-large": {"status": "official_only"}},
+                "models": models or [
+                    {"set": "unirig", "dir": "VAST-AI__UniRig", "folder": "skeleton/x", "file": "model.ckpt", "size": 700,
+                     "used_by": "geo3d rig auto"},
+                    {"set": "unirig", "dir": "facebook__opt-350m", "folder": ".", "file": "config.json", "size": 644,
+                     "optional": True},
+                    {"set": "dinov2-large", "dir": "facebook__dinov2-large", "folder": ".", "file": "model.safetensors",
+                     "size": 900, "used_by": "geo3d omni gen"}]}
+        p = self.tmp / "geo3d.lock.json"
+        p.write_text(json.dumps(lock), encoding="utf-8")
+        patch = mock.patch.object(comfy, "GEO3D_LOCK", str(p))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return lock
+
+    def test_inventory_reads_the_geo3d_lock(self):
+        """#143: the weights of tools/geo3d/geo3d.lock.json are named in the table, get their own section, and are
+        never clean-up candidates (their file names are generic: matched by path, not by name)."""
+        self.geo3d_lock()
+        self.put("geo3d/VAST-AI__UniRig/skeleton/x/model.ckpt", 700)
+        self.put("geo3d/VAST-AI__UniRig/skin/extra.ckpt", 50)              # in a geo3d folder, not in the lock
+        self.put("checkpoints/model.ckpt", 700)                            # same name and size elsewhere: not geo3d
+        self.put("diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors", 1000)
+        code, out, err = self.run_comfy("models", "--inventory", "--suggest-clean")
+        self.assertEqual(code, 0, err)
+        line = lambda name: next(l for l in out.splitlines() if name in l)
+        self.assertRegex(line("geo3d/VAST-AI__UniRig/skeleton/x/model.ckpt"),
+                         r"^geo3d +0\.00  blocked +geo3d/VAST.* geo3d rig auto \(geo3d lock set unirig\)$")
+        self.assertRegex(line("skin/extra.ckpt"), r"^geo3d .* tools/geo3d \(geo3d lock set unirig\)$")
+        self.assertRegex(line("checkpoints/model.ckpt"), r"^other +0\.00  - +checkpoints/model\.ckpt +-$")
+        self.assertIn(f"geo3d weights ({self.models / 'geo3d'}; tools/geo3d/geo3d.lock.json", out)
+        self.assertRegex(out, r"(?m)^  unirig +blocked +1/2 files +0\.00 GB  facebook__opt-350m/config\.json: not in "
+                              r"the folder yet \(optional\)$")
+        self.assertRegex(out, r"(?m)^  dinov2-large +official_only +0/1 files +0\.00 GB  not installed$")
+        self.assertRegex(out, r"(?m)^  geo3d +unirig +blocked +- +- +- +needs spconv \(sm_120\)$")
+        self.assertRegex(out, r"families: .* geo3d 0\.0 GB \(2\) · other 0\.0 GB \(1\)")
+        clean = out[out.index("clean-up candidates"):]
+        self.assertNotIn("geo3d", clean.split("\n", 1)[1])
+        self.assertIn(str(self.models / "checkpoints" / "model.ckpt"), clean)
+        self.assertIn("total 0.0 GB in 1 file(s)", clean)
+
+    def test_geo3d_root_and_a_broken_geo3d_lock(self):
+        self.geo3d_lock()
+        self.assertEqual(comfy.geo3d_root(), str(self.models / "geo3d"))                # not there yet: the new place
+        os.environ["LOCALAPPDATA"] = str(self.tmp / "la")
+        old = self.tmp / "la" / "film-lab-models"
+        self.put("VAST-AI__UniRig/skeleton/x/model.ckpt", 700, root=old)
+        self.assertEqual(comfy.geo3d_root(), str(old))                                  # the old store, until migrated
+        self.put("diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors", 1000)
+        code, out, err = self.run_comfy("models", "--inventory")
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, r"(?m)^  unirig +blocked +1/2 files")                    # found outside ComfyUI's folders
+        (self.models / "geo3d").mkdir()
+        self.assertEqual(comfy.geo3d_root(), str(self.models / "geo3d"))
+        os.environ["FILM_GEO3D_MODELS"] = str(self.tmp / "elsewhere")
+        self.assertEqual(comfy.geo3d_root(), str(self.tmp / "elsewhere"))
+        for bad in ("{not json", json.dumps({"sets": {}, "models": [{"set": "x", "dir": "..", "folder": ".",
+                                                                      "file": "f"}]}),
+                    json.dumps({"sets": {"x": {"status": "installed"}}, "models": []})):
+            Path(comfy.GEO3D_LOCK).write_text(bad, encoding="utf-8")
+            code, out, err = self.run_comfy("models", "--inventory")
+            self.assertEqual(code, 0, err)                                              # a warning, the rest prints
+            self.assertIn("geo3d lock", err)
+            self.assertNotIn("geo3d weights", out)
+        with mock.patch.object(comfy, "GEO3D_LOCK", str(self.tmp / "none.json")):
+            self.assertIsNone(comfy.load_geo3d_lock())
+
+    def test_the_shipped_geo3d_lock_is_valid_and_names_opt_350m(self):
+        g = comfy.load_geo3d_lock()
+        self.assertIsNotNone(g)
+        self.assertEqual({n: i["status"] for n, i in g["sets"].items()},
+                         {"hunyuan3d-part": "blocked", "unirig": "blocked", "hunyuan3d-omni": "official_only",
+                          "dinov2-large": "official_only"})
+        opt = [m for m in g["models"] if m["dir"] == "facebook__opt-350m"]             # #172
+        self.assertEqual([(m["set"], m["file"], m["size"], m["optional"]) for m in opt],
+                         [("unirig", "config.json", 644, True)])
+        self.assertRegex(opt[0]["sha256"], r"^[0-9a-f]{64}$")
 
     def test_suggest_clean_never_deletes_and_never_lists_lab_files(self):
         lab = self.put("diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors", 1000)
@@ -455,3 +539,124 @@ class TestRealLock(ModelsCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRegistry(ModelsCase):
+    """#226 (+ #134): verification status per set / tool, and the candidates the lab did not install."""
+
+    def lock_with(self, **extra):
+        lock = {"comfyui": LOCK["comfyui"], "custom_nodes": [],
+                "models": [self.entry("a.safetensors", b"x" * 10)], "sets": {"edit-set": {"license": "test"}}}
+        for k, v in extra.items():
+            if k == "set":
+                lock["sets"]["edit-set"].update(v)
+            else:
+                lock[k] = v
+        self.n_locks = getattr(self, "n_locks", 0) + 1
+        p = self.tmp / f"reg{self.n_locks}.json"
+        p.write_text(json.dumps(lock), encoding="utf-8")
+        return str(p)
+
+    def refused(self, path, text):
+        code, _, err = self.run_comfy("models", "--lock", path)
+        self.assertEqual(code, 2, err)
+        self.assertIn(text, err)
+
+    def test_registry_fields_are_checked(self):
+        ok = {"status": "verified_local", "decision": "default", "commercial": "conditional", "verified": "2026-12-01",
+              "license_code": "MIT", "license_weights": None, "sources": ["https://example.org/x"], "evidence": "r.md"}
+        self.assertIsNone(comfy.registry_problem(ok))
+        self.assertIsNone(comfy.registry_problem({}))                              # every field is optional
+        self.assertIsNone(comfy.registry_problem({"status": None, "decision": "watch"}))
+        for bad, text in (({"status": "installed"}, "status 'installed': one of verified_local | official_only | "
+                                                    "community_only | research_only | blocked"),
+                          ({"decision": "maybe"}, "decision 'maybe'"), ({"commercial": True}, "commercial True"),
+                          ({"verified": "2026-13-01"}, "a date YYYY-MM-DD"), ({"verified": "yesterday"}, "a date"),
+                          ({"sources": ["http://x"]}, "https URLs"), ({"sources": "https://x"}, "https URLs"),
+                          ({"license_code": ""}, "license_code must be"), ({"status": "blocked"}, "needs a reason"),
+                          ({"decision": "rejected"}, "decision rejected needs a reason"),
+                          ({"decision": "removed", "reason": " "}, "reason must be")):
+            with self.subTest(bad=bad):
+                self.assertIn(text, comfy.registry_problem(bad))
+                self.refused(self.lock_with(set=bad), "sets.edit-set: ")
+        self.assertIsNone(comfy.registry_problem({"status": "blocked", "reason": "no sm_120 kernel"}))
+
+    def test_candidates_are_checked_and_can_never_be_fetched(self):
+        cand = {"name": "sam-x", "title": "SAM X", "status": "research_only", "decision": "planned", "installed": False}
+        p = self.lock_with(candidates=[cand])
+        code, out, err = self.run_comfy("models", "--lock", p)
+        self.assertIn(code, (0, 1), err)                                           # the lock loads
+        for bad, text in (([dict(cand, installed=True)], "installed must be false"),
+                          ([{k: v for k, v in cand.items() if k != "installed"}], "installed must be false"),
+                          ([dict(cand, hf={"repo": "a/b", "path": "f"})], "hf belong to a lock set"),
+                          ([dict(cand, file="x.safetensors", size=3)], "file, size belong to a lock set"),
+                          ([dict(cand, name="edit-set")], "already a set, a tool or a candidate"),
+                          ([cand, dict(cand)], "already a set, a tool or a candidate"),
+                          ([dict(cand, name="bad name")], "candidates[0].name"),
+                          ([dict(cand, status="blocked")], "status blocked needs a reason"),
+                          ({"sam-x": cand}, "'candidates' must be a list"), (["sam-x"], "must be an object")):
+            with self.subTest(text=text):
+                self.refused(self.lock_with(candidates=bad), text)
+        self.hf({})
+        for yes in ((), ("--yes",)):
+            code, out, err = self.run_comfy("models", "--lock", p, "--fetch", "sam-x", *yes)
+            self.assertEqual(code, 2, err)
+            self.assertIn("a registry candidate (status research_only, decision planned), not installed", err)
+            self.assertIn("nothing to download", err)
+        self.assertEqual(list(self.models.rglob("*")) if self.models.exists() else [], [])
+
+    def test_the_shipped_registry(self):
+        """Every set and tool of the real lock is classified; the rejected ones say why; nothing here is fetchable."""
+        lock = comfy.load_lock()
+        sets = {m["set"] for m in lock["models"]}
+        self.assertEqual(sets, set(lock["sets"]), "every set has a registry entry")
+        for name, info in lock["sets"].items():
+            self.assertEqual(info["status"], "verified_local", name)
+            self.assertIn(info["commercial"], comfy.REG_COMMERCIAL, name)
+            self.assertTrue(info["evidence"], name)
+        self.assertEqual((lock["sets"]["pixal3d"]["decision"], lock["sets"]["trellis2"]["decision"]),
+                         ("default", "fallback"))
+        tools = {t["name"]: t for t in lock["tools"]}
+        self.assertEqual((tools["autoremesher"]["decision"], tools["quadwild-bimdf"]["decision"],
+                          tools["ftetwild"]["status"]), ("default", "rejected", "official_only"))
+        cands = {c["name"]: c for c in lock["candidates"]}
+        for name in ("sam-3.1", "marigold-iid"):                                   # #134: registered, never fetched
+            self.assertEqual((cands[name]["decision"], cands[name]["installed"], cands[name]["verified"]),
+                             ("planned", False, None), name)
+            self.assertNotIn(name, sets)
+        for name in ("hunyuan3d-2.1-paint", "sampart3d", "tripo-commercial", "safe-hair"):
+            self.assertEqual((cands[name]["status"], cands[name]["decision"]), ("blocked", "rejected"), name)
+        for name in ("im2haircut", "neural-haircut", "difflocks", "gaussian-haircut", "partfield"):
+            self.assertEqual((cands[name]["status"], cands[name]["commercial"], cands[name]["decision"]),
+                             ("research_only", "no", "rejected"), name)
+        self.assertIsNone(cands["rife"]["status"])                                 # not classified yet
+        for c in lock["candidates"]:
+            self.assertTrue(c["reason"], c["name"])
+            self.assertTrue(c["evidence"], c["name"])
+        unchecked = [c["name"] for c in lock["candidates"] if c["verified"] is None]
+        self.assertIn("partfield", unchecked, "third-party claims stay marked as not checked by the lab")
+
+    def test_inventory_prints_the_registry(self):
+        self.put("diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors", 1000)
+        code, out, err = self.run_comfy("models", "--inventory")
+        self.assertEqual(code, 0, err)
+        self.assertIn("registry (kind, name, status, decision, commercial, verified, reason", out)
+        self.assertRegex(out, r"(?m)^  set +pixal3d +verified_local +default +conditional +2026-12-01$")
+        self.assertRegex(out, r"(?m)^  tool +quadwild-bimdf +verified_local +rejected +conditional +2026-12-01  .*#211")
+        self.assertRegex(out, r"(?m)^  geo3d +unirig +blocked +watch +unknown +2026-12-01  .*spconv")
+        self.assertRegex(out, r"(?m)^  candidate +sam-3\.1 +research_only +planned +unknown +- +SAM License")
+        self.assertRegex(out, r"(?m)^  candidate +rife +- +watch +unknown +- ")
+        code, out, err = self.run_comfy("models", "--suggest-clean")               # the registry belongs to --inventory
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("registry (", out)
+
+    def test_models_md_lists_the_registry(self):
+        """docs/MODELS.md "Registry model local" names every set, tool, geo3d set and candidate with its status."""
+        text = (REPO / "docs" / "MODELS.md").read_text(encoding="utf-8")
+        sec = text[text.index("## Registry model local"):text.index("## Blender (render 3D local)")]
+        lock, glock = comfy.load_lock(), comfy.load_geo3d_lock()
+        for kind, name, info in comfy.registry_rows(lock, glock):
+            row = next((l for l in sec.splitlines() if l.startswith(f"| `{name}` |")
+                        and f"| {info.get('status') or 'chưa xếp'} | {info.get('decision') or '–'} |" in l), None)
+            self.assertIsNotNone(row, f"{kind} {name}: no row with its status and decision in docs/MODELS.md")
+            self.assertIn(f"| {info.get('verified') or 'chưa kiểm'} |", row, name)

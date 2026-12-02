@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-02
+
+Bản cuối của dòng 1.x. Không đổi mã so với 1.7.0; từ đây `main` phát triển V2 và bản phát hành kế tiếp là 2.0.0.
+- Chốt V1: `docs/RELEASING.md` mục "Dòng phiên bản" (1.x đóng ở v1.7.1; sửa lỗi khẩn cho 1.x làm trên nhánh tách từ tag
+  `v1.7.1`; V2 phát hành từ `v2.0.0`).
+- Sửa tài liệu: `docs/MODELS.md` trỏ tới ghi chú nghiên cứu model local trong repo thay vì một nhánh đã xoá; dòng
+  `comfy.py models --inventory` trong `CLAUDE.md` bỏ cụm lặp.
+- Sau 1.7.0 (không thuộc mã): `opt-350m/config.json` đã chép vào thư mục model dùng chung trên máy chủ lab (#172); mọi
+  issue còn mở nằm ở mốc `V2`.
+
 ## [1.7.0] - 2026-12-02
 
 ### Đợt 3 – dọn issue trước khi chốt mốc (2026-12-02)
@@ -747,7 +757,8 @@ Claude Code cloud với BytePlus ModelArk và cinecode.
 - N agent tạo ảnh song song có thể vượt trần ngân sách tối đa N−1 request.
 - Lồng tiếng tiếng Việt chạy local (#8) chưa có.
 
-[Unreleased]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/danny-exnodes/claude-film-lab/compare/v1.4.0...v1.5.0

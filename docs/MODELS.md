@@ -142,7 +142,7 @@ Nguồn chuẩn là hai lock: `tools/comfy/comfy.lock.json` (`sets`, `tools`, `c
   `community_only` · `research_only` chỉ nghiên cứu / phi thương mại / giấy phép riêng chưa đọc · `blocked` không chạy
   được ở lab · "chưa xếp" = `null`.
 - `verified` = ngày lab chạy/đo hoặc đọc giấy phép. **"chưa kiểm" = lời của nguồn ngoài** (nghiên cứu ngoài
-  ngày 2026-12-02 về hệ model local cho V2, chưa kiểm chứng, nằm trên nhánh claude/v2-cleanup; hoặc issue): coi là đầu
+  ngày 2026-12-02 về hệ model local cho V2, chưa kiểm chứng: `docs/superpowers/research/2026-12-02-v2-local-model-research.md`; hoặc issue): coi là đầu
   mối, kiểm lại repo, model card và giấy phép của đúng revision trước khi dựa vào.
 - `commercial`: chỉ ghi `yes` khi giấy phép đã được đọc; `unknown` = **đọc model card trước khi dùng thương mại**.
 - Ứng viên (`candidates`) không có file hay nguồn tải trong lock: `models --fetch <tên>` từ chối, không tải gì. SAM 3.1

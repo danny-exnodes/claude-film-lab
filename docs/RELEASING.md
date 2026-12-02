@@ -44,3 +44,13 @@ không được yêu cầu, và không bao giờ từ phiên cloud.
 | `v1.5.0` | commit merge của PR `Release v1.5.0` (2026-11-26) | Claude tạo từ phiên local, theo yêu cầu trực tiếp của chủ dự án |
 | `v1.6.0` | commit merge của PR `Release v1.6.0` (2026-11-27) | Claude tạo từ phiên local, theo yêu cầu trực tiếp của chủ dự án |
 | `v1.7.0` | commit merge của PR `Release v1.7.0` (2026-12-02) | Claude tạo từ phiên local, theo yêu cầu trực tiếp của chủ dự án |
+| `v1.7.1` | commit merge của PR `Release v1.7.1` (2026-12-02) | bản cuối của dòng 1.x; Claude tạo từ phiên local, theo yêu cầu trực tiếp của chủ dự án |
+
+## Dòng phiên bản
+- **1.x (V1) đóng ở `v1.7.1`** (2026-12-02): pipeline 2.5D nhiều lớp, `method: layers|seedance|code|blender`, công cụ local
+  Blender/ComfyUI và nền M0/M1 của V2. Không thêm tính năng vào 1.x nữa.
+- Sửa lỗi khẩn cho 1.x: tách nhánh `release/1.x` từ tag `v1.7.1`, phát hành `v1.7.z` theo đúng quy trình trên; không
+  cherry-pick tính năng V2 về.
+- **V2** phát triển trên `main`. Bản phát hành đầu là `v2.0.0`, khi các mốc của spec
+  `docs/superpowers/specs/2026-12-01-film-lab-v2-design.md` đạt tiêu chí nghiệm thu mà chủ dự án chốt; trước đó có thể
+  dùng bản thử `v2.0.0-alpha.N` (đánh dấu pre-release trên GitHub).

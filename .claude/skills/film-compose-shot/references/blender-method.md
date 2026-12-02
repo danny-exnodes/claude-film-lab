@@ -279,6 +279,39 @@ dùng cho sinh vật nữa.
 6. **Màu**: UV từ lưới đã retopo, vẽ hoặc chiếu từ nhiều góc; màu chiếu một góc từ concept **chỉ để duyệt nhanh** (mặt
    khuất bị kéo vệt), không dùng cho shot. Cận mặt: dựng/điêu khắc đầu riêng (mặt của mesh AI chỉ vài nghìn đỉnh).
 
+**Thân sản xuất high → low (V2-B1, #242; CPU, không khoá GPU).** Khi sinh vật cần thân quad kín để rig Rigify, bake và
+groom (Chúc Long): phôi thô → remesh solid cho kín (bước ComfyUI `RemeshMesh` + voxel lại, chưa có trong lõi) → rồi hai
+lệnh lõi:
+```
+python tools/blender/blender.py retopo <c>_hero_v<NN>.glb --out <dir>/retopo_v01 [--faces 70000] [--adaptivity 1] \
+    [--labels regions.npz --drop-labels horn_l,horn_r]
+python tools/blender/blender.py uv <dir>/retopo_v01/<c>_v<NN>_retopo.blend --out <dir>/uv_v01 --regions uv_regions.json
+python tools/blender/blender.py uv <thân>.blend --object <TÊN> --regions uv_regions.json --check-only --out <dir>/uvcheck_v01
+```
+- `retopo` gọi AutoRemesher CLI đã đăng ký trong `tools/comfy/comfy.lock.json` (không tự tải). Đọc `retopo.json`: `manifold`
+  phải `true`, mặt tự cắt < 1 %, dải đầu có cạnh trung vị nhỏ hơn thân (Chúc Long: 0,16 m so với 0,31 m), h95 < 0,5 % chiều
+  dài (max lớn là phần `--drop-labels` đã bỏ). Số đo chuẩn (hero Chúc Long 1,11 M mặt, 70k, adaptivity 1): 46 884 mặt
+  (43 972 quad) manifold 1 mảnh, 209 mặt tự cắt, ~95 s remesher + 15 s Blender; bản thí nghiệm: 46 572 mặt, 196 mặt tự cắt.
+- `uv_regions.json` (trục Blender, mét; vùng đầu tiên khớp thắng, vùng không `box` nhận phần còn lại):
+  `{"front": "-Y", "regions": [{"name": "legs", "kind": "limb", "box": {"z": [null, 4.2], "y": [null, 12]}}, {"name":
+  "head", "kind": "head", "box": {"y": [null, -17]}, "res": 4096, "px_per_m": 200, "chart_m2": 25, "split": {"y": -23.5}},
+  {"name": "tail", "kind": "tube", "box": {"y": [9, null]}, "seg": 12}, {"name": "trunk", "kind": "tube", "seg": 12}]}`.
+  Đọc `uv.json`: đầu ≥ 200 px/m, `overlap_px` phải 0 (#220: texel hai đảo cùng phủ làm bake ghi đè và Deform Curves on
+  Surface không bám mà không báo lỗi), `select_mismatch` rỗng (#212), `fold_px` càng nhỏ càng tốt (mảng tự gấp: tấm mỏng
+  chưa tách mặt). Số đo chuẩn: đầu 211 px/m (p05 199), giãn p95 đầu 1,17 · thân 1,38 · chân 1,54 · đuôi 1,61, 0 texel
+  chồng, 4 tile 4K cho đầu + 3 tile 2K. Đường bụng lấy theo pháp tuyến hướng xuống (bản thí nghiệm lấy theo màu bake).
+- Pack theo nhóm luôn ở chế độ chọn MẶT và ẩn mặt ngoài nhóm; mọi script UV khác phải làm như vậy (#212).
+- Bake màu/normal từ lưới nguồn cần Cycles (khoá GPU): bước sau, ngoài hai lệnh này.
+- Mảnh rời vùng đầu (râu, lọn bờm) là chi tiết, không phải rác (#223): `mesh-clean|mesh-prep --keep-zone zones.json`. Trên
+  phôi Chúc Long: râu mất 7,9 % → 0,9 % diện tích, bờm 5,6 % → 0,2 %, mảnh rời ≥ 100 tam giác giữ 7/17 → 16/17 (bản sạch
+  của thí nghiệm: râu 58,5 %, bờm 29,1 %, 6/17). Phần mất do remesh solid (voxel 0,06 m) chưa sửa ở lõi.
+- Rigify `limbs.spline_tentacle` (rig Rigify dựng tay, không phải `auto-rig` của lõi – lõi tự dựng xương, không dùng
+  Rigify): sau khi generate, đặt mọi thuộc tính `IK_FK` của rig = 1,0 (FK) **trước** khi skin/parent mắt, răng, sừng;
+  spline-IK mặc định không trùng tư thế nghỉ (đầu lệch ~4 m trên con 60 m, #206).
+- Đo xuyên (lông, lưỡi, râu vào thân) bằng `phoi.penetration_report(points, V, F)` trên collider **đã biến dạng**: voxel
+  đặc + distance transform, hoặc `method="winding"`; không dùng tia chẵn/lẻ hay pháp tuyến mặt gần nhất (#216: sai trên
+  lưới AI tự cắt).
+
 **Giấy phép:** trọng số Hunyuan3D 2.1 theo *Tencent Hunyuan 3D 2.1 Community License* – **không áp dụng ở EU, Anh, Hàn
 Quốc**, thương mại có điều kiện. Mọi model dựng từ phôi ghi một dòng `ASSETS.md`: nguồn `hunyuan3d` (file phôi + seed),
 giấy phép `Tencent Hunyuan 3D 2.1 Community` (`docs/MODELS.md`, `THIRD_PARTY.md`).

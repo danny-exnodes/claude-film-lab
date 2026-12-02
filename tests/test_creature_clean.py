@@ -179,5 +179,74 @@ class TestMeshPrepKind(helpers.TmpDirCase, unittest.TestCase):
         self.assertIn("mesh-clean", rep["next"])
         self.assertIn("project_paint.py", rep["next"])
 
+class TestKeepZone(CleanCase):
+    """Issue #223: loose parts of the head (whiskers, mane locks) are detail, not debris."""
+
+    def zones(self, data=None):
+        p = self.tmp / "zones.json"
+        p.write_text(json.dumps(data if data is not None else
+                                {"zones": [{"name": "head", "box": {"y": [-1.0, -0.2]}}]}), encoding="utf-8")
+        return p
+
+    def test_mesh_clean_and_mesh_prep_pass_the_zone(self):
+        z = self.zones()
+        code, so, err = self.cli("mesh-clean", self.raw, "--out", self.out, "--keep-zone", z, "--keep-min-verts", 12)
+        self.assertEqual(code, 0, err)
+        (call,) = self.calls()
+        rest = call[call.index("--") + 1:]
+        self.assertEqual(rest[rest.index("--keep-zone") + 1], str(z))
+        self.assertEqual(rest[rest.index("--keep-min-verts") + 1], "12")
+        code, so, err = self.cli("mesh-prep", self.raw, "--out", self.tmp / "prep", "--keep-zone", z, "--dry-run",
+                                 "--no-turntable")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"--keep-zone {z} --keep-min-verts 30", so)
+        code, so, err = self.cli("mesh-prep", self.raw, "--out", self.tmp / "prep", "--dry-run", "--no-turntable")
+        self.assertNotIn("--keep-zone", so, "without the flag the old command is unchanged")
+
+    def test_bad_zone_files_are_refused(self):
+        for data, text in (({"zones": []}, "no zone"), ({"zones": [{"name": "h"}]}, "exactly one of box or near"),
+                           ({"zones": [{"name": "h", "box": {"y": [1, 0]}}]}, "lo < hi")):
+            code, _, err = self.cli("mesh-clean", self.raw, "--out", self.out, "--keep-zone", self.zones(data))
+            self.assertEqual(code, 2, data)
+            self.assertIn(text, err)
+        code, _, err = self.cli("mesh-clean", self.raw, "--out", self.out, "--keep-zone", self.tmp / "none.json")
+        self.assertEqual(code, 2)
+        code, _, err = self.cli("mesh-clean", self.raw, "--out", self.out, "--keep-zone", self.zones(),
+                                "--keep-min-verts", 0)
+        self.assertEqual(code, 2)
+        self.assertFalse(self.out.exists())
+
+    def test_in_zones_box_and_near(self):
+        mt = helpers.load("blender/meshtopo.py", "film_meshtopo_clean")
+        P_ = np.array([[0, -0.5, 0], [0, 0.5, 0], [2, 2, 2], [2.05, 2, 2]], float)
+        zones = mt.load_zones(str(self.zones({"zones": [{"name": "head", "box": {"y": [-1, -0.2]}},
+                                                        {"name": "tip", "near": [2, 2, 2, 0.01]}]})))
+        self.assertEqual(mt.in_zones(P_, zones).tolist(), [True, False, True, False])
+        with self.assertRaises(ValueError):
+            mt.load_zones(str(self.zones({"zones": []})))
+
+    def test_scripts_count_loose_parts_on_the_welded_mesh_and_keep_zone_parts(self):
+        src = (helpers.TOOLS / "blender" / "meshclean.py").read_text(encoding="utf-8")
+        self.assertIn("np.unique(V0, axis=0, return_inverse=True)", src,
+                      "a GLB split along its UV seams must not read as thousands of loose parts (#223)")
+        self.assertIn("zone_keep(V0, lab, ids, cnt", src)
+        prep = (helpers.TOOLS / "blender" / "meshprep.py").read_text(encoding="utf-8")
+        for m in ("--keep-zone", "kept_loose", "LOOSE_GLB", "in_zones(centre[None], zones)"):
+            self.assertIn(m, prep)
+        compile(src, "meshclean.py", "exec")
+        compile(prep, "meshprep.py", "exec")
+
+    def test_welded_components_of_a_seam_split_mesh(self):
+        """The rule meshclean.py applies, on numpy: two triangles of ONE quad stored with split vertices are one
+        part once the labels are taken on the position-welded mesh."""
+        V0 = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 0, 0], [1, 1, 0], [0, 1, 0]], float)
+        E = np.array([[0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3]])
+        self.assertEqual(len(np.unique(mc.components(6, E))), 2, "unwelded: each triangle is its own part")
+        _, weld = np.unique(V0, axis=0, return_inverse=True)
+        weld = weld.reshape(-1)
+        lab = mc.components(int(weld.max()) + 1, weld[E])[weld]
+        self.assertEqual(len(np.unique(lab)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

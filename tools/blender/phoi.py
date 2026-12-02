@@ -1005,3 +1005,99 @@ def save_plan(path_npz, path_json, plan, V, extra=None):
         json.dump(data, f, indent=1, ensure_ascii=False)
         f.write("\n")
     os.replace(tmp, path_json)
+
+
+# ------------------------------------------------------------------ penetration (issue #216)
+# How deep does a point (a hair root, a tongue vertex, a whisker guide) sit inside a collider? On an image-to-3D
+# mesh two cheap answers are WRONG: even/odd ray counting (the head of Chuc Long has 146 self-intersecting faces:
+# where two shells overlap a ray crosses the surface twice and the point counts as outside) and "below the nearest
+# face along its normal" (inner faces of an overlap point the other way: phantom depths up to 7 m were measured).
+# The two measures here do not care how the surface is stitched:
+#   solid_depth:    the DEFORMED collider rasterised to a solid voxel grid (voxelize_solid: surface, closed by one
+#                   voxel, interior filled), then a Euclidean distance transform -> signed depth with one voxel of
+#                   error, any number of points for free once the grid exists;
+#   winding_number: the generalised winding number (sum of the solid angles of every triangle / 4 pi): >= 0.5 inside,
+#                   also inside an overlap (there it is ~2); exact for a closed soup, O(points x triangles).
+def solid_field(V, F, voxel=None, pad=3, max_voxels=80e6):
+    """-> {"depth": float32 grid, "origin", "voxel", "shape", "solid_voxels"}: depth > 0 inside the solid (metres to
+    the nearest outside voxel), < 0 outside (minus the distance to the solid). V, F: the collider as it is posed NOW
+    (apply the armature first). voxel default: longest side / 300."""
+    from scipy import ndimage
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64)
+    if voxel is None:
+        voxel = float(np.ptp(V, axis=0).max()) / 300.0 or 1e-6
+    solid, lo, _ = voxelize_solid(V, F, voxel, pad=pad, max_voxels=max_voxels)
+    inside = ndimage.distance_transform_edt(solid) * voxel
+    outside = ndimage.distance_transform_edt(~solid) * voxel
+    depth = np.where(solid, inside - 0.5 * voxel, -(outside - 0.5 * voxel)).astype(np.float32)
+    return {"depth": depth, "origin": np.asarray(lo, np.float64), "voxel": float(voxel), "shape": solid.shape,
+            "solid_voxels": int(solid.sum())}
+
+
+def solid_depth(field, P):
+    """Signed depth of each point in a solid_field (trilinear; a point outside the grid is far outside: -inf)."""
+    from scipy import ndimage
+    P = np.asarray(P, np.float64).reshape(-1, 3)
+    g = (P - field["origin"]) / field["voxel"] - 0.5      # voxel i covers [i, i+1): its centre is at i + 0.5
+    d = ndimage.map_coordinates(field["depth"], g.T, order=1, mode="nearest")
+    out = (g < -0.5).any(1) | (g > np.array(field["shape"]) - 0.5).any(1)
+    d = d.astype(np.float64)
+    d[out] = -np.inf
+    return d
+
+
+def winding_number(P, V, F, chunk=2000000):
+    """Generalised winding number of each point against the triangle soup (van Oosterom & Strackee solid angles).
+    ~1 inside a closed outward-oriented shell, ~0 outside, ~2 where two shells overlap; |w| >= 0.5 = inside."""
+    P = np.asarray(P, np.float64).reshape(-1, 3)
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64)
+    A, B, C = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    w = np.zeros(len(P))
+    step = max(1, int(chunk // max(1, len(F))))
+    for s in range(0, len(P), step):
+        p = P[s:s + step, None, :]
+        a, b, c = A[None] - p, B[None] - p, C[None] - p
+        la, lb, lc = (np.linalg.norm(x, axis=2) for x in (a, b, c))
+        num = np.einsum("ijk,ijk->ij", a, np.cross(b, c))
+        den = (la * lb * lc + np.einsum("ijk,ijk->ij", a, b) * lc + np.einsum("ijk,ijk->ij", b, c) * la
+               + np.einsum("ijk,ijk->ij", c, a) * lb)
+        w[s:s + step] = (2.0 * np.arctan2(num, den)).sum(1) / (4.0 * np.pi)
+    return w
+
+
+def penetration_report(P, V, F, *, voxel=None, threshold=0.05, method="solid", field=None, max_voxels=80e6):
+    """Penetration of the points P into the collider (V, F as posed now). method "solid" (default): solid_field +
+    solid_depth, error about one voxel, so `threshold` should be >= voxel (the report says when it is not);
+    "winding": inside = |winding number| >= 0.5 (no depth: "deep" then counts every inside point).
+    -> {"method", "points", "inside", "inside_share", "deep" (depth > threshold), "deep_share", "depth_p50",
+    "depth_p95", "depth_max" (of the inside points), "voxel", "threshold", "notes"} + "depth" / "winding" arrays under
+    the key "arrays" (not for JSON)."""
+    P = np.asarray(P, np.float64).reshape(-1, 3)
+    notes = []
+    if method == "winding":
+        w = winding_number(P, V, F)
+        inside = np.abs(w) >= 0.5
+        rep = {"method": "winding", "points": int(len(P)), "inside": int(inside.sum()),
+               "inside_share": round(float(inside.mean()), 5) if len(P) else 0.0, "deep": int(inside.sum()),
+               "deep_share": round(float(inside.mean()), 5) if len(P) else 0.0, "depth_p50": None,
+               "depth_p95": None, "depth_max": None, "voxel": None, "threshold": threshold,
+               "notes": ["winding number: inside or not, no depth"], "arrays": {"winding": w}}
+        return rep
+    if method != "solid":
+        raise ValueError(f"method {method!r}: solid or winding")
+    field = field or solid_field(V, F, voxel=voxel, max_voxels=max_voxels)
+    d = solid_depth(field, P)
+    inside = d > 0
+    deep = d > threshold
+    if threshold < field["voxel"]:
+        notes.append(f"threshold {threshold:g} < voxel {field['voxel']:g}: depths under one voxel are noise")
+    di = d[inside]
+    return {"method": "solid", "points": int(len(P)), "inside": int(inside.sum()),
+            "inside_share": round(float(inside.mean()), 5) if len(P) else 0.0, "deep": int(deep.sum()),
+            "deep_share": round(float(deep.mean()), 5) if len(P) else 0.0,
+            "depth_p50": round(float(np.median(di)), 5) if len(di) else 0.0,
+            "depth_p95": round(float(np.percentile(di, 95)), 5) if len(di) else 0.0,
+            "depth_max": round(float(di.max()), 5) if len(di) else 0.0, "voxel": field["voxel"],
+            "threshold": threshold, "notes": notes, "arrays": {"depth": d}}

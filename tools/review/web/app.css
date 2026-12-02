@@ -618,3 +618,31 @@ button.plain { background: none; border: 0; padding: 0; min-height: 0; }
   .ptree { position: static; max-height: 40vh; }
   .vpbody, .vcmp, .compare2 .pair { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---- model viewer: mesh review tools (#78) ---- */
+.mv .panel select { width: 100%; }
+.mv .panel section > button { margin-top: 6px; width: 100%; }
+.mv-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.mv-row input[type=range] { flex: 1; min-width: 0; }
+.mv-col { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.mv-col[hidden], .mv-row[hidden] { display: none; }
+.mv-note { margin: 8px 0 0; line-height: 1.4; }
+.mv .kv dd.warn { color: var(--warn); }
+.mv .kv dd.bad { color: #ff6b6b; font-weight: 600; }
+.mv-tree { display: flex; flex-direction: column; gap: 3px; max-height: 260px; overflow: auto; }
+.mv-part { display: grid; grid-template-columns: auto 1fr auto auto; gap: 6px; align-items: center; font-size: 13px; }
+.mv-part .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mv-part button { min-height: 24px; padding: 0 7px; }
+.mv .stage .loadbar { position: absolute; left: 14px; right: 14px; top: 12px; height: 18px; border: 1px solid var(--line); border-radius: 5px; background: rgba(10, 14, 22, .7); overflow: hidden; }
+.mv .stage .loadbar[hidden] { display: none; }
+.mv .stage .loadbar i { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(94, 242, 255, .35); }
+.mv .stage .loadbar span { position: relative; display: block; font-size: 11px; line-height: 16px; text-align: center; font-family: var(--mono); }
+.mv-split { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--accent); box-shadow: 0 0 8px var(--accent); pointer-events: none; }
+.mv-split[hidden] { display: none; }
+.mv-split b { position: absolute; top: 10px; font-size: 13px; padding: 1px 7px; border-radius: 4px; background: rgba(10, 14, 22, .75); color: var(--accent); }
+.mv-split b:first-child { right: 8px; }
+.mv-split b:last-child { left: 8px; }
+.mv-concept { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: .5; pointer-events: none; }
+.mv-concept[hidden] { display: none; }
+.mv-ruler { position: absolute; right: 14px; bottom: 12px; font-size: 12px; font-family: var(--mono); color: var(--warn); background: rgba(10, 14, 22, .7); padding: 3px 8px; border-radius: 5px; pointer-events: none; max-width: 80%; }
+.mv-ruler[hidden] { display: none; }

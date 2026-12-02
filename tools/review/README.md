@@ -37,6 +37,7 @@ python tools/review/review.py up                 # docker compose up -d --build 
 python tools/review/review.py up --tunnel tailscale     # hoặc --tunnel cloudflared
 python tools/review/review.py up --no-ngrok      # không tunnel, chỉ xem tại máy: http://127.0.0.1:8790
 python tools/review/review.py url                # URL công khai đang chạy
+python tools/review/review.py url --file <build>/<file> [--local] [--inline]   # link tải sẵn (?dl=1) của một file đã publish
 python tools/review/review.py status             # build, thư mục media (client ghi / container mount), monitor, watcher, tunnel
 python tools/review/review.py down               # dừng container (volume dữ liệu giữ nguyên), monitor, tunnel do `up` mở
 ```
@@ -199,11 +200,14 @@ python tools/review/review.py watch son-hai-kinh --stop
 - Trạng thái ở `out/_review/watch-<project>.json`: khởi động lại không đăng trùng. Lần đầu chỉ đăng file đổi trong
   `--since` giờ gần nhất (12), file cũ hơn chỉ đánh dấu đã thấy. Không có server: vẫn quét, đăng lại ở lần quét sau. Xuất
   GLB lỗi chỉ gửi loại lỗi cố định; chi tiết ở `out/_review/watch-<project>.log`.
+- Server tắt (#156): mỗi lượt quét hỏi cổng ghi một lần (`client.server_up()`); khi không trả lời, mp4 **chờ** (không
+  chép, không mã hoá poster/proxy 720p cho rồi bỏ). Mọi ảnh, GLB, mp4 gửi kèm khoá idempotency (build, đường dẫn, cỡ,
+  mtime): POST quá giờ mà server đã lưu thì lần gửi lại không thành bước thứ hai.
 
 ## Publish
 
 ```bash
-python tools/review/review.py publish-video <clip>.mp4 --build demo-s01 --label "H3 s01" [--title T] [--project P] [--tag engine=comfy-h3] [--open]
+python tools/review/review.py publish-video <clip>.mp4 --build demo-s01 --label "H3 s01" [--title T] [--project P] [--tag engine=comfy-h3] [--open] [--link]
 python tools/review/review.py publish-model <model>.glb --build thuyen --label "vỏ" [--tag look=clay] [--open]
 python tools/blender/blender.py render <shot3d.json> --out <thư mục> --review ep01-s03       # hoặc env FILM_REVIEW_BUILD
 python tools/blender/blender.py turntable preset:giot --out <thư mục> --review giot-tt
@@ -221,6 +225,16 @@ python tools/comfy/comfy.py run h3-i2v --image <start>.png --prompt "..." --out 
   thành `<tên>-2`, `-3`… Chạy lại cùng build id với `restart` (bản demo làm vậy) thì các bước cũ bị thay.
   `Review(..., append=True)`: bước không mang số, server đánh số tiếp (watcher). `Review(..., link=True)` hard-link
   (chỉ cho file không bao giờ đổi; khác ổ thì chép).
+- `publish-video --link` (#106): hard-link file vào thư mục media thay vì chép (bản cuối vài GB không tốn thêm chỗ). Chỉ
+  dùng cho file không bao giờ bị ghi đè tại chỗ; khác ổ với thư mục media thì vẫn chép (lệnh in `hard link` hoặc
+  `copied`). `url --file <build>/<file>` (hoặc đường dẫn trong thư mục media; lặp lại được) in
+  `<URL công khai>/media/<đường dẫn>?dl=1`; không có tunnel thì in link `127.0.0.1:8790` và thoát 1 (`--local`: thoát 0);
+  `--inline` bỏ `?dl=1`; file không nằm trong thư mục media bị từ chối (mã 2).
+- **Gửi lại không nhân đôi** (#156): `step()`, `render()`, `video()` nhận `key=` (khoá idempotency, header
+  `X-Film-Review-Key`, `client.event_key(...)`); server lưu một khoá của cùng build và loại sự kiện đúng một lần (bảng
+  `ingest_keys`, cùng transaction với sự kiện, giữ 7 ngày / 20 000 khoá) và trả `{"ok": true, "duplicate": true}` cho lần
+  gửi lại; server cũ bỏ qua header. `video()` giữ poster và proxy 720p đã tạo cho một file (cùng đường dẫn, cỡ, mtime)
+  suốt đời đối tượng `Review`: POST lỗi rồi gọi lại không chạy ffmpeg lần nữa.
 - Tag `project`/`episode`/`shot` của `--review` suy từ đường dẫn (`client.path_tags`) chỉ khi file nằm trong lab (checkout
   này hoặc checkout chính; đường dẫn tương đối tính từ lab): dự án là thư mục ngay dưới `out/` hoặc `projects/` của lab
   (không bắt đầu bằng `_`), không bao giờ là tên thư mục bên ngoài (tên người dùng, `Desktop`…).
@@ -239,8 +253,23 @@ cũ bị huỷ ngay khi tải xong và không bao giờ hiện chồng lên tran
   hiện ra bằng nét cyan phát sáng (EdgesGeometry, vẽ dần ~1 s) rồi chuyển thành khối có vật liệu; máy quay tự xoay chậm;
   nhật ký bước ("Bước 7/10 · arms · +64 đỉnh · 2.1 s"); **Trực tiếp** theo bước mới khi đang dựng; thanh kéo bước,
   **Phát lại** với tốc độ 0.5–4×.
-- **Xem model** (`#/model/<id>`): GLB mới nhất (hoặc bước bất kỳ), xoay/phóng/dời (chuột hoặc cảm ứng), tự xoay, đặc /
-  khung dây / pháp tuyến / đất sét, nền và ánh sáng, thống kê, phát hoạt hình có trong GLB.
+- **Xem model** (`#/model/<id>`): GLB mới nhất (hoặc bước bất kỳ), xoay/phóng/dời (chuột hoặc cảm ứng), tự xoay, nền và
+  ánh sáng, thống kê, phát hoạt hình có trong GLB. Để **duyệt lưới** (#78; chỉ dùng three.js đã vendor):
+  - **Hiển thị**: Đặc, Khung dây, **Dây trên khối**, Pháp tuyến, Đất sét, **UV checker** (ô A1…H8, mesh không có UV tô
+    hồng), **Lỗi lưới** (cạnh hở đỏ, cạnh dùng chung hơn hai mặt cam, mỗi khối rời một màu; tính trong trình duyệt trên
+    GLB đang xem, đỉnh hàn theo vị trí, tối đa 1,5 triệu tam giác), kênh texture **Màu gốc / Độ nhám / Normal map / Màu
+    đỉnh**.
+  - **Góc nhìn**: Trước / Bên / Trên / 3/4, camera **Trực giao**. **Công cụ**: **Mặt cắt** (trục X/Y/Z, thanh kéo, lật),
+    **Thước + người 1,7 m** (chiều cao, rộng, sâu, bội số chiều cao người), **Xương** (GLB có rig).
+  - **Các phần (mesh)**: bật/tắt từng mesh, ◎ cô lập một phần. **So sánh A/B**: hai bước của build, chung camera, vạch
+    chia kéo được. **Phủ concept**: ảnh concept của bước (`stats.concept`, `publish-model --concept`) phủ lên góc Trước
+    trực giao, chỉnh độ mờ; IoU bóng ở Thống kê.
+  - **Thống kê** thêm số của sidecar (`stats.mesh_summary`): cạnh hở, cạnh non-manifold, tam giác suy biến, khối rời, kín,
+    UV, tam giác vẽ so với ngân sách, đỉnh lạc (màu cảnh báo). Bản xem trước nhẹ là GLB của bước; **Tải bản đầy đủ** tải
+    `stats.full_glb`; thanh tiến độ tải theo byte.
+  - Link sâu: `#/model/<id>?step=<n>&ab=<n>&cam=front|side|top|34&mode=<chế độ>&ortho=1`.
+  - Chưa có: vẽ đoạn cạnh lỗi lấy từ sidecar (hiện tính lại trong trình duyệt), UV checker cho từng bộ UV thứ hai, mặt cắt
+    có nắp, phủ concept theo từng góc (chỉ một ảnh), so sánh A/B giữa hai build khác nhau.
 - **Thư viện ảnh** (`#/images/<id>`): mục "Thư viện ảnh".
 - **Dòng thời gian** (`#/timeline/<id>`): track video (clip nối nhau, kéo mép để cắt đầu/cuối, kéo thân để đổi thứ tự),
   track tiếng (dạng sóng giải mã bằng WebAudio), track đánh dấu (khung đầu/cuối của mỗi clip + đánh dấu của bạn), đầu
@@ -262,6 +291,14 @@ từ chối (400). Giữ có giới hạn: ≤ 500 build (build cập nhật lâ
 2 giây nằm trong bộ nhớ; bảng `metrics_min` (t, JSON trung bình 1 phút) giữ 24 giờ, xoá dần khi ghi phút mới. API:
 `/api/metrics?window=10m|24h`, `/api/comfy`, `/api/tags`.
 
+**Tải công khai** (#156): `/api/builds`, `/api/tree`, `/api/assets…`, `/api/videos`, `/api/renders` được cache theo
+"phiên bản dữ liệu" (mỗi sự kiện đã lưu và mỗi lần sửa `_projects.json`, `pipelines.json`, file tag là một phiên bản
+mới): nhiều người mở cùng trang chỉ tính một lần. Khoá cache là JSON của các đoạn đường dẫn đã giải mã cộng đúng các
+tham số mà route đọc (`archived, asset, build, episode, kind, project, shot`); đoạn đường dẫn chứa `/` hay `\` sau khi
+giải mã (`%2F`) bị từ chối 404 trước khi tra cache. Tối đa `API_HEAVY` (2) lượt tính cùng lúc; request chờ quá
+`API_WAIT` (10 s) nhận 503 + `Retry-After: 2`, nên tải công khai không chặn cổng ghi. `/api/health` có `api_cache`
+(`hits`, `misses`, `busy`, `size`).
+
 **Nâng cấp DB cũ** (`PRAGMA user_version` 2, tự chạy một lần khi server mới khởi động, một transaction): dựng lại bảng
 `builds` không còn CHECK trên kind và có cột `tags` (khoá ngoại tắt trong lúc dựng lại, bước/render/job giữ nguyên), suy tag
 cho mọi build cũ (`infer_tags`), thêm `steps.meta` và các cột chi tiết của `jobs`. Tiêu đề cũ không bị sửa (tên hiển thị
@@ -282,5 +319,9 @@ GPU, log ComfyUI từ worktree, `web/tags.js` (lọc AND/OR, gom nhóm, trạng 
 `tests/test_review_hardening.py`: tag đường dẫn chỉ trong lab, URL cloudflared, nhiều tunnel và `down`, pid không kiểm
 được, `_tags.json` hỏng, chép file không ghi đè, tên nhóm là khoá object JS (server, client, `tags.js` bằng node), seed
 lớn hơn 2⁵³, dừng watcher cả cây.
+`tests/test_review_load.py` (#156): cache theo phiên bản dữ liệu, 503 khi bận, khoá cache không va chạm (`%2F`), khoá
+idempotency (kể cả sau khi mở lại DB), client `key=` và poster/proxy được giữ, watcher khi server tắt.
+`tests/test_review_viewer.py` (#78): phần thuần của các chế độ duyệt lưới chạy bằng node (lỗi lưới của hộp hở, UV
+checker, mặt cắt, vạch chia A/B, thước, dòng thống kê sidecar, cô lập, link sâu) và kiểm nguồn `viewer.js`.
 `tests/test_review_watch.py`: watcher với thư mục giả, client giả và Blender giả (ảnh/mp4/GLB, bỏ chuỗi khung, Decimate,
 trạng thái, lần đầu, thử lại), với client thật, `review.py watch`.

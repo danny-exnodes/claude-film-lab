@@ -10,6 +10,7 @@ import helpers
 from test_blender import FAKE, make_exe
 
 MT = helpers.load("blender/meshtopo.py", "film_meshtopo_t")
+UC = helpers.load("blender/uvcheck.py", "film_uvcheck_t")
 bl = helpers.load("blender/blender.py", "film_blender_cli_retopo")
 RU = next(m for m in bl._cli_modules() if m.__name__.endswith("retopouv"))
 
@@ -303,7 +304,180 @@ class TestRetopoCli(RetopoCase):
         self.assertIn("bmesh exploded", err)
 
 
+def quad_tris(p0, du, dv, uv0, uu, uvv, v0=0):
+    """Two triangles of a parallelogram: 3D corner p0 + sides du, dv; UV corner uv0 + sides uu, uvv."""
+    p0, du, dv, uv0, uu, uvv = (np.asarray(x, float) for x in (p0, du, dv, uv0, uu, uvv))
+    P = np.array([[p0, p0 + du, p0 + du + dv], [p0, p0 + du + dv, p0 + dv]])
+    U = np.array([[uv0, uv0 + uu, uv0 + uu + uvv], [uv0, uv0 + uu + uvv, uv0 + uvv]])
+    return P, U, np.array([[v0, v0 + 1, v0 + 2], [v0, v0 + 2, v0 + 3]])
+
+
+class TestUvCheck(unittest.TestCase):
+    def test_texel_density_and_stretch(self):
+        P, U, _ = quad_tris((0, 0, 0), (1, 0, 0), (0, 1, 0), (0.1, 0.1), (0.5, 0), (0, 0.5))
+        st = UC.stats(P, U, 1000)["all"]
+        self.assertEqual((st["texel_px_m_median"], st["stretch_p50"], st["area_m2"]), (500.0, 1.0, 1.0))
+        P2, U2, _ = quad_tris((0, 0, 0), (1, 0, 0), (0, 1, 0), (0.1, 0.1), (0.5, 0), (0, 0.25))
+        st = UC.stats(np.concatenate([P, P2]), np.concatenate([U, U2]), np.array([1000, 1000, 2000, 2000]),
+                      {"a": np.array([1, 1, 0, 0], bool), "b": np.array([0, 0, 1, 1], bool)})
+        self.assertEqual(st["a"]["stretch_p95_areaw"], 1.0)
+        self.assertEqual(st["b"]["stretch_p50"], 2.0)
+        self.assertAlmostEqual(st["b"]["texel_px_m_median"], 2000 * (0.125 ** 0.5), delta=0.1)
+        flat = UC.stats(P, U * 0, 1000)["all"]
+        self.assertEqual(flat["degenerate_uv_tris"], 2)
+        self.assertNotIn("texel_px_m_median", flat)
+
+    def test_islands_split_at_a_seam(self):
+        _, U1, T1 = quad_tris((0, 0, 0), (1, 0, 0), (0, 1, 0), (0.1, 0.1), (0.2, 0), (0, 0.2))
+        _, U2, _ = quad_tris((1, 0, 0), (1, 0, 0), (0, 1, 0), (0.3, 0.1), (0.2, 0), (0, 0.2))
+        T2 = np.array([[1, 5, 6], [1, 6, 2]])                 # shares vertices 1 and 2 with the first quad
+        joined = UC.islands(np.concatenate([T1, T2]), np.concatenate([U1, U2]))
+        self.assertEqual(len(set(joined.tolist())), 1, "same vertices, same UVs there: one island")
+        U2b = U2 + (0.3, 0.0)                                 # a seam: the shared vertices get other UVs
+        split = UC.islands(np.concatenate([T1, T2]), np.concatenate([U1, U2b]))
+        self.assertEqual(len(set(split.tolist())), 2)
+
+    def test_overlap_of_two_islands_is_counted_touching_is_not(self):
+        _, U1, T1 = quad_tris((0, 0, 0), (1, 0, 0), (0, 1, 0), (0.10, 0.10), (0.40, 0), (0, 0.40))
+        _, U2, T2 = quad_tris((2, 0, 0), (1, 0, 0), (0, 1, 0), (0.50, 0.10), (0.40, 0), (0, 0.40), v0=4)
+        U, T = np.concatenate([U1, U2]), np.concatenate([T1, T2])
+        isl = UC.islands(T, U)
+        ov = UC.overlap(U, isl, res=100)
+        self.assertEqual((ov["overlap_px"], ov["fold_px"]), (0, 0), "the two squares only touch along u = 0.5")
+        self.assertEqual(ov["tiles"]["1001"]["covered_px"], 2 * 40 * 40)
+        U[2:] -= (0.10, 0.0)                                  # now 10 x 40 texels lie under both
+        ov = UC.overlap(U, isl, res=100)
+        self.assertEqual(ov["overlap_px"], 10 * 40)
+        self.assertEqual(ov["tiles"]["1001"]["pairs"], [[0, 1, 400]])
+        self.assertTrue(ov["tris"].all())
+        self.assertFalse(ov["fold_tris"].any())
+        U[2:] += (1.0, 0.0)                                   # the second island moved to tile 1002: no overlap
+        ov = UC.overlap(U, isl, res=100)
+        self.assertEqual(ov["overlap_px"], 0)
+        self.assertEqual(sorted(ov["tiles"]), ["1001", "1002"])
+
+    def test_fold_inside_one_island(self):
+        # a strip of two quads whose second quad is folded back over the first (same island, shared UV edge)
+        _, U1, T1 = quad_tris((0, 0, 0), (1, 0, 0), (0, 1, 0), (0.10, 0.10), (0.40, 0), (0, 0.40))
+        U2 = np.array([[U1[0][1], [0.20, 0.10], [0.20, 0.50]], [U1[0][1], [0.20, 0.50], U1[0][2]]])
+        T2 = np.array([[1, 4, 5], [1, 5, 2]])
+        U, T = np.concatenate([U1, U2]), np.concatenate([T1, T2])
+        isl = UC.islands(T, U)
+        self.assertEqual(len(set(isl.tolist())), 1)
+        ov = UC.overlap(U, isl, res=100)
+        self.assertEqual(ov["overlap_px"], 0)
+        self.assertGreater(ov["fold_px"], 30 * 40 * 0.9)
+        self.assertTrue(ov["fold_tris"].any())
+
+
+UV_FAKE = r'''
+import json, os, sys
+_argv = sys.argv[1:]
+_script = _argv[_argv.index("-P") + 1] if "-P" in _argv else ""
+if _script.endswith("uv_bpy.py"):
+    with open(os.environ["FAKE_BLENDER_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(_argv) + "\n")
+    if os.environ.get("FAKE_BLENDER_FAIL") == "early":
+        print("Error: Python: Traceback ... SLIM exploded", flush=True)
+        sys.exit(1)
+    rest = _argv[_argv.index("--") + 1:]
+    out, name = rest[rest.index("--out") + 1], rest[rest.index("--name") + 1]
+    check = "--check-only" in rest
+    px = int(os.environ.get("FAKE_UV_OVERLAP", "0"))
+    os.makedirs(out, exist_ok=True)
+    files = {"blend": None if check else name + "_uv.blend", "json": "uv.json"}
+    if not check:
+        open(os.path.join(out, files["blend"]), "wb").write(b"BLENDER-fake")
+    row = {"tris": 12, "area_m2": 6.0, "texel_px_m_median": 220.0, "texel_px_m_p05": 205.0, "stretch_p50": 1.05,
+           "stretch_p95_areaw": 1.2}
+    mism = [{"step": "pack", "tile": 1001, "want": 6, "selected": 9}] if os.environ.get("FAKE_UV_MISMATCH") else []
+    rep = {"tool": "tools/blender/uv_bpy.py", "blender": "5.3.0", "object": "Body", "faces": 6, "files": files,
+           "check_only": check, "select_mismatch": mism, "slim_solved_face_share_strict": 0.99, "fallback": {},
+           "uv": {"islands": 3, "stats": {"all": row, "head": row},
+                  "tiles": {"1001": {"res": 4096, "texel_px_m_median": 220.0, "group": "head"}},
+                  "overlap": {"res": 1024, "overlap_px": px, "fold_px": 0, "faces": 2 if px else 0, "fold_faces": 0,
+                              "tiles": {"1001": {"overlap_px": px, "fold_px": 0, "fill": 0.5, "covered_px": 9}}}},
+           "env_gpu_held": os.environ.get("FILM_GPU_HELD")}
+    json.dump(rep, open(os.path.join(out, "uv.json"), "w"))
+    print("film-blender: uv: 3 islands", flush=True)
+    sys.exit(1 if mism else 0)
+'''
+
+
+class TestUvCli(RetopoCase):
+    def setUp(self):
+        super().setUp()
+        make_exe(self.bin, "blender", UV_FAKE + RETOPO_FAKE + FAKE)
+        self.blend = self.tmp / "long_v02_retopo.blend"
+        self.blend.write_bytes(b"BLENDER-fake")
+        self.regions = self.tmp / "uv_regions.json"
+        self.regions.write_text(json.dumps({"regions": [{"name": "head", "kind": "head", "box": {"y": [None, -1]}},
+                                                        {"name": "trunk", "kind": "tube"}]}), encoding="utf-8")
+        for k in ("FAKE_UV_OVERLAP", "FAKE_UV_MISMATCH"):
+            os.environ.pop(k, None)
+
+    def test_happy_path_no_gpu_no_bake(self):
+        code, so, err = self.cli("uv", self.blend, "--out", self.out, "--regions", self.regions, "--px-per-m", 250)
+        self.assertEqual(code, 0, err)
+        (call,) = self.calls()
+        self.assertEqual(call[call.index("-P") - 3], str(self.blend), "the .blend is opened by Blender itself")
+        rest = call[call.index("--") + 1:]
+        self.assertEqual(rest[rest.index("--px-per-m") + 1], "250")
+        self.assertEqual(rest[rest.index("--name") + 1], "long_v02")
+        self.assertNotIn("--check-only", rest)
+        rep = json.loads((self.out / "uv.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["tool"], "tools/blender/blender.py uv")
+        self.assertEqual(rep["warnings"], [])
+        self.assertIsNone(rep["env_gpu_held"])
+        self.assertIn("head: 220.0 px/m", so)
+        self.assertTrue((self.out / "long_v02_uv.blend").is_file())
+        self.assertFalse((self.tmp / "gpu").exists())
+
+    def test_overlap_warns_issue_220(self):
+        os.environ["FAKE_UV_OVERLAP"] = "37"
+        code, so, err = self.cli("uv", self.blend, "--out", self.out, "--check-only")
+        self.assertEqual(code, 0, err)
+        self.assertIn("WARNING: UV islands overlap: 37 texels", so)
+        self.assertIn("1001 (37 px)", so)
+        (call,) = self.calls()
+        self.assertIn("--check-only", call)
+        self.assertFalse((self.out / "long_v02_uv.blend").exists(), "--check-only writes only uv.json")
+
+    def test_selection_mismatch_fails_issue_212(self):
+        os.environ["FAKE_UV_MISMATCH"] = "1"
+        code, so, err = self.cli("uv", self.blend, "--out", self.out)
+        self.assertEqual(code, 1)
+        self.assertIn("selection mismatch while packing (#212)", so)
+
+    def test_refusals_dry_run_and_failure(self):
+        for argv, text in ((["--px-per-m", 0], "--px-per-m"), (["--overlap-res", 8], "--overlap-res"),
+                           (["--regions", self.tmp / "none.json"], "--regions")):
+            code, _, err = self.cli("uv", self.blend, "--out", self.out, *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn(text, err)
+        code, _, err = self.cli("uv", self.src, "--out", self.out)
+        self.assertEqual(code, 2, "a .glb is refused: uv works on the .blend of retopo")
+        self.assertEqual(self.calls(), [])
+        code, so, err = self.cli("uv", self.blend, "--out", self.out, "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("uv_bpy.py", so)
+        self.assertFalse(self.out.exists())
+        os.environ["FAKE_BLENDER_FAIL"] = "early"
+        code, _, err = self.cli("uv", self.blend, "--out", self.out)
+        self.assertEqual(code, 1)
+        self.assertIn("SLIM exploded", err)
+
+
 class TestScripts(unittest.TestCase):
+    def test_uv_script_packs_in_face_mode_with_the_rest_hidden(self):
+        src = (helpers.TOOLS / "blender" / "uv_bpy.py").read_text(encoding="utf-8")
+        compile(src, "uv_bpy.py", "exec")
+        for m in ("mesh_select_mode = (False, False, True)", 'select_mode = {"FACE"}', "hide_others=True",
+                  "sel_mismatch", "MINIMUM_STRETCH", "UC.overlap", "refusing:"):
+            self.assertIn(m, src)
+        for banned in ("bpy.ops.render", "bake(", "average_islands_scale()"):
+            self.assertNotIn(banned, src.split('"""', 2)[2], f"uv_bpy.py must not call {banned}")
+
     def test_blender_scripts_compile_never_overwrite_never_render(self):
         for name, must in (("retopo_bpy.py", ("refusing:", "holes_fill", "triangle_fill", "recalc_face_normals",
                                               "BVHTree", "MT.topo")),):

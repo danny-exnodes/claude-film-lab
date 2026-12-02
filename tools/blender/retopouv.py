@@ -254,6 +254,94 @@ def _retopo_claimed(a, bl, export, remesh, build, entry):
     return rep
 
 
+# ------------------------------------------------------------------ uv
+def uv_warnings(rep):
+    w = []
+    ov = rep["uv"]["overlap"]
+    if ov["overlap_px"]:
+        bad = ", ".join(f"{t} ({v['overlap_px']} px)" for t, v in ov["tiles"].items() if v["overlap_px"])
+        w.append(f"UV islands overlap: {ov['overlap_px']} texels at {ov['res']} px per tile, {ov['faces']} faces, "
+                 f"tile {bad} (#220: a bake writes them twice, Deform Curves on Surface cannot bind there)")
+    if ov.get("fold_px"):
+        bad = ", ".join(f"{t} ({v['fold_px']} px)" for t, v in ov["tiles"].items() if v.get("fold_px"))
+        w.append(f"charts fold over themselves: {ov['fold_px']} texels, {ov.get('fold_faces')} faces, tile {bad} "
+                 "(same effect as an overlap inside one island: split or re-cut those charts)")
+    for m in rep.get("select_mismatch") or []:
+        w.append(f"selection mismatch while packing (#212): {m}")
+    if rep.get("slim_solved_face_share_strict") is not None and rep["slim_solved_face_share_strict"] < 0.95:
+        w.append(f"SLIM solved only {rep['slim_solved_face_share_strict']:.1%} of the faces (strict); the rest is "
+                 f"ABF / smart project: {rep.get('fallback')}")
+    return w
+
+
+def cmd_uv(a, bl):
+    if not os.path.isfile(a.blend) or not a.blend.lower().endswith(".blend"):
+        raise bl.Refused(f"{a.blend}: give the body as an existing .blend (blender.py retopo writes "
+                         "<name>_retopo.blend)")
+    if a.regions:
+        try:
+            with open(a.regions, encoding="utf-8") as f:
+                regs = json.load(f).get("regions")
+        except (OSError, ValueError, AttributeError) as e:
+            raise bl.Refused(f"--regions {a.regions}: cannot read it ({type(e).__name__}: {e})")
+        if not isinstance(regs, list) or not regs:
+            raise bl.Refused(f"--regions {a.regions}: needs a non-empty 'regions' list")
+    if not 1 <= a.px_per_m <= 100000:
+        raise bl.Refused("--px-per-m must be 1..100000")
+    if not 64 <= a.overlap_res <= 8192:
+        raise bl.Refused("--overlap-res must be 64..8192 (texels per tile side of the overlap check)")
+    if not 1 <= a.slim_iterations <= 1000:
+        raise bl.Refused("--slim-iterations must be 1..1000")
+    bl.check_out_dir(a.out)
+    out, name = os.path.abspath(a.out), out_name(a.blend)
+    blender = bl.blender_or_fail(a.dry_run)
+    cmd = [blender, "-b", "--factory-startup", os.path.abspath(a.blend), "--python-exit-code", "1", "-P", UV_BPY, "--",
+           "--out", out, "--name", name, "--px-per-m", f"{a.px_per_m:g}", "--overlap-res", str(a.overlap_res),
+           "--slim-iterations", str(a.slim_iterations), "--thin-group", a.thin_group]
+    if a.object:
+        cmd += ["--object", a.object]
+    if a.regions:
+        cmd += ["--regions", os.path.abspath(a.regions)]
+    if a.check_only:
+        cmd.append("--check-only")
+    if a.dry_run:
+        print(show(cmd))
+        print("then: " + ("" if a.check_only else f"{name}_uv.blend + ") + f"uv.json in {a.out} (CPU, no GPU lock, "
+              "no texture bake)")
+        return 0
+    with bl.claim_out(a.out):
+        rc, _, tail = bl.run_blender(cmd, a.timeout)
+        path = os.path.join(out, "uv.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                rep = json.load(f)
+            rep["uv"]["overlap"]["overlap_px"]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise bl.Failed(f"Blender (uv) exited with {rc} and wrote no readable {path}:\n" + "\n".join(tail[-15:]))
+        rep["tool"] = "tools/blender/blender.py uv"
+        rep["warnings"] = uv_warnings(rep)
+        rep["next"] = "bake the textures from the source (Cycles, GPU lock), then blender.py auto-rig"
+        os.remove(path)
+        bl.write_json(path, rep)
+    u = rep["uv"]
+    print(f"uv {name} ({rep['object']}): {rep['faces']} faces, {u['islands']} UV islands, {len(u['tiles'])} tile(s)"
+          + ("" if a.check_only else f", SLIM solved {rep['slim_solved_face_share_strict']:.1%} of the faces (strict)"))
+    for k, v in u["stats"].items():
+        if "texel_px_m_median" in v:
+            print(f"{k}: {v['texel_px_m_median']} px/m (p05 {v['texel_px_m_p05']}), stretch p50 {v['stretch_p50']} "
+                  f"p95 {v['stretch_p95_areaw']} · {v['area_m2']} m2")
+    for t, v in u["tiles"].items():
+        o = u["overlap"]["tiles"].get(t, {})
+        print(f"tile {t} {v.get('group', '')}: {v['res']} px, {v['texel_px_m_median']} px/m, fill "
+              f"{o.get('fill')}, overlap {o.get('overlap_px')} px, fold {o.get('fold_px')} px")
+    for w in rep["warnings"]:
+        print(f"WARNING: {w}")
+    print(f"uv {name} -> {a.out} (" + ("" if a.check_only else f"{rep['files']['blend']}, ") + "uv.json)")
+    if rc != 0:
+        raise bl.Failed(f"Blender (uv) exited with {rc}:\n" + "\n".join(tail[-15:]))
+    return 0
+
+
 # ------------------------------------------------------------------ parsers (blender.py CLI module contract)
 def add_parsers(sp, common, review_arg, bl):
     q = sp.add_parser("retopo", help="sealed creature mesh -> adaptive quad body with the registered AutoRemesher CLI "
@@ -275,10 +363,27 @@ def add_parsers(sp, common, review_arg, bl):
     q.add_argument("--dry-run", action="store_true", help="print the commands, write nothing")
     q.add_argument("--timeout", type=float, default=None, help="kill each Blender step after S seconds")
 
+    q = sp.add_parser("uv", help="creature body .blend -> seams, SLIM unwrap, UDIM tiles packed per group (FACE "
+                                 "select mode), report px/m, stretch and overlapping UV islands; CPU, no bake")
+    q.add_argument("blend", help="the body .blend (e.g. <name>_retopo.blend)")
+    q.add_argument("--out", required=True)
+    q.add_argument("--object", default=None, help="the mesh object (default: most faces outside collection 'source')")
+    q.add_argument("--regions", default=None, help="uv_regions.json: boxes, kind head|tube|limb|plain, res, tiles")
+    q.add_argument("--thin-group", default="part_thin",
+                   help="vertex group of the double-sided sheets (default part_thin)")
+    q.add_argument("--px-per-m", type=float, default=200.0,
+                   help="texel density that sizes the head tiles (default 200)")
+    q.add_argument("--check-only", action="store_true", help="measure the UV layer the mesh has; change nothing")
+    q.add_argument("--overlap-res", type=int, default=1024,
+                   help="texels per tile side of the overlap check (default 1024)")
+    q.add_argument("--slim-iterations", type=int, default=30, help="SLIM iterations (default 30)")
+    q.add_argument("--dry-run", action="store_true", help="print the Blender command, write nothing")
+    q.add_argument("--timeout", type=float, default=None, help="kill Blender after S seconds")
+
     def run(fn):
         def go(a):
             utf8_stdio()
             return fn(a, bl)
         return go
 
-    return {"retopo": run(cmd_retopo)}
+    return {"retopo": run(cmd_retopo), "uv": run(cmd_uv)}

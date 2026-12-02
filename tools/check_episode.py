@@ -2005,6 +2005,7 @@ def cmd_episode(a, rep=None):
     check_creatures(ep_dir, meta, rep)
     check_creature_shots(ep_dir, meta, shots, rep)
     check_style_frames(ep_dir, meta, rep)
+    check_episode_grade(ep_dir, meta, rep)
     check_script(ep_dir, meta, rep)
     files = check_prompts(ep_dir, meta, shots, rep)
     media = a.media
@@ -2140,6 +2141,74 @@ def check_grade(g, rep):
         return
     for e in mod.validate(g):
         rep.error("style.yaml", e)
+
+
+GRADE_FILE = "grade.json"
+
+
+def check_episode_grade(ep_dir, meta, rep):
+    """#230: an episode's grade.json (the --params of tools/compose/grade.py) must pass `grade.py --check`: WARN per
+    failure, never ERROR (a grade is tuned by eye late in the episode; a broken file must be seen before the
+    render, not block a gate). The check is grade.py's own, run in this process exactly as the command line:
+        grade.py --check [--style styles/<id>] --params <episode>/grade.json [--params-frame NAME]
+    --style only when the episode's style pack has a grade: block (a partial grade.json is merged over it); a
+    "thuỷ mặc v2" file (global / frames / subject) is checked once as is and, when that passes, once per frame of
+    `frames`."""
+    import contextlib
+    import importlib.util
+    import io
+    path = os.path.join(ep_dir, GRADE_FILE)
+    if not os.path.isfile(path):
+        return
+    try:
+        spec = importlib.util.spec_from_file_location("film_grade_episode", os.path.join(LAB, "tools", "compose",
+                                                                                         "grade.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except (OSError, ImportError) as e:
+        rep.warn(GRADE_FILE, f"not checked (tools/compose/grade.py cannot be loaded: {e})")
+        return
+    base = ["--check"]
+    st = meta.get("style")
+    if isinstance(st, str) and RE_SLUG.match(st):
+        style_dir = os.path.join(LAB, "styles", st)
+        try:
+            import yaml
+            y = yaml.safe_load(read_text(os.path.join(style_dir, "style.yaml"))) or {}
+        except Exception:               # noqa: BLE001 - the style pack has its own check (check_episode.py style)
+            y = {}
+        if isinstance(y, dict) and "grade" in y:
+            base += ["--style", style_dir]
+    base += ["--params", path]
+    frames = []
+    try:
+        pj = json.loads(read_text(path))
+        if mod.is_v2(pj) and isinstance(pj.get("frames"), dict):
+            frames = sorted(str(k) for k in pj["frames"])
+    except (OSError, ValueError, AttributeError):
+        pass                            # grade.py says what is wrong with the file
+    for frame in [None] + frames:
+        argv = base + (["--params-frame", frame] if frame else [])
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = mod.main(argv)
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 1
+        except Exception as e:          # noqa: BLE001 - a crash of the grade tool is a finding, not a crash here
+            code, err = 1, io.StringIO(f"grade: {type(e).__name__}: {e}")
+        if not code:
+            continue
+        lines = [ln.strip() for ln in err.getvalue().splitlines() if ln.strip() and "note:" not in ln]
+        msg = " | ".join(lines)[:600] or f"exit {code}"
+        msg = msg[len("grade: "):] if msg.startswith("grade: ") else msg
+        msg = msg.replace(path, GRADE_FILE)
+        cmd = "python3 tools/compose/grade.py " + " ".join(
+            a if a not in (path,) else f"<episode>/{GRADE_FILE}" for a in argv).replace(LAB + os.sep, "")
+        rep.warn(GRADE_FILE, f"does not pass grade.py --check{f' (frame {frame})' if frame else ''}: {msg} "
+                             f"[{cmd}]")
+        if frame is None:
+            break                       # wrong without a frame: wrong for every frame, said once
 
 
 def style_engine(style_dir):

@@ -49,7 +49,8 @@ Một object JSON mỗi dòng, khoá cố định:
 | `cause_verified` | bool | `true` khi nguồn đã đo/tái hiện/xác nhận; `false` = suy luận |
 | `fix` | chuỗi | cách sửa đã dùng, hoặc `chưa sửa` |
 | `auto_detectable` | bool | phát hiện được bằng máy trước khi người xem không |
-| `check` | chuỗi hoặc null | lệnh/test có thật trong repo chặn được lỗi này; null = chưa có |
+| `check` | chuỗi | `eye-only`, `none`, hoặc một hay nhiều tham chiếu tới bước kiểm tự động **có thật trong repo**, cách nhau bằng ` ; ` (xem "Trường `check`"); không bao giờ null |
+| `check_note` | chuỗi hoặc null | với `eye-only`: lý do (bắt buộc); với bước kiểm: nó đo gì, còn sót gì; với `none`: thiếu bước kiểm nào hoặc vì sao không kiểm được |
 | `source` | chuỗi | nguồn (xem bảng trên), nhiều nguồn cách bằng `; ` |
 | `tags` | mảng | mã nhóm của `rules.md` viết thường (`ht`, `qt`, `sv`, `rg`, `ai`, `mq`, `bc`, `rc`, `kk`, `rd`) + chủ đề tự do: `blender`, `cycles`, `eevee`, `scatter`, `terrain`, `water`, `mist`, `render`, `ffmpeg`, `gpu`, `windows`, `qwen-edit`, `h3`, `hunyuan3d`, `trellis2`, `rig`, `colour`… |
 
@@ -57,10 +58,75 @@ Tra nhanh:
 ```
 grep -i '"optix\|cpu' docs/knowledge/failures.jsonl
 python -c "import json; [print(o['id'], o['symptom']) for o in map(json.loads, open('docs/knowledge/failures.jsonl', encoding='utf-8')) if 'rig' in o['tags']]"
-python -c "import json; [print(o['id'], o['symptom']) for o in map(json.loads, open('docs/knowledge/failures.jsonl', encoding='utf-8')) if o['auto_detectable'] and not o['check']]"
+python -c "import json; [print(o['id'], o['symptom']) for o in map(json.loads, open('docs/knowledge/failures.jsonl', encoding='utf-8')) if o['auto_detectable'] and o['check'] == 'none']"
 ```
 Câu lệnh cuối liệt kê lỗi **phát hiện được bằng máy mà chưa có kiểm tra chặn** – danh sách việc cho V2-C (Visual
 Intelligence, spec mục 7).
+
+## Trường `check` (#241, V2-43)
+Mỗi lỗi thuộc đúng một trong ba nhóm:
+
+| Giá trị | Nghĩa | Luật |
+|---|---|---|
+| tham chiếu bước kiểm | lệnh hoặc test của repo phát hiện hay chặn được lỗi | `tests/test_x.py[::tên]` hoặc `[python\|python3\|bash] tools/<file> [<lệnh con>] [--cờ …]`; nhiều tham chiếu cách nhau bằng ` ; `; từ trong `<…>` là chỗ điền |
+| `eye-only` | chỉ người xem ảnh/clip mới thấy (thẩm mỹ, nhận dạng, chi tiết model bịa) | `check_note` ghi lý do; `auto_detectable` phải là `false` |
+| `none` | chưa có bước kiểm nào | `auto_detectable: true` = ứng viên issue; `false` = bài học quy trình hoặc giới hạn model |
+
+Tham chiếu chỉ được ghi sau khi **đọc mã của công cụ** và thấy nó đo đúng triệu chứng đó; cách sửa (vd. `mesh-clean`,
+`lod-fix`) không phải bước kiểm. `python tools/knowledge.py check` (một bước của `tools/ci.sh`, test
+`tests/test_knowledge.py`) kiểm: khoá đủ và đúng kiểu, `id` duy nhất và tăng dần, file của tham chiếu tồn tại, lệnh con
+được `add_parser` đăng ký, cờ có trong mã, và bảng dưới đây khớp với DB. Sau khi sửa DB:
+`python tools/knowledge.py stats --write-readme`.
+
+Thống kê (sinh tự động, đừng sửa tay):
+
+<!-- knowledge:stats:begin -->
+| Nhóm | `check` | Số lỗi | Tỉ lệ |
+|---|---|---|---|
+| Đã có bước kiểm tự động | lệnh hoặc test có thật | 49 | 29 % |
+| Chỉ mắt | `eye-only` + lý do | 43 | 26 % |
+| Chưa có gì | `none` | 75 | 45 % |
+| Tổng | | 167 | |
+
+Trong nhóm `none` có 33 lỗi `auto_detectable: true` (máy thấy được, chưa có bước kiểm: ứng viên issue); phần còn lại là bài học quy trình hoặc giới hạn của model.
+
+| Bước kiểm | Số lỗi trỏ tới |
+|---|---|
+| `tools/blender/blender.py mesh-check` | 4 |
+| `tools/blender/blender.py motion-check` | 4 |
+| `tests/test_gpu_run.py` | 3 |
+| `tools/blender/blender.py flicker` | 3 |
+| `tools/blender/blender.py lod-check` | 3 |
+| `tools/gpu_run.py status` | 3 |
+| `tools/styleframes.py compare` | 3 |
+| `tests/test_blender_render.py` | 2 |
+| `tools/blender/blender.py check` | 2 |
+| `tools/check_episode.py episode` | 2 |
+| `tools/review/review.py status` | 2 |
+| `tests/test_blender.py` | 1 |
+| `tests/test_blender_dof.py` | 1 |
+| `tests/test_blender_motion.py` | 1 |
+| `tests/test_comfy_jobs.py` | 1 |
+| `tests/test_comfy_models.py` | 1 |
+| `tests/test_drive_sync_state.py` | 1 |
+| `tests/test_golden_v1.py` | 1 |
+| `tests/test_gpu_guard.py` | 1 |
+| `tests/test_pathsafe.py` | 1 |
+| `tests/test_review.py` | 1 |
+| `tests/test_textio.py` | 1 |
+| `tools/blender/web_glb.py check` | 1 |
+| `tools/comfy/comfy.py models` | 1 |
+| `tools/comfy/comfy.py run` | 1 |
+| `tools/compose/grade.py --check` | 1 |
+| `tools/cuda_check.py check` | 1 |
+| `tools/doctor.sh` | 1 |
+| `tools/drive_sync.py plan` | 1 |
+| `tools/gpu_health.py doctor` | 1 |
+| `tools/gpu_health.py report` | 1 |
+| `tools/jobs/jobs.py concat` | 1 |
+| `tools/review/review.py publish-model` | 1 |
+| `tools/storage.py preflight` | 1 |
+<!-- knowledge:stats:end -->
 
 ## Cách dùng
 - **Trước khi giao việc** cho agent (dựng sinh vật, bối cảnh, render dài, Qwen/H3): đạo diễn tra `rules.md` theo chủ đề và

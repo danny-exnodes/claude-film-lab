@@ -120,7 +120,7 @@ python tools/jobs/jobs.py plan <job> --scene <cảnh>.blend|--spec <shot3d.json>
 python tools/storage.py status | inventory <dir> | preflight --out <dir> --frames N [--preset P] | plan-clean <dir>   # dung lượng: plan-clean chỉ in kế hoạch, không bao giờ xoá (#129)
 python tools/geo3d/geo3d.py models [--migrate [--yes]]   # model geo3d ở ComfyUI-Shared/models/geo3d; --yes chỉ phiên chính sau khi chủ lab duyệt (#143)
 python tools/cuda_check.py check --python <venv python> [--scan <checkout>]   # quét mọi extension CUDA; thiếu sm_120/compute_120 → từ chối (#102, #152)
-python tools/comfy/comfy.py models --inventory [--suggest-clean] | --fetch <bộ> [--yes]   # kiểm kê cả trọng số geo3d và registry (status/decision); kiểm kê (chỉ đọc); tải model: không --yes chỉ in kế hoạch
+python tools/comfy/comfy.py models --inventory [--suggest-clean] | --fetch <bộ> [--yes]   # kiểm kê (chỉ đọc) cả trọng số geo3d và registry (status/decision); tải model: không --yes chỉ in kế hoạch
 python tools/comfy/comfy.py free   # chỉ POST /free: trả VRAM sau lô --keep-models dừng giữa chừng; không chạy gì
 python tools/concept.py gen <DESIGN-OPTIONS.md|jobs.json> --slug S --out-dir out/<project>/characters/<slug>/concept --ledger L [--n 2] [--dry-run] | edit <ảnh> --instruction "..." --ledger L | sheet <thư mục>   # concept khâu 3a
 python3 tools/concept.py approve <slug> <ảnh> --episode projects/<project>/<thư mục tập> [--quote "..."]   # ghi CHARACTER.md + bảng Sinh vật của tập

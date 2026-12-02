@@ -15,7 +15,9 @@ ImageCropToMask pads it by 1.1 (the subject spans 1/1.1 of the frame, the model'
 comes from MoGe-3 on that crop (MoGeGeometryToFOV, the template's way; written to the sidecar), or --fov DEG (a
 render whose lens is known: then MoGe is not loaded).
 Several views (`--views`, or `run pixal3d-mv`): --image is the FRONT, --views the LEFT,BACK,RIGHT views (in that order,
-an empty slot or '_' skips one: ',back.png'; at least one), 90 degrees apart at the same height, each whole on plain white. They are framed here
+an empty slot or '_' skips one: ',back.png'; at least one), 90 degrees apart at the same height, each whole on plain
+white, or an RGBA cut-out (a PNG with transparency: its alpha is the mask, no 235 threshold; #195: a white-furred
+subject, views cut from a dark sheet by tools/comfy/sheet_split.py --rgba). They are framed here
 at ONE common scale (the largest subject extent of all views x 1.1, each view centred on its subject; the template's
 per-view ImageCropToMask would scale a long body differently in front and side views), composited on black (the
 node's input), 1024 px, then Pixal3DMultiViewConditioning with --fov (default 20 degrees: near-orthographic rig
@@ -52,10 +54,27 @@ def parse_views(text):
     return out
 
 
-def fg_box(rgb, white):
-    """(x0, y0, x1, y1) of the non-white subject of an RGB array (rows/cols with >= 8 px, else any), or None."""
+ALPHA_CUT = 128             # an RGBA view: alpha >= this is the subject (bounding box, checks)
+
+
+def read_view(path):
+    """(rgb uint8 HxWx3, alpha uint8 HxW or None) of a view. The alpha is returned only when the file has one that
+    is used (some pixel below 255): a cut-out PNG (#195); an opaque RGBA file is a white-background view."""
     import numpy as np
-    fg = (rgb < white).any(axis=2)
+    from PIL import Image, ImageOps
+    with Image.open(path) as im0:
+        im = ImageOps.exif_transpose(im0)
+        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+            arr = np.asarray(im.convert("RGBA"))
+            if (arr[..., 3] < 255).any():
+                return arr[..., :3].copy(), arr[..., 3].copy()
+            return arr[..., :3].copy(), None
+        return np.asarray(im.convert("RGB")).copy(), None
+
+
+def mask_box(fg):
+    """(x0, y0, x1, y1) of a boolean subject mask (rows/cols with >= 8 px, else any), or None."""
+    import numpy as np
     xs, ys = np.nonzero(fg.sum(0) >= 8)[0], np.nonzero(fg.sum(1) >= 8)[0]
     if not len(xs) or not len(ys):
         xs, ys = np.nonzero(fg.any(0))[0], np.nonzero(fg.any(1))[0]
@@ -64,25 +83,46 @@ def fg_box(rgb, white):
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
+def fg_box(rgb, white):
+    """(x0, y0, x1, y1) of the non-white subject of an RGB array (rows/cols with >= 8 px, else any), or None."""
+    return mask_box((rgb < white).any(axis=2))
+
+
+def alpha_bg_check(alpha, border=0.02, need=0.98):
+    """mesh3d.bg_check for a cut-out: `need` of a `border` frame must be transparent (the subject whole, nothing
+    left of the old background). Same keys ("white_share" = the transparent share of the frame) + mask "alpha"."""
+    import numpy as np
+    fg = alpha >= ALPHA_CUT
+    h, w = fg.shape
+    b = max(2, int(round(min(w, h) * border)))
+    frame = np.concatenate([fg[:b].ravel(), fg[-b:].ravel(), fg[b:-b, :b].ravel(), fg[b:-b, -b:].ravel()])
+    share = 1.0 - float(frame.mean()) if frame.size else 0.0
+    return {"ok": bool(share >= need and fg.any()), "white_share": round(share, 4), "border_px": b,
+            "foreground": round(float(fg.mean()), 4), "size": [w, h], "empty": not bool(fg.any()), "mask": "alpha"}
+
+
 def frame_views(paths, dsts, size=1024, pad=1.1, white=235, feather=1.5):
     """Frame several views of one subject at ONE scale: a square of side pad x (largest subject extent of all views)
-    centred on each view's subject, white outside the image, alpha from the white background (feathered), the subject
-    composited on black, Lanczos to `size`. -> [{bbox, side, opaque_share}] per view."""
+    centred on each view's subject, the subject composited on black, Lanczos to `size`. The mask of a view is its
+    alpha channel when the file is a cut-out (RGBA with transparency, #195: a white-furred subject, a view cut from
+    a dark sheet), else everything that is not near-white (`white`, feathered).
+    -> [{bbox, side, opaque_share, mask: "alpha"|"white"}] per view."""
     import numpy as np
     from PIL import Image
     from scipy.ndimage import gaussian_filter
-    rgbs, boxes = [], []
+    rgbs, alphas, boxes = [], [], []
     for p in paths:
-        with Image.open(p) as im:
-            rgb = np.asarray(im.convert("RGB"))
-        box = fg_box(rgb, white)
+        rgb, alpha = read_view(p)
+        box = mask_box(alpha >= ALPHA_CUT) if alpha is not None else fg_box(rgb, white)
         if box is None:
-            raise ValueError(f"{p}: no subject found (the whole image is near-white)")
+            raise ValueError(f"{p}: no subject found (the whole image is "
+                             f"{'transparent' if alpha is not None else 'near-white'})")
         rgbs.append(rgb)
+        alphas.append(alpha)
         boxes.append(box)
     side = int(math.ceil(pad * max(max(x1 - x0, y1 - y0) for x0, y0, x1, y1 in boxes)))
     info = []
-    for rgb, box, dst in zip(rgbs, boxes, dsts):
+    for rgb, alpha, box, dst in zip(rgbs, alphas, boxes, dsts):
         x0, y0, x1, y1 = box
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         h, w = rgb.shape[:2]
@@ -90,33 +130,51 @@ def frame_views(paths, dsts, size=1024, pad=1.1, white=235, feather=1.5):
         sx0, sy0 = cx - side // 2, cy - side // 2
         ax0, ay0, ax1, ay1 = max(0, sx0), max(0, sy0), min(w, sx0 + side), min(h, sy0 + side)
         canvas[ay0 - sy0:ay1 - sy0, ax0 - sx0:ax1 - sx0] = rgb[ay0:ay1, ax0:ax1]
-        fg = (canvas < white).any(axis=2).astype(np.float32)
-        a = np.maximum(np.clip(gaussian_filter(fg, feather) * 1.5, 0, 1), fg) if feather else fg
+        if alpha is not None:
+            a = np.zeros((side, side), np.float32)
+            a[ay0 - sy0:ay1 - sy0, ax0 - sx0:ax1 - sx0] = alpha[ay0:ay1, ax0:ax1].astype(np.float32) / 255.0
+            fg = a >= ALPHA_CUT / 255.0
+        else:
+            fg = (canvas < white).any(axis=2).astype(np.float32)
+            a = np.maximum(np.clip(gaussian_filter(fg, feather) * 1.5, 0, 1), fg) if feather else fg
         comp = np.round(canvas.astype(np.float32) * a[..., None]).astype(np.uint8)
         Image.fromarray(comp, "RGB").resize((size, size), Image.LANCZOS).save(dst, "PNG")
-        info.append({"bbox": list(box), "side": side, "opaque_share": round(float(fg.mean()), 4)})
+        info.append({"bbox": list(box), "side": side, "opaque_share": round(float(fg.mean()), 4),
+                     "mask": "alpha" if alpha is not None else "white"})
     return info
 
 
-def check_image(c, path, inp, allow_bg, what):
+def check_image(c, path, inp, allow_bg, what, mv=False):
     if not (os.path.isfile(path) and os.access(path, os.R_OK)):
         c.refuse(f"no such file: {path}")
     if c.image_size(path) is None:
         c.refuse(f"not a PNG/JPEG/WEBP image (or unreadable): {path}")
     try:
-        bg = c.mesh3d().bg_check(path, inp["white"], inp["border"], inp["border_white"])
+        alpha = read_view(path)[1] if mv else None
+        if alpha is not None:               # a cut-out (#195): its alpha is the mask, the colours are not judged
+            bg = alpha_bg_check(alpha, inp["border"], inp["border_white"])
+        else:
+            bg = c.mesh3d().bg_check(path, inp["white"], inp["border"], inp["border_white"])
     except ImportError:
         c.refuse("Pillow and numpy are needed to check the input image (pip install Pillow numpy)")
     except Exception as e:
         c.refuse(f"cannot read {path} ({type(e).__name__}: {e})")
+    cut = bg.get("mask") == "alpha"
     if bg["empty"]:
-        c.refuse(f"{path}: no subject found (the whole image is near-white)")
+        c.refuse(f"{path}: no subject found (the whole image is {'transparent' if cut else 'near-white'})")
     if not bg["ok"] and not allow_bg:
+        if cut:
+            c.refuse(f"{path} ({what}): the cut-out touches the edge or its background is not transparent "
+                     f"({bg['white_share']:.1%} of a {bg['border_px']} px border is transparent, "
+                     f"{inp['border_white']:.0%} needed): Pixal3D takes the alpha of an RGBA view as its mask; "
+                     "--allow-bg to send it anyway")
         c.refuse(f"{path} ({what}): the background is not plain white or the subject touches the edge "
                  f"({bg['white_share']:.1%} of a {bg['border_px']} px border is white, {inp['border_white']:.0%} "
-                 "needed): Pixal3D gets its mask from the white background here; --allow-bg to send it anyway")
+                 "needed): Pixal3D gets its mask from the white background here (or, with --views, from the alpha "
+                 "of an RGBA cut-out); --allow-bg to send it anyway")
     if not bg["ok"]:
-        c.warn(f"--allow-bg: {path} has a non-white border ({bg['white_share']:.1%} white): expect a worse mesh")
+        c.warn(f"--allow-bg: {path} has a non-{'transparent' if cut else 'white'} border "
+               f"({bg['white_share']:.1%} {'transparent' if cut else 'white'}): expect a worse mesh")
     return bg
 
 
@@ -165,9 +223,11 @@ def plan(c, a, meta, wid, geo):
         c.refuse(f"--fov {a.fov:g}: {f['min']:g}..{f['max']:g} degrees (horizontal)")
     p["fov"] = a.fov if a.fov is not None else f["default"]          # "moge" = estimated (one image only)
     inp = meta["input"]
-    p["bg"] = check_image(c, a.image, inp, a.allow_bg, "front" if views else "input")
-    p["view_bg"] = {name: check_image(c, path, inp, a.allow_bg, name) for name, path in views.items()}
-    p["plate"] = geo.plate_check(a.image, inp["white"] if p["bg"]["ok"] else None)      # #193
+    p["bg"] = check_image(c, a.image, inp, a.allow_bg, "front" if views else "input", mv=bool(views))
+    p["view_bg"] = {name: check_image(c, path, inp, a.allow_bg, name, mv=True) for name, path in views.items()}
+    # #193; a cut-out front (#195) has no white page to measure the subject against: no plate verdict
+    p["plate"] = None if p["bg"].get("mask") == "alpha" else \
+        geo.plate_check(a.image, inp["white"] if p["bg"]["ok"] else None)
     p["estimate"] = float((meta.get("estimate") or {}).get("seconds", 300))
     return p
 
@@ -233,6 +293,10 @@ def run(c, a, wid, template, meta, wf_sha):
     if mv:
         print(f"views: front {a.image} + " + ", ".join(f"{k} {v}" for k, v in p["views"].items())
               + f" -> framed at one scale (x{meta.get('pad', 1.1):g}), on black, {size}x{size}")
+        cut = [k for k, b in [("front", bg)] + list(p["view_bg"].items()) if b.get("mask") == "alpha"]
+        if cut:
+            print(f"mask from the alpha channel (RGBA cut-out): {', '.join(cut)}"
+                  + ("" if len(cut) == len(p["views"]) + 1 else "; the other views: from the white background"))
     else:
         print(f"input {a.image}: {bg['size'][0]}x{bg['size'][1]}, border {bg['white_share']:.1%} white"
               f"{'' if bg['ok'] else ' (--allow-bg)'} -> cropped, padded to a white {size}x{size} square, alpha from "
@@ -332,7 +396,7 @@ def run(c, a, wid, template, meta, wf_sha):
         if hook:
             hook.key = f"comfy-{pid}"
             hook.start(f"{wid} · voxel {p['voxel_res']} · {p['steps']} steps · ~{est:.0f} s GPU (estimate)")
-        res = geo.waiter(c)(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook, t0=t0,
+        res = c.queue_and_wait(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook, t0=t0,
                             job={"seed": p["seed"], "inputs": {a.image: inp["sha256"],
                                                                **{v: c.sha256_file(v) for v in p["views"].values()}},
                                  "plan_sha256": gsha})
@@ -376,7 +440,7 @@ def run(c, a, wid, template, meta, wf_sha):
         final("ok", "", usage)
         geo.job_done(c, a)
         if hook:
-            hook.rv.step(os.path.splitext(os.path.basename(a.out))[0], glb=a.out, stats=counts or {})
+            geo.publish_glb(c, hook, os.path.splitext(os.path.basename(a.out))[0], a.out, counts)
             hook.finish([], gpu_s=gpu, message=f"{gpu:g} GPU s")
         n = f"{counts['verts']} verts, {counts['tris']} tris, " if counts else ""
         t = ("textures " + "+".join(k for k in ("baseColor", "metallicRoughness", "normal") if tex.get(k)) + ", ") \

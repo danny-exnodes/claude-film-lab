@@ -28,6 +28,8 @@ python tools/blender/blender.py bench <shot3d.json> --out <dir>                 
 python tools/blender/blender.py render <shot3d.json> --out <dir> --preset cycles-fast2    # preset render đóng băng
 python tools/blender/blender.py lod-check | lod-fix | flicker ...                         # LOD theo đường bay, chỉ số chớp
 python tools/blender/blender.py gui <file>.blend | mcp-status | mcp-patch                 # Blender MCP (mục "Blender MCP và script nền")
+python tools/blender/blender.py mcp-session start | call | stop | list                    # phiên MCP nền riêng của agent, cổng 9881–9889, không render
+python tools/blender/blender.py motion-check | motion-test | rig-demo ...                 # số đo chuyển động (mục "Chuẩn chuyển động")
 ```
 - `--out` phải chưa có hoặc rỗng: không ghi đè. Render lại = thư mục mới `_v<NN>` (§3).
 - `--preview` = 960×540, 12 hình/s, ít sample: dùng cho shot mẫu G2 và thử bố cục.
@@ -277,6 +279,39 @@ dùng cho sinh vật nữa.
 6. **Màu**: UV từ lưới đã retopo, vẽ hoặc chiếu từ nhiều góc; màu chiếu một góc từ concept **chỉ để duyệt nhanh** (mặt
    khuất bị kéo vệt), không dùng cho shot. Cận mặt: dựng/điêu khắc đầu riêng (mặt của mesh AI chỉ vài nghìn đỉnh).
 
+**Thân sản xuất high → low (V2-B1, #242; CPU, không khoá GPU).** Khi sinh vật cần thân quad kín để rig Rigify, bake và
+groom (Chúc Long): phôi thô → remesh solid cho kín (bước ComfyUI `RemeshMesh` + voxel lại, chưa có trong lõi) → rồi hai
+lệnh lõi:
+```
+python tools/blender/blender.py retopo <c>_hero_v<NN>.glb --out <dir>/retopo_v01 [--faces 70000] [--adaptivity 1] \
+    [--labels regions.npz --drop-labels horn_l,horn_r]
+python tools/blender/blender.py uv <dir>/retopo_v01/<c>_v<NN>_retopo.blend --out <dir>/uv_v01 --regions uv_regions.json
+python tools/blender/blender.py uv <thân>.blend --object <TÊN> --regions uv_regions.json --check-only --out <dir>/uvcheck_v01
+```
+- `retopo` gọi AutoRemesher CLI đã đăng ký trong `tools/comfy/comfy.lock.json` (không tự tải). Đọc `retopo.json`: `manifold`
+  phải `true`, mặt tự cắt < 1 %, dải đầu có cạnh trung vị nhỏ hơn thân (Chúc Long: 0,16 m so với 0,31 m), h95 < 0,5 % chiều
+  dài (max lớn là phần `--drop-labels` đã bỏ). Số đo chuẩn (hero Chúc Long 1,11 M mặt, 70k, adaptivity 1): 46 884 mặt
+  (43 972 quad) manifold 1 mảnh, 209 mặt tự cắt, ~95 s remesher + 15 s Blender; bản thí nghiệm: 46 572 mặt, 196 mặt tự cắt.
+- `uv_regions.json` (trục Blender, mét; vùng đầu tiên khớp thắng, vùng không `box` nhận phần còn lại):
+  `{"front": "-Y", "regions": [{"name": "legs", "kind": "limb", "box": {"z": [null, 4.2], "y": [null, 12]}}, {"name":
+  "head", "kind": "head", "box": {"y": [null, -17]}, "res": 4096, "px_per_m": 200, "chart_m2": 25, "split": {"y": -23.5}},
+  {"name": "tail", "kind": "tube", "box": {"y": [9, null]}, "seg": 12}, {"name": "trunk", "kind": "tube", "seg": 12}]}`.
+  Đọc `uv.json`: đầu ≥ 200 px/m, `overlap_px` phải 0 (#220: texel hai đảo cùng phủ làm bake ghi đè và Deform Curves on
+  Surface không bám mà không báo lỗi), `select_mismatch` rỗng (#212), `fold_px` càng nhỏ càng tốt (mảng tự gấp: tấm mỏng
+  chưa tách mặt). Số đo chuẩn: đầu 211 px/m (p05 199), giãn p95 đầu 1,17 · thân 1,38 · chân 1,54 · đuôi 1,61, 0 texel
+  chồng, 4 tile 4K cho đầu + 3 tile 2K. Đường bụng lấy theo pháp tuyến hướng xuống (bản thí nghiệm lấy theo màu bake).
+- Pack theo nhóm luôn ở chế độ chọn MẶT và ẩn mặt ngoài nhóm; mọi script UV khác phải làm như vậy (#212).
+- Bake màu/normal từ lưới nguồn cần Cycles (khoá GPU): bước sau, ngoài hai lệnh này.
+- Mảnh rời vùng đầu (râu, lọn bờm) là chi tiết, không phải rác (#223): `mesh-clean|mesh-prep --keep-zone zones.json`. Trên
+  phôi Chúc Long: râu mất 7,9 % → 0,9 % diện tích, bờm 5,6 % → 0,2 %, mảnh rời ≥ 100 tam giác giữ 7/17 → 16/17 (bản sạch
+  của thí nghiệm: râu 58,5 %, bờm 29,1 %, 6/17). Phần mất do remesh solid (voxel 0,06 m) chưa sửa ở lõi.
+- Rigify `limbs.spline_tentacle` (rig Rigify dựng tay, không phải `auto-rig` của lõi – lõi tự dựng xương, không dùng
+  Rigify): sau khi generate, đặt mọi thuộc tính `IK_FK` của rig = 1,0 (FK) **trước** khi skin/parent mắt, răng, sừng;
+  spline-IK mặc định không trùng tư thế nghỉ (đầu lệch ~4 m trên con 60 m, #206).
+- Đo xuyên (lông, lưỡi, râu vào thân) bằng `phoi.penetration_report(points, V, F)` trên collider **đã biến dạng**: voxel
+  đặc + distance transform, hoặc `method="winding"`; không dùng tia chẵn/lẻ hay pháp tuyến mặt gần nhất (#216: sai trên
+  lưới AI tự cắt).
+
 **Giấy phép:** trọng số Hunyuan3D 2.1 theo *Tencent Hunyuan 3D 2.1 Community License* – **không áp dụng ở EU, Anh, Hàn
 Quốc**, thương mại có điều kiện. Mọi model dựng từ phôi ghi một dòng `ASSETS.md`: nguồn `hunyuan3d` (file phôi + seed),
 giấy phép `Tencent Hunyuan 3D 2.1 Community` (`docs/MODELS.md`, `THIRD_PARTY.md`).
@@ -374,19 +409,131 @@ Hộp sương lớn (90 km × 600 m, Principled Volume + noise) chiếm ~68 % th
 - EEVEE: sương froxel giới hạn 3 km cho hình gần giống, gần như không tốn.
 - Viewport xám khi hộp sương bao kín góc nhìn: `blender.py gui … --hide-mist` (ẩn trong viewport, render giữ sương).
 
-## Blender MCP và script nền (#112)
+## Chuẩn chuyển động (#86)
+
+Mọi model có action phải qua số đo trước khi render (khâu 4, trước khâu 5). Mã: `tools/blender/motion.py` (toán, ngưỡng),
+`motion_probe.py` (lấy mẫu trong Blender), `motioncli.py` (lệnh), thư viện rig `tools/blender/rigs/`.
+
+```
+python tools/blender/blender.py motion-check <model>.blend#<Collection> [--action TÊN ...] [--json <tên>_motion.json]
+python tools/blender/blender.py motion-test <model>.blend#<Collection> --out out/<project>/<id>/renders3d/motion-<asset>/
+python tools/blender/blender.py rig-demo wing|leg|serpent|spring --out <dir> [--broken BIẾN_THỂ]
+```
+- `motion-check`: Blender nền trên CPU, không khoá GPU, không render gì; đo mọi action. Mã thoát 0 = mọi số trong
+  ngưỡng · 1 = có số vượt ngưỡng (hoặc Blender lỗi) · 2 = từ chối.
+- `motion-test`: `motion-check` (`motion_check.json`) + một clip độ phân giải thấp cho mỗi action và mỗi góc nhìn
+  (`<action>_<view>.mp4`, mặc định `--views side,front`, `--size 640x360`, sàn có vạch để thấy trượt chân) + `motion.json`,
+  trong một lượt GPU. Số đo FAIL vẫn ra clip (để nhìn thấy lỗi) nhưng lệnh thoát 1.
+- `rig-demo`: rig mẫu chạy được (action `flap`, `walk`, `undulate`, `follow`) trong một `.blend` mới + `rig.json`: điểm
+  bắt đầu của script rig và là fixture của test. `--broken` dựng biến thể cố ý sai để thấy số đo bắt lỗi: `wing` có
+  `hinge`, `penetrate`, `wrap`; `leg` có `slide`, `wrap`; `serpent` có `kink`, `wrap`; `spring` có `linear`, `wrap`.
+
+| Số đo (`motion_check.json`) | Nghĩa | Ngưỡng | Cờ đổi ngưỡng |
+|---|---|---|---|
+| `slide_mm` | bàn chân trôi trong lúc đang chạm đất (mm) | 5 | `--max-slide-mm` |
+| `kink_deg` | đường tâm thân gập tại một điểm thay vì cong đều ("gãy khúc", độ) | 6 | `--max-kink-deg` |
+| `pop_deg` | độ cong của đường tâm nhảy giữa hai khung (độ/khung) | 6 | `--max-pop-deg` |
+| `penetration` | cặp mặt xuyên nhau mới so với tư thế nghỉ | 0 | `--max-penetration` (`--no-penetration` bỏ đo) |
+| `linear_ratio` | tỉ lệ key `LINEAR`/`CONSTANT` trên các đường cong transform thưa key | 0,05 | `--max-linear` |
+| `jerk_ratio` | sai phân bậc ba lớn nhất của đường đi xương chính so với mức điển hình của chính nó (lần trung vị) | 12 | `--max-jerk-ratio` |
+| `rot_step_deg` | bước quay lớn nhất của một kênh quay (độ/khung; lỗi kiểu mục "Góc quay unwrap") | 90 | `--max-rot-step` |
+
+Ngưỡng được cân trên bộ `rig-demo`: rig đúng qua có dư, biến thể `--broken` phải trượt. Đổi ngưỡng bằng cờ chỉ khi đạo
+diễn cho phép và ghi lý do vào báo cáo.
+
+Luật dựng rig (`tools/blender/rigs/build.py`):
+- thân dài skin bằng trọng số **B-spline trên 3–4 xương + Preserve Volume**, không bao giờ một hai xương mỗi đỉnh;
+- bake action bằng key **Bezier** (hoặc key ở mọi khung), không để `LINEAR`;
+- mọi góc lấy từ `atan2` phải unwrap trước khi ghi key (mục "Góc quay unwrap");
+- ghi tên xương chạm đất, xương sống và xương chính vào thuộc tính của armature `film_feet`, `film_spine`, `film_main`
+  để `motion-check` tự tìm (không có thì chỉ ra bằng `--feet`, `--spine`); mỗi action có `label_vi`.
+
+Số đo FAIL thì sửa rig hoặc keyframe rồi đo lại; không render, không nhờ clip AI che.
+
+## Lấy nét và rack focus (#79)
+
+Khối `camera.dof` của `shot3d.json` (kiểm bằng `tools/blender/spec.py`, áp từng khung bằng `scene.py`):
+
+| Khóa | Nghĩa | Mặc định, khoảng |
+|---|---|---|
+| `enabled` | bật DOF | `true` |
+| `fstop` | khẩu độ | 2,8; 0,5–128 |
+| `focus` | đích nét: id asset · `<asset>.<xương\|object>` · số mét · `[x, y, z]` | bắt buộc khi không có `keys` |
+| `blades`, `rotation`, `ratio` | số lá khẩu (0 = tròn, hoặc 3–16), góc xoay lá (−180…180), tỉ lệ bokeh (0,25–4) | 0, 0, 1 |
+| `space` | rack chạy đều theo `diopter` (1/d, như vặn vòng nét) hay `distance` (mét) | `diopter` |
+| `ease` | ease mặc định giữa các key | `ease` của camera |
+| `keys` | rack focus: `[{t, focus, fstop?, ease?}]`, `t` tính bằng giây, nằm trong shot và tăng dần | không có = nét cố định |
+
+- Khoảng nét đo lại **ở mỗi khung**: đích đang di chuyển vẫn nét; giữa hai key, rack đi từ khoảng cách hiện tại của đích
+  này sang của đích kia. Trước key đầu và sau key cuối giữ nguyên.
+- `ease` của một key định hình đoạn tới key kế tiếp; `hold` giữ nét của key đó tới key sau rồi nhảy (snap).
+  `fstop` giữa hai key đổi theo stop (nội suy log).
+- Khoảng nét là độ sâu dọc trục nhìn của máy quay (mặt phẳng nét qua đích). Đích nằm ngang hoặc sau máy quay: nét đặt ở
+  0,05 m và khung đó ghi `behind` trong `pose.json`.
+- Đích là id asset không kèm xương: ngoài Blender tính tại vị trí asset + nửa chiều cao danh định; trong Blender, xương
+  hay object được đọc từ cảnh đã đặt tư thế.
+- Kiểm trước khi render: `python tools/blender/blender.py check <shot3d.json> --deep` (đặt tư thế mọi khung, không render,
+  ghi `pose.json` với nét từng khung). Đích nét gọi tên một xương/object mà asset không có là lỗi, dừng trước mọi khung.
+- `render.json` ghi khối `dof` (nhật ký nét từng khung: `distance_m`, `fstop`, `target`). `--no-dof` của
+  `render|still|keyframes` render sắc nét, không áp `camera.dof`: dùng cho khung khoá đưa sang clip H3 / Qwen-Edit (làm
+  nhoè sau).
+
+## Góc quay unwrap (#111)
+
+Góc lấy từ `atan2` nhảy từ −π sang +π giữa hai khung; Blender nội suy thành một vòng 360° trong một khung và motion blur
+kéo nhoè cả vật. Luật:
+
+- Unwrap trước khi ghi key: `motion.unwrap(values)` cho cả chuỗi, `motion.unwrap_to(prev, value)` khi ghi từng khung
+  (`tools/blender/motion.py`; `period=360` khi làm việc bằng độ; trong Blender `Euler.make_compatible` làm cùng việc).
+  Hướng đi theo đường (`anim.path` với `face_path`) đã được `spec.py` unwrap sẵn.
+- Phép kiểm (`motion.rotation_jumps`) xét từng kênh Euler. **ERROR**: một bước > 90°/khung mà đồng thời là gai (> 10 lần
+  bước trung vị của kênh) hoặc là số nguyên vòng (360·k ± 20°). **WARN**: bước > 90°/khung khác (quay nhanh có key mọi
+  khung: nguy cơ hiệu ứng bánh xe), hoặc gai > 20°/khung trong chuyển động chậm. Quaternion đổi dấu giữa hai key (tích vô
+  hướng âm) cũng là ERROR.
+- Nơi chạy: `render|still|keyframes` dừng trước khi render khi có ERROR; `--allow-rotation-jumps` hạ thành cảnh báo (chỉ
+  khi đạo diễn cho phép) và `render.json` vẫn ghi `checks.rotation` + `rotation_jumps_allowed`. `check <shot3d.json>
+  --deep` báo cùng phép kiểm mà không render; `motion-check` đo `rot_step_deg` của từng action.
+
+## Blender MCP và script nền (#112, #232)
 
 | Việc | Công cụ |
 |---|---|
+| Dựng và sửa model lặp nhanh (lưới, UV, rig, node, đặt bộ phận), mỗi agent một Blender riêng | **Phiên MCP nền của agent**: `blender.py mcp-session start|call|stop|list` (cổng 9881–9889, CPU, không render). Đo 2026-12-02: `start` 2 s, mỗi `call` 1,1–1,7 s, cảnh giữ trong bộ nhớ giữa các lệnh |
 | Soi cảnh, chỉnh look/vật liệu/ánh sáng, đặt và thử máy quay, soi lỗi, chụp viewport, khởi động một việc | **Blender MCP** trong GUI (`mcp__blender__*` của phiên chính, hoặc `python tools/blender/mcp_call.py <tool>` giữa phiên và trong subagent). Đo: ~2 s mỗi lệnh nhỏ, still Workbench ~1,3 s, EEVEE 960×540 1–5 s |
 | Render dài, turntable, khung khoá, bench, mọi thứ ra file của tập | **Script nền**: `blender.py …` (tự lấy khoá GPU, kiểm chỗ trống, ledger, không ghi đè). Một lệnh MCP chờ tối đa 300 s và không qua khoá GPU → không render sản phẩm qua MCP |
 
+**Phiên MCP nền của agent** (`tools/blender/mcp_session.py`; subagent không có công cụ `mcp__blender__*` nên đây là
+đường lặp nhanh của nó):
+```
+python tools/blender/blender.py mcp-session start [<file>.blend] [--allow-render]     # FILM_AGENT=<tên agent> chọn cổng
+python tools/blender/blender.py mcp-session call --code-file <bước>.py [--timeout 120] # script gán result = {...}
+python tools/blender/blender.py mcp-session call get_objects_summary                  # công cụ MCP khác
+python tools/blender/blender.py mcp-session list
+python tools/blender/blender.py mcp-session stop
+```
+- Cổng 9881–9889, mỗi agent (`--agent`, không có thì `FILM_AGENT`, không có nữa thì `main`) giữ **một** phiên; cổng khoá
+  bằng file trạng thái trong `out/_mcp/sessions/` của checkout chính (mọi worktree dùng chung; `FILM_MCP_DIR` để đổi).
+  **Cổng 9876 là GUI của chủ lab: bị từ chối.**
+- `start` mở `blender --background` với `tools/blender/pathguard.py` (không ghi ra ngoài lab/C:) và
+  `tools/blender/mcp_guard.py`; Blender nền đệm stdout nên "sẵn sàng" = nối được TCP vào cổng (`--wait`, mặc định 90 s).
+- **Không render trong phiên**: lệnh có `bpy.ops.render.*`, `bpy.ops.object.bake`, công cụ `render_*` và chụp màn hình
+  bị từ chối trước khi gửi (mã 2); render khởi động bằng đường khác thì `mcp_guard.py` kết thúc phiên (cảnh chưa lưu
+  mất). `start --allow-render` chỉ cho still Workbench/EEVEE ≤ 960×540; Cycles, bake và mọi bản ra file của tập luôn đi
+  qua `blender.py` dưới khoá GPU.
+- `call --timeout` là hạn đồng hồ của cả lệnh (mặc định 120 s, tối đa 300 s). Hết hạn: Blender không ngắt được nên
+  **phiên bị dừng** (mã 124; `--keep-on-timeout` để giữ) → lưu `.blend` vào `out/` sau mỗi mốc, chia việc dài thành nhiều
+  lệnh, việc dài hơn 300 s chạy bằng script.
+- Kết quả chỉ là biến `result` (dict); `print` vào log `session_<cổng>.log`. Script ném lỗi → mã 1.
+- `stop` khi xong việc (không để phiên mồ côi). Phiên mà Blender đã chết tự được dọn; `start` dừng phiên không dùng quá
+  6 giờ (`FILM_MCP_IDLE_MAX_H`). Một tiến trình chỉ bị dừng khi dòng lệnh của nó chứng minh nó là phiên đó; cổng trong
+  dải đang nghe mà không có file trạng thái (không do `mcp-session` mở) không bao giờ bị đụng.
+
+**GUI của chủ lab (cổng 9876):**
 - Mở GUI có MCP: `python tools/blender/blender.py gui <file>.blend [--frame N] [--camera-view] [--hide-mist]` (Blender
   `--online-mode`, chờ cổng 9876). Trạng thái: `blender.py mcp-status`; bản vá stdin Windows: `blender.py mcp-patch`.
 - Kết quả của `execute_blender_code` trả qua biến `result` (dict); `print` không về.
 - Không factory-reset, không đóng GUI của chủ lab; model/rig mới được **append vào một scene mới** trong GUI để chủ lab
-  xem. Cổng 9876 là GUI của chủ lab; phiên MCP nền riêng cho từng agent (`--port` khác) chưa có trong lõi (script tạm
-  của dự án), xem `docs/BACKLOG.md`.
+  xem. Agent không dùng cổng 9876 trừ khi đạo diễn giao.
 - Sự cố: `docs/RUNBOOK.md` mục "Blender MCP".
 
 ## Sa bàn: địa hình trần, kit, scatter theo luật, hành lang chi tiết (#101)

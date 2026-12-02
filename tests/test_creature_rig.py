@@ -309,10 +309,65 @@ class TestAutoRigCli(CreatureCliMixin, helpers.TmpDirCase, QuadrupedCase):
         self.assertFalse((self.out / bl.CLAIM).exists())
 
 
+class TestRound4Dedupe(helpers.TmpDirCase, unittest.TestCase):
+    """Issue #157 (this agent's part): one reader of layered actions, GLB steps through glbstep.publish_glb."""
+
+    def test_no_private_copy_of_action_fcurves(self):
+        for name in ("autorig.py", "lodpath.py"):
+            src = (helpers.TOOLS / "blender" / name).read_text(encoding="utf-8")
+            self.assertNotIn("r4-dedupe", src, name)
+            self.assertEqual(src.count("def action_fcurves("), 1, name)
+            self.assertIn("return _motion_bpy().action_fcurves(action)", src, name)
+            self.assertNotIn("\"channelbags\"", src, f"{name}: the layered-action walk lives in motion_bpy.py only")
+            compile(src, name, "exec")
+
+    def test_glb_steps_go_through_glbstep(self):
+        for name in ("blender.py", "creature.py"):
+            src = (helpers.TOOLS / "blender" / name).read_text(encoding="utf-8")
+            direct = [l for l in src.splitlines() if "rv.step(" in l and "glb=" in l]
+            self.assertEqual(len(direct), 1 if name == "blender.py" else 0, direct)
+        self.assertIn("gs.publish_glb(hook.rv, label, glb, extra_stats=stats)",
+                      (helpers.TOOLS / "blender" / "blender.py").read_text(encoding="utf-8"))
+
+    def test_publish_glb_step_sends_once_with_stats_and_never_raises(self):
+        V = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], float)
+        F = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]])
+        glb = str(self.tmp / "t_clean.glb")
+        mc.write_glb(glb, V, F)
+
+        class RV:
+            def __init__(self):
+                self.steps = []
+
+            def step(self, label, glb=None, stats=None, **kw):
+                self.steps.append((label, glb, dict(stats or {})))
+                return True
+
+        class Hook:
+            rv = RV()
+
+        self.assertFalse(bl.publish_glb_step(None, "x", glb))
+        self.assertTrue(bl.publish_glb_step(Hook, "t_clean", glb, {"verts": 4, "tris": 4, "note": "w4"}))
+        self.assertTrue(bl.publish_glb_step(Hook, "t_clean", glb, {"verts": 4, "tris": 4}), "same bytes: not sent twice")
+        (label, sent, stats), = Hook.rv.steps
+        self.assertEqual((label, sent), ("t_clean", glb))
+        self.assertEqual((stats["tris"], stats["note"]), (4, "w4"))
+        self.assertIn("glb_bytes", stats, "glbstep adds the model's own stats")
+
+        class Broken:
+            class rv:
+                @staticmethod
+                def step(*a, **k):
+                    raise RuntimeError("server gone")
+
+        self.assertFalse(bl.publish_glb_step(Broken, "t2", str(self.tmp / "missing.glb")))
+        self.assertFalse(bl.publish_glb_step(Broken, "t2", glb))
+
+
 class TestScriptsCompile(unittest.TestCase):
     def test_blender_scripts_compile_and_never_overwrite(self):
-        for name, must in (("autorig.py", ("refusing:", "label_vi", "r4-dedupe: blender-motion "
-                                           "motion_bpy.action_fcurves", "use_deform_preserve_volume", "slide_mm")),
+        for name, must in (("autorig.py", ("refusing:", "label_vi", "return _motion_bpy().action_fcurves(action)",
+                                           "use_deform_preserve_volume", "slide_mm")),
                            ("meshclean.py", ("refusing:", "remove_doubles", "holes_fill", "recalc_face_normals"))):
             src = (helpers.TOOLS / "blender" / name).read_text(encoding="utf-8")
             compile(src, name, "exec")

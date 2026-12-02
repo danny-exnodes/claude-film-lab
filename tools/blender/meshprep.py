@@ -3,13 +3,18 @@ into a sculpt blank. Run by tools/blender/blender.py mesh-prep, never by hand:
 
   blender -b --factory-startup --python-exit-code 1 -P tools/blender/meshprep.py -- --glb RAW.glb --out DIR
           --name NAME [--voxel auto|SIZE|0] [--quad-faces N] [--decimate N] [--min-island F]
+          [--keep-zone zones.json] [--keep-min-verts 30]
 
 1. import the GLB, join its meshes, apply transforms (Blender axes: Z up; the concept view is seen from -Y);
 2. fill the open boundary loops (#189: the voxel remesh is an OpenVDB level set, an open mesh has no inside; a box with
    one triangle missing came back empty or in shreds, depending on how the voxel grid fell), then voxel remesh (Remesh
    modifier, VOXEL; auto size = longest side / 300, ~1.3 cm on a 4 m creature): closes the surface-net seams, one
    manifold skin (prep.json "holes");
-3. drop loose parts smaller than F (share of the vertices, default 0.002): debris of broken thin parts;
+3. drop loose parts smaller than F (share of the vertices, default 0.002): debris of broken thin parts. With
+   --keep-zone zones.json (#223: a 60 m dragon lost 11 of 17 loose pieces here, two of them whiskers 5.9 m and 4.9 m
+   long) a small loose part whose centre lies in a zone and that has at least --keep-min-verts vertices is NOT
+   deleted: it goes to the object <NAME>_loose (collection "loose", file <NAME>_loose.glb), outside the retopology,
+   to be re-attached or turned into groom guides (prep.json "islands.kept_loose");
 4. retopology: QuadriFlow to N quads (default 20000; edge flow, no rig loops yet), or --decimate N triangles, or
    neither (--quad-faces 0); QuadriFlow that fails falls back to decimate (prep.json says so). Before QuadriFlow the
    mesh is scaled to a 50-unit longest side and vertices closer than 2e-4 there are merged (#200: Blender rejects
@@ -45,7 +50,22 @@ VOXEL = opt("--voxel", "auto")
 QUAD = int(opt("--quad-faces", "20000"))
 DEC = int(opt("--decimate", "0"))
 MIN_ISLAND = float(opt("--min-island", "0.002"))
+KEEP_ZONE = opt("--keep-zone")
+KEEP_MIN = int(opt("--keep-min-verts", "30"))
 FILES = {"glb": f"{NAME}_prep.glb", "blend": f"{NAME}_prep.blend", "json": "prep.json"}
+LOOSE_GLB = f"{NAME}_loose.glb"
+
+
+def keep_zones():
+    """The zones of --keep-zone and tools/blender/meshtopo.in_zones (numpy only), or (None, None)."""
+    if not KEEP_ZONE:
+        return None, None
+    import importlib.util
+    sp = importlib.util.spec_from_file_location("film_meshprep_meshtopo",
+                                                os.path.join(os.path.dirname(os.path.abspath(__file__)), "meshtopo.py"))
+    mt = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mt)
+    return mt.load_zones(KEEP_ZONE), mt.in_zones
 
 
 def counts(ob):
@@ -99,7 +119,10 @@ def apply_modifier(ob, kind, **props):
 
 
 def drop_islands(ob, share):
-    """Separate loose parts, delete those under `share` of the vertices, join the rest. -> (kept, removed, verts)."""
+    """Separate loose parts, delete those under `share` of the vertices, join the rest. -> (object, kept, removed,
+    removed verts, loose object or None, [kept loose parts]). A small part inside a --keep-zone is kept apart."""
+    import numpy as np
+    zones, in_zones = keep_zones()
     total = len(ob.data.vertices)
     activate(ob)
     bpy.ops.object.mode_set(mode="EDIT")
@@ -110,16 +133,38 @@ def drop_islands(ob, share):
     parts.sort(key=lambda o: len(o.data.vertices), reverse=True)
     keep = [o for i, o in enumerate(parts) if i == 0 or len(o.data.vertices) >= share * total]
     gone = [o for o in parts if o not in keep]
+    saved, info = [], []
+    if zones:
+        for o in gone:
+            co = np.empty(len(o.data.vertices) * 3)
+            o.data.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3)
+            centre = (co.min(0) + co.max(0)) / 2
+            if len(co) >= KEEP_MIN and in_zones(centre[None], zones)[0]:
+                saved.append(o)
+                info.append({"verts": len(co), "size": round(float(np.ptp(co, axis=0).max()), 5),
+                             "centre": [round(float(x), 5) for x in centre]})
+        gone = [o for o in gone if o not in saved]
     removed_verts = sum(len(o.data.vertices) for o in gone)
     for o in gone:
         bpy.data.objects.remove(o, do_unlink=True)
+    loose = None
+    if saved:
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in saved:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = saved[0]
+        if len(saved) > 1:
+            bpy.ops.object.join()
+        loose = bpy.context.view_layer.objects.active
+        loose.name = f"{NAME}_loose"
     bpy.ops.object.select_all(action="DESELECT")
     for o in keep:
         o.select_set(True)
     bpy.context.view_layer.objects.active = keep[0]
     if len(keep) > 1:
         bpy.ops.object.join()
-    return bpy.context.view_layer.objects.active, len(keep), len(gone), removed_verts
+    return bpy.context.view_layer.objects.active, len(keep), len(gone), removed_verts, loose, info
 
 
 def fill_holes(ob):
@@ -218,6 +263,7 @@ def main():
            "stages": {}, "seconds": {}, "notes": []}
     raw = import_glb()
     raw.name = f"{NAME}_raw"
+    loose = None
     rep["stages"]["import"] = counts(raw)
     rep["seconds"]["import"] = round(time.time() - t0, 1)
     say(f"imported {rep['stages']['import']['tris']} tris, {rep['stages']['import']['verts']} verts")
@@ -240,8 +286,12 @@ def main():
         say(f"voxel remesh {voxel:.5g}: {rep['stages']['voxel']['faces']} faces")
     if MIN_ISLAND > 0:
         t = time.time()
-        ob, kept, removed, rv = drop_islands(ob, MIN_ISLAND)
+        ob, kept, removed, rv, loose, kept_loose = drop_islands(ob, MIN_ISLAND)
         rep["stages"]["islands"] = {"kept": kept, "removed": removed, "removed_verts": rv, "min_share": MIN_ISLAND}
+        if KEEP_ZONE:
+            rep["stages"]["islands"].update({"keep_zone": KEEP_ZONE, "keep_min_verts": KEEP_MIN,
+                                             "kept_loose": kept_loose})
+            say(f"loose parts kept apart (--keep-zone): {len(kept_loose)}")
         rep["seconds"]["islands"] = round(time.time() - t, 1)
         say(f"loose parts: kept {kept}, removed {removed} ({rv} verts)")
     ob.name = f"{NAME}_prep"
@@ -278,6 +328,17 @@ def main():
     rep["stages"]["final"] = counts(ob)
     say(f"retopo {method}: {rep['stages']['final']['faces']} faces ({rep['stages']['final']['quads']} quads)")
     clay(ob)
+    if loose is not None:
+        if os.path.exists(os.path.join(OUT, LOOSE_GLB)):
+            raise SystemExit(f"refusing: {os.path.join(OUT, LOOSE_GLB)} exists (nothing is overwritten)")
+        clay(loose)
+        export_glb(loose, os.path.join(OUT, LOOSE_GLB))
+        lc = bpy.data.collections.new("loose")
+        bpy.context.scene.collection.children.link(lc)
+        for c in list(loose.users_collection):
+            c.objects.unlink(loose)
+        lc.objects.link(loose)
+        rep["loose"] = {"glb": LOOSE_GLB, "object": loose.name, **counts(loose)}
     export_glb(ob, os.path.join(OUT, FILES["glb"]))
     src = bpy.data.collections.new("source")
     bpy.context.scene.collection.children.link(src)

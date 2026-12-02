@@ -15,6 +15,10 @@ normal, line, mask) + `render.json`. **Miễn phí, local**: không API, không 
 | `looks.py` + `looks.json` | trong Blender | vật liệu, world, mặt trời, quản lý màu, nét mực Freestyle theo look |
 | `presets.py` | trong Blender | asset thủ tục: `mountains`, `rocks`, `pines`, `water`, `ground`, `giot` |
 | `demo/*.json` | | ba shot mẫu nhỏ (xem dưới) |
+| `motioncli.py`, `fastcli.py`, `scenecli.py`, `creature.py`, `benchcli.py`, `mcp_session.py` | Python ngoài Blender | module CLI nạp vào `blender.py` (`CLI_MODULES`): các lệnh ở mục "Lệnh của các module CLI" |
+| `mcp_session.py`, `mcp_guard.py` | ngoài / trong Blender | phiên Blender MCP nền riêng của từng agent (cổng 9881–9889); guard từ chối render trong phiên |
+| `mcp_call.py`, `mcp_setup.py`, `gui_start.py` | ngoài / trong Blender | gọi một công cụ MCP từ script; tìm server + add-on, bản vá stdin Windows; script khởi động của `blender.py gui` |
+| `pathguard.py`, `gpudevice.py` | trong Blender | chặn ghi ra ngoài lab / lên C:; chọn thiết bị Cycles (chỉ GPU) |
 
 ## Chạy ở đâu
 
@@ -70,10 +74,66 @@ python tools/blender/blender.py turntable <model>.glb --out <thư mục>
 python tools/blender/blender.py turntable <model>.blend#<Collection> --out <thư mục> --look realistic --frames 72 \
     --samples 64 [--fill 0.7] [--front 180] [--stills front,34,side,head] [--hdri <studio>.hdr]   # turntable duyệt G2
 python tools/blender/blender.py lookbook --out <thư mục> [--spec S] [--frame N] [--size 960x540]
-python tools/blender/blender.py mesh-check <mesh>.glb [--concept <concept>.png] [--view front|side|back] [--sheet s.png] [--json r.json]
+python tools/blender/blender.py mesh-check <mesh>.glb [--concept <concept>.png] [--view front|side|back] [--sheet s.png] [--json r.json] \
+    [--fov 20 [--yaw-search 10:5]] [--porosity] [--vcol] [--fix-vcol <mới>.glb [--vcol-decode auto|1|2]]
 python tools/blender/blender.py mesh-prep <c>_raw_v01.glb --out <thư mục> [--concept <concept>.png] [--voxel auto|SIZE|0] \
-    [--quad-faces 20000 | --decimate N] [--min-island 0.002] [--no-turntable] [--stills front,34,side] [--frames 72] [--preview]
+    [--quad-faces 20000 | --decimate N] [--min-island 0.002] [--keep-zone zones.json [--keep-min-verts 30]] [--no-turntable] \
+    [--stills front,34,side] [--frames 72] [--preview]
+python tools/blender/blender.py retopo <lưới kín>.glb|.obj|.blend --out <thư mục> [--object TÊN] [--faces 70000] [--adaptivity 1] \
+    [--from-obj <đã remesh>.obj] [--labels regions.npz --drop-labels horn_l,horn_r] [--bands 10] [--remesher-timeout 1800]
+python tools/blender/blender.py uv <thân>.blend --out <thư mục> [--object TÊN] [--regions uv_regions.json] [--thin-group part_thin] \
+    [--px-per-m 200] [--overlap-res 1024] [--check-only]
 ```
+
+### Lệnh của các module CLI
+
+`blender.py` nạp thêm lệnh từ các module trong `CLI_MODULES`; `python tools/blender/blender.py <lệnh> --help` in cờ đầy đủ,
+docstring đầu mỗi module là tài liệu gốc.
+
+| Lệnh | Module | Việc | GPU |
+|---|---|---|---|
+| `playblast (<shot3d.json> \| --scene F.blend[#Cam]) --out D [--eevee] [--size 960x540] [--frames A:B]` | `fastcli.py` | duyệt chuyển động trong vài phút (Workbench, hoặc EEVEE với `--eevee`) thay cho animatic Cycles | khoá GPU |
+| `bench (<shot3d.json> \| --scene F.blend[#Cam]) --out D [--presets a,b] [--reference final]` | `fastcli.py` | một lần mỗi cảnh mới: s/khung, SSIM so với bản tham chiếu, chỉ số chớp, VRAM → `bench.json`, preset nhanh nhất còn đạt | khoá GPU |
+| `flicker <thư mục khung \| clip.mp4> [--start N --count M] [--json F]` | `fastcli.py` | chỉ số chớp giữa các khung liên tiếp | không (CPU) |
+| `lod-check (<shot3d.json> \| --scene F.blend[#Cam]) --frames A,A+1,B,B+1` | `fastcli.py` | đếm lượt đổi LOD và đổi `random_id` giữa các khung liên tiếp, không render | không |
+| `lod-fix <in.blend> --out <new.blend> [--camera-path P.json]` | `fastcli.py` | sửa cảnh một lần: LOD theo cả đường bay + thuộc tính `tint_rand`, lưu thành file mới | không |
+| `gui <file>.blend [--frame N] [--camera-view] [--hide-mist] [--port 9876]` | `fastcli.py` | mở GUI với `--online-mode` cho add-on Blender MCP, chờ cổng | GUI |
+| `mcp-status [--json]` · `mcp-patch [--yes]` | `fastcli.py` | server `blender-mcp`, add-on, bản vá stdin Windows (`mcp_setup.py`) | không |
+| `mcp-session start [F.blend] [--allow-render]` · `call --code-file S.py [--timeout 120]` · `stop` · `list` | `mcp_session.py` | phiên Blender MCP nền riêng của agent, cổng 9881–9889 theo `FILM_AGENT`, không bao giờ 9876; không render (mục dưới) | không (CPU) |
+| `scatter <S.npz> --kit <kit.json> --terrain <terrain.npz> --out <dir>/saban_v<NN>.blend [--water]` | `scenecli.py` | dựng scatter theo luật của `tools/env/env.py scatter` vào một `.blend` (Geometry Nodes Instance on Points) | không (CPU) |
+| `mesh-clean <raw.glb> --out <dir> [--concept c.png] [--turntable]` | `creature.py` | phôi sinh vật → lưới sạch không làm mờ (bỏ mảnh vụn, gộp đỉnh trùng, vá lỗ) + `clean_report.json` | chỉ `--turntable` |
+| `mesh-regions <clean.glb> --out <dir> [--radius 0.075] [--zones zones.json]` | `creature.py` | vùng của lưới theo khoảng cách tới thân lõi (tóc, bờm…), `regions.npz`, `landmarks_guess.json`; không cần Blender | không |
+| `auto-rig <clean.blend\|clean.glb> --regions <dir>/regions.npz (--landmarks rig.json \| --landmarks-from bones.json) --out <dir>` | `creature.py` | rig trên lưới đủ chi tiết: sống B-spline, chi IK, chuỗi lò xo, bốn action thử + `rig_report.json` | không (CPU) |
+| `motion-check <model>.blend#<Collection> [--json F]` | `motioncli.py` | số đo chuyển động của mọi action (trượt chân, gãy khúc, xuyên thân, key LINEAR, giật, bước quay) | không (CPU) |
+| `motion-test <model>.blend#<Collection> --out <dir>` · `rig-demo wing\|leg\|serpent\|spring --out <dir>` | `motioncli.py` | `motion-check` + clip thấp cho mỗi action và góc nhìn; rig mẫu chạy được | `motion-test`: khoá GPU |
+| `bench-scene --out <dir> [--size ci\|lab] [--load S\|M\|L] [--seed N]` | `benchcli.py` | cảnh benchmark bench-v2 tất định, không tải gì; đo bằng `bench --scene` | không (CPU) |
+
+Cờ thêm của `render|still|keyframes`: `--preset`, `--camera-path`, `--lod-mode`, `--mist` (`fastcli.py`), `--no-dof`,
+`--allow-rotation-jumps` (`motioncli.py`), `--scene FILE.blend[#Camera]` (`scenecli.py`). Quy trình và ngưỡng:
+`.claude/skills/film-compose-shot/references/blender-method.md` (mục "Quy trình nhanh 1 cú máy", "Chuẩn chuyển động",
+"Lấy nét và rack focus", "Góc quay unwrap", "Blender MCP và script nền").
+
+### Phiên MCP nền của agent (`mcp-session`, #232)
+
+```bash
+python tools/blender/blender.py mcp-session start [<file>.blend] [--port N] [--agent A] [--allow-render] [--wait 90] [--dry-run]
+python tools/blender/blender.py mcp-session call --code-file <bước>.py [--timeout 120] [--keep-on-timeout]   # script gán result = {...}
+python tools/blender/blender.py mcp-session call --code "result = {'n': len(bpy.data.objects)}"
+python tools/blender/blender.py mcp-session call get_objects_summary ['{"json": "args"}' | @args.json]
+python tools/blender/blender.py mcp-session list [--json]
+python tools/blender/blender.py mcp-session stop [--port N | --all] [--force]
+```
+- Một Blender nền (`--background`, `--online-mode`, add-on `bl_ext.user_default.mcp`, lệnh `blender_mcp --port N`) cho mỗi
+  agent, giữ cảnh trong bộ nhớ: `start` 2 s, mỗi `call` 1,1–1,7 s (đo 2026-12-02, Blender 5.3).
+- Cổng 9881–9889, khoá bằng file trạng thái tạo độc quyền trong `out/_mcp/sessions/` của checkout chính (`FILM_MCP_DIR`);
+  9876 (GUI của chủ lab) và cổng ngoài dải bị từ chối. Sẵn sàng = nối được TCP (Blender nền đệm stdout).
+- `pathguard.py` và `mcp_guard.py` chạy trước lệnh MCP: không ghi ra ngoài lab, không render, không bake. `call` từ chối
+  trước khi gửi mọi lệnh render/bake/chụp màn hình; `start --allow-render` chỉ cho still Workbench/EEVEE ≤ 960×540.
+- `call --timeout` là hạn đồng hồ cả lệnh (tối đa 300 s); hết hạn → phiên bị dừng, mã 124. Mã thoát: 0 · 1 lỗi (công
+  cụ hoặc script báo lỗi, phiên chết) · 2 từ chối · 124 hết hạn.
+- Chỉ dừng tiến trình mà dòng lệnh chứng minh là phiên đó (`blender_mcp` + `--port N`); phiên của agent khác cần
+  `--force`; cổng đang nghe mà không có file trạng thái không bao giờ bị đụng. Sự cố: `docs/RUNBOOK.md` mục "Phiên MCP
+  nền của agent".
 
 ### Phôi từ ảnh (`mesh-prep`, `mesh-check`)
 
@@ -96,6 +156,44 @@ Mesh ảnh → 3D (`tools/comfy/comfy.py run hunyuan3d`) là "súp tam giác": k
    không kín, mảnh rời, IoU < 0,85, tỉ lệ lệch > 10 %).
 
 `mesh-check` làm bước 1 và 4 cho một GLB bất kỳ, không Blender, không GPU (`--sheet`, `--json` để ghi file; không ghi đè).
+Phần chọn thêm (không có cờ thì báo cáo giữ nguyên khoá cũ):
+- `--fov ĐỘ [--yaw-search ĐỘ[:BƯỚC]]` (#167): bóng **phối cảnh** qua máy quay lỗ kim (ảnh concept là ảnh phối cảnh; bóng
+  trực giao từng chấm 0,57 cho con đúng 0,91), dò góc xoay quanh trục đứng, báo góc tốt nhất (`perspective` trong JSON).
+- `--porosity` (#167): độ rỗ của phôi thô: tỉ lệ cạnh hở (cả lưới và theo 5 dải dọc trục dài nhất), lỗ nhìn xuyên của ba
+  bóng (front/side/back), một điểm `score` để chọn seed (0 = kín; > 0,05 cảnh báo). Lỗ không xuyên chỉ hiện ở cạnh hở.
+- `--vcol` (#146): màu đỉnh `COLOR_0` (glTF quy định tuyến tính) bị mã hoá sRGB một hay hai lần (TRELLIS.2). Không có ảnh
+  đối chiếu thì chỉ là **phỏng đoán** theo phân bố giá trị (`suspect_once`/`suspect_twice`: mỗi lần mã hoá nâng vùng
+  tối; model trắng/pastel cũng bị nghi) – xem model trước khi sửa. `meshcheck.vcol_encoding(colors, reference=...)`
+  cho kết luận chắc khi có màu tuyến tính đúng của cùng các đỉnh.
+- `--fix-vcol <mới>.glb [--vcol-decode auto|1|2]`: ghi bản sao chỉ đổi byte của `COLOR_0` (giải mã sRGB 1–2 lần, alpha
+  và hình học giữ nguyên, không bake lại); không ghi đè.
+
+`--keep-zone zones.json` (#223, cả `mesh-clean`): mảnh rời nhỏ có tâm nằm trong một vùng của `zones.json` (cùng định
+dạng với `mesh-regions --zones`: `box` hoặc `near`) và có ít nhất `--keep-min-verts` đỉnh **không bị xoá**: `mesh-clean`
+giữ nó trong lưới, `mesh-prep` đưa nó sang object `<tên>_loose` (collection `loose`, file `<tên>_loose.glb`), ngoài
+bước retopo. `mesh-clean` đếm mảnh rời trên lưới đã gộp đỉnh trùng vị trí (GLB có UV tách đỉnh dọc mọi đường nối UV:
+trước đây 99 % phôi Chúc Long bị coi là mảnh vụn).
+
+### Thân sản xuất: `retopo` và `uv` (#242, CPU, không khoá GPU)
+
+`retopo`: lưới **kín** (một lớp da; phôi thô phải qua bước remesh solid trước) → `retopo_in.obj` (Blender) → AutoRemesher
+CLI đã đăng ký ở `tools` của `tools/comfy/comfy.lock.json` (tìm trong thư mục lab-tools: `FILM_LAB_TOOLS`, không thì cạnh
+thư mục model dùng chung của Comfy; **không bao giờ tự tải** – thiếu thì từ chối) với `--target-quads`/`--adaptivity` (mật
+độ theo độ cong: đầu dày hơn thân) → dọn (mảnh lớn nhất, mặt trên cạnh dùng chung quá hai mặt, vùng `--drop-labels`,
+tách n-gon, vá lỗ, pháp tuyến) → `<tên>_retopo.blend/.glb/.obj` + `retopo.json`: manifold hay không (cạnh hở, cạnh quá
+tải, đỉnh nơ bướm, số mảnh), mặt tự cắt (tổng, theo dải, theo nhãn), đỉnh bất thường, cạnh trung vị theo `--bands` dải dọc
+trục dài nhất và theo nhãn `--labels` (regions.npz của `mesh-regions`), Hausdorff lấy mẫu so với nguồn. `--from-obj` bỏ
+bước remesher (đo một OBJ đã remesh). AutoRemesher không tất định: hai lần chạy lệch ~1 % số mặt.
+
+`uv`: đường cắt (viền vùng của `uv_regions.json`, viền tấm mỏng `--thin-group`, tấm mỏng tách hai mặt, đầu: mặt phẳng
+`split` + đường giữa + k-means `chart_m2`, ống: **một** đường bụng + vòng mỗi `seg` mét, chi: một đường mặt sau, mảng còn
+quai: cut graph) → SLIM (ABF rồi smart project cho mảng SLIM không giải) → tỉ lệ texel chung cho mỗi nhóm (tính bằng numpy:
+`uv.average_islands_scale` của Blender 5.3 kéo rách mặt kề nhóm) → pack **từng nhóm vào một tile UDIM** ở chế độ chọn
+MẶT, mọi mặt khác bị ẩn, đếm lại số mặt đã chọn (#212); vùng `kind: head` nhận nhiều tile (`res` 4096, số tile theo
+`px_per_m`); pack xong mà hai đảo còn chung texel thì pack lại `CONVEX` rồi `AABB` → `<tên>_uv.blend` + `uv.json`: px/m
+(trung vị, p05) và độ giãn (p50, p95 theo diện tích) từng vùng, tỉ lệ mặt SLIM giải được, **texel bị hai đảo cùng phủ**
+(`overlap_px`, #220) và texel một đảo tự gấp lên chính nó (`fold_px`), theo tile (`uvcheck.py`, lấy mẫu tâm texel).
+`--check-only` chỉ đo lớp UV đang có. Không bake texture (cần Cycles: bước sau, có khoá GPU).
 `mesh-prep` từ chối (2) trước khi chạy Blender: file không phải GLB, `--out` không trống, tham số sai.
 
 ### Turntable (duyệt model, G2)
@@ -237,6 +335,10 @@ sau khi đổi shader mất thêm 1–2 phút để EEVEE biên dịch shader (c
 - `tests/test_blender_mesh.py` (WSL): `meshcheck.py` trên GLB nhỏ tự viết (đọc, nút biến đổi, đỉnh gộp, lỗ, mảnh rời,
   bóng, IoU, lật gương), `mesh-check` và `mesh-prep` với Blender giả. `meshprep.py` (QuadriFlow, voxel) chưa chạy với
   Blender thật trong test.
+- `tests/test_retopo_uv.py` (WSL): `meshtopo.py` (OBJ, manifold, nơ bướm, mật độ), `uvcheck.py` (px/m, độ giãn, đảo UV,
+  texel chồng và gấp), `retopo`/`uv` với Blender giả và remesher giả (không tải, không khoá GPU). `tests/test_meshcheck_w4.py`:
+  bóng phối cảnh, dò yaw, độ rỗ, màu đỉnh sRGB. `tests/test_penetration.py`: đo xuyên trên lưới tự cắt (#216).
+  `retopo_bpy.py`, `uv_bpy.py` chưa chạy với Blender thật trong test (đã chạy tay trên Chúc Long, xem `blender-method.md` §8).
 - `tests/test_blender_render.py`: render thật 64x36, 3 khung; tự bỏ qua khi không có Blender. Chạy trên Windows:
   `cd tests && python -m unittest test_blender_render -v`. Still Cycles phải ghi `device` OPTIX/CUDA.
 - `tests/test_gpu_guard.py` (#115): `gpudevice.py` với cài đặt Cycles giả (OptiX tường minh, ô CPU tắt, không GPU → thoát

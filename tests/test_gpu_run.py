@@ -362,6 +362,50 @@ class TestQueue(QueueCase):
             t.close()
         self.assertEqual(gr.queue_list(), [])
 
+    def test_arrival_order_survives_a_clock_step_back(self):
+        # #234 ("place 1 of 2" for the job that came second): the stamp in the ticket's name orders the queue, and
+        # it came from the wall clock alone; a step back (WSL2 time sync) put the later job first
+        first = gr.Ticket(gr.lock_path(), "first")
+        self.addCleanup(first.close)
+        with mock.patch.object(gr.time, "time_ns", lambda: first.t_ns - 3 * 10**9):
+            late = gr.Ticket(gr.lock_path(), "late")
+            self.addCleanup(late.close)
+            self.assertGreater(late.t_ns, first.t_ns)
+            self.assertEqual([t["label"] for t in gr._scan_queue(gr.lock_path(), own=late.path)], ["first", "late"])
+        self.assertEqual([t["label"] for t in gr.queue_list()], ["first", "late"])
+
+    def test_a_ticket_ahead_of_the_clock_gets_no_grace(self):
+        qdir = Path(gr.queue_dir())
+        qdir.mkdir(parents=True)
+        dead = qdir / f"{time.time_ns() + 3600 * 10**9:020d}-1-abcdef.ticket"
+        dead.write_text(json.dumps({"label": "dead"}))
+        self.assertEqual(gr.queue_list(), [], "nobody holds its byte: it must not wait for the clock to catch up")
+        self.assertFalse(dead.exists())
+        live = gr.Ticket(gr.lock_path(), "live", t_ns=time.time_ns() + 3600 * 10**9)
+        self.addCleanup(live.close)
+        self.assertEqual([t["label"] for t in gr.queue_list()], ["live"], "a held one stays")
+
+    def test_a_waiter_whose_ticket_vanished_keeps_its_place(self):
+        log = self.tmp / "order.log"
+        with gr.gpu_lock("holder"):
+            w1 = self.waiter(1, log)
+            self.wait_tickets(1)
+            w2 = self.waiter(2, log)
+            self.wait_tickets(2)
+            first = self.tickets()[0]
+            stamp = first.name.split("-")[0]
+            if os.name == "nt":
+                self.skipTest("an open ticket cannot be removed on Windows")
+            first.unlink()                          # what a scanner does to a ticket it takes for dead
+            deadline = time.monotonic() + 30
+            while not (len(self.tickets()) == 2 and first not in self.tickets()):
+                self.assertLess(time.monotonic(), deadline, "w1 never took a new ticket")
+                time.sleep(0.05)
+            self.assertEqual(self.tickets()[0].name.split("-")[0], stamp, "the new ticket carries the old stamp")
+        for w in (w1, w2):
+            w.communicate(timeout=60)
+        self.assertEqual(log.read_text().split(), ["1", "2"])
+
     def test_bridge_shaped_calls(self):
         """D:/Projects/Danny/.gpu_run.py loads this module by path and calls exactly these."""
         self.assertFalse(gr.held_by_parent())

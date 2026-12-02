@@ -242,7 +242,7 @@ def run(c, a, wid, template, meta, wf_sha):
         if hook:
             hook.key = f"comfy-{pid}"
             hook.start(f"{wid} · voxel {p['voxel_res']} · {p['steps']} steps · ~{est:.0f} s GPU (estimate)")
-        res = geo.waiter(c)(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook, t0=t0,
+        res = c.queue_and_wait(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook, t0=t0,
                             job={"seed": p["seed"], "inputs": {a.image: inp["sha256"]}, "plan_sha256": gsha})
         if res is None:
             return c.FAILED
@@ -282,7 +282,7 @@ def run(c, a, wid, template, meta, wf_sha):
         final("ok", "", usage)
         geo.job_done(c, a)
         if hook:
-            hook.rv.step(os.path.splitext(os.path.basename(a.out))[0], glb=a.out, stats=counts or {})
+            geo.publish_glb(c, hook, os.path.splitext(os.path.basename(a.out))[0], a.out, counts)
             hook.finish([], gpu_s=gpu, message=f"{gpu:g} GPU s")
         n = f"{counts['verts']} verts, {counts['tris']} tris, " if counts else ""
         t = ("textures " + "+".join(k for k in ("baseColor", "metallicRoughness", "normal") if tex.get(k)) + ", ") \

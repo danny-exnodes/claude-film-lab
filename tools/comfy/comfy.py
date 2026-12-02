@@ -13,7 +13,8 @@
                      check the install against comfy.lock.json; never downloads a model (only lists what is missing);
                      --portable downloads + extracts the pinned portable ComfyUI when none is installed
   python tools/comfy/comfy.py models [--set S] [--verify] [--lock L]
-                     each model file of the lock: present / size ok / (--verify) sha256 ok when the lock pins one
+                     each model file of the lock: present / size ok / (--verify) sha256 ok when the lock pins one;
+                     --set <a set of tools/geo3d/geo3d.lock.json>: its files under the geo3d weights folder (#235)
   python tools/comfy/comfy.py models --inventory [--suggest-clean]
                      read-only: every model file in ComfyUI's model folders (size, family, registry status, which lab
                      workflow uses it), the lab tools, the weights of tools/geo3d/geo3d.lock.json (#143), the model
@@ -22,7 +23,8 @@
   python tools/comfy/comfy.py models --fetch SET [--yes]
                      download a lock set from Hugging Face: without --yes only the plan (files, sizes, total, free
                      space); --yes (main session, after the owner said yes) downloads via <file>.part (resumed with
-                     Range), checks size + sha256 (lock or the HF LFS oid), renames only then, never overwrites
+                     Range), checks size + sha256 (lock or the HF LFS oid), renames only then, never overwrites.
+                     A set of tools/geo3d/geo3d.lock.json: the plan only (no network; --yes is refused, #235)
   python tools/comfy/comfy.py workflows                    id, title, model files, inputs, constraints
   python tools/comfy/comfy.py run <workflow> (--prompt TEXT | --prompt-file F.json|.yaml) --out <clips>/<name>_v<NN>.mp4
                      [--image START.png [--last END.png]] [--ref IMG ...] [--guide SECONDS=IMG ...] [--ref-size match|max]
@@ -33,7 +35,8 @@
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
   python tools/comfy/comfy.py run qwen-edit --image IN.png [--ref R.png ...] (--prompt TEXT | --prompt-file F.txt)
                      --out <dir>/<id>_v<NN>.png [--lightning 4|8] [--steps N] [--cfg C] [--denoise D] [--seed N]
-                     [--size WxH] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)] [--lora FILE[:S] ...]
+                     [--size WxH [--fit pad|crop]] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)]
+                     [--lora FILE[:S] ...]
   python tools/comfy/comfy.py run hunyuan3d --image <concept on white>.png --out <asset>_raw_v<NN>.glb
                      [--octree 256|512] [--steps 30] [--cfg 5] [--seed N] [--allow-bg]
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
@@ -50,6 +53,8 @@
   python tools/comfy/comfy.py run pixal3d --image <front on white>.png [--views LEFT,BACK,RIGHT] --out <asset>_raw_v<NN>.glb
                      [--fov DEG] [--steps 20] [--cfg 7.5] [--seed N] [--voxel-res 1024|1536] [--faces 200000]
                      [--texture-size 1024|2048|4096] [--allow-bg] (--ledger L.csv | --no-ledger) [--dry-run]
+  python tools/comfy/comfy.py run mesh-solid --mesh <asset>_raw_v<NN>.glb --out <asset>_solid_v<NN>.glb [--remesh-res 512]
+                     [--fill 20] [--holes 0.03] [--drop-small 0.01] [--revoxel RES] (--ledger L.csv | --no-ledger) [--dry-run]
   python tools/comfy/comfy.py interrupt (--prompt-id ID | --ledger L.csv)     stop our own job(s), never a global stop
   python tools/comfy/comfy.py free        POST /free: ComfyUI unloads its models (after a failed --keep-models batch);
                                           starts nothing, queues nothing; takes the GPU lock without waiting
@@ -66,8 +71,9 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
            Turbo LoRA, 2 steps, cfg 1, drafts only. Ledger kind image, model comfy:qwen-image. --review: the sampler steps as progress and the
            image as a step of an "image" build.
   qwen-edit Qwen-Image-Edit 2511 image edit (one PNG): --image = image 1 (the one redrawn, scaled to ~1 MP, multiple
-           of 16), --ref = images 2-3 ("Picture 2/3" in the prompt); output size = the input's (--size WxH overrides,
-           center-cropped when the aspect differs). 40 steps, cfg 4; --lightning 4|8 = lightx2v LoRA (4/8 steps,
+           of 16), --ref = images 2-3 ("Picture 2/3" in the prompt); output size = the input's (--size WxH overrides;
+           another aspect: center-cropped with a warning, refused beyond 2x unless --fit pad (the input is padded
+           with white to that aspect before the edit, #197) or --fit crop is given). 40 steps, cfg 4; --lightning 4|8 = lightx2v LoRA (4/8 steps,
            cfg 1). --negative only when cfg > 1 (refused at cfg 1: no effect). --denoise < 1 keeps more of image 1.
            --ref-mode vl: refs only seen by the VL encoder. Ledger kind image, model comfy:qwen-edit.
            --lora FILE[:STRENGTH] (repeat, at most 3; strength -2..2, not 0, default 1): extra LoRAs chained after the
@@ -86,9 +92,12 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
   pixal3d  Pixal3D (int8, TencentARC, MIT): TRELLIS.2 with pixel-aligned (back-projected) image features, closer to
            the input; FOV of the input from MoGe-3 (or --fov). --views LEFT,BACK,RIGHT ('_' skips) switches to
            pixal3d-mv (front + 1-3 views 90 degrees apart, framed at one common scale here). tools/comfy/pixal3d.py.
+  mesh-solid a mesh soup (a raw image-to-3D GLB) -> one closed shell: core RemeshMesh (solid) -> FillHoles, no model
+           weights, geometry only (#201; tools/comfy/mesh_solid.py). Ledger kind image, model comfy:mesh-solid.
 Module workflows: a meta with "module": "<stem>" runs tools/comfy/<stem>.py (run/describe); a flag of another workflow
 (MODULE_FLAGS: --octree, --allow-bg, --detail, --fov, --edge, --refine, --video, --work-px, --voxel-res, --faces,
---texture-size, --views) is refused (exit 2) before anything else.
+--texture-size, --views, --mesh, --remesh-res, --fill, --holes, --drop-small, --revoxel) is refused (exit 2) before
+anything else.
 H3 rules: length = 17k+5 frames at 24 fps (`--seconds` is snapped up); the start frame is center-cropped to the canvas
 aspect and resized with Lanczos to exactly the canvas in a temp file before upload (the node would stretch it; the source file is
 never touched); CFG-distilled: no negative prompt (--negative is refused); 20 steps; --turbo (Lightning LoRA, few
@@ -120,7 +129,7 @@ free_memory) so the next holder (a Blender render) gets the 16 GB VRAM (--keep-m
 consecutive comfy runs); when polling lost the server, up to LOST_WAIT (10 min) waiting for our prompt to leave
 ComfyUI's queue (else the ledger note says it may still run).
 Timeout (#100): --timeout S, else automatic: max(2400, 3 x the GPU estimate), printed before the run (H3 768p 8 s:
-estimate ~2700 s -> 8100 s; tools: h3_estimate). A job estimated over 15 min says it holds the GPU for the whole run and
+estimate 1601.5 s, measured -> ~4800 s; tools: h3_estimate, H3_ANCHORS). A job estimated over 15 min says it holds the GPU for the whole run and
 its estimate goes into gpu.owner (`python tools/gpu_run.py status` shows it).
 Server lost (#91): before POST /prompt the job writes <out>.job.json (argv with the seed pinned, inputs' sha256, the
 graph's sha256 with placeholder upload names); it is removed once the output is saved. When polling fails POLL_ERRORS
@@ -196,6 +205,8 @@ ALLOWED_NODES = frozenset({
     # Pixal3D (pixal3d, pixal3d-mv: pixel-aligned TRELLIS.2 from one image or 2-4 views; tools/comfy/pixal3d.py;
     # also MoGe's LoadMoGeModel/MoGeInference/MoGeGeometryToFOV/PreviewAny for the FOV of one image)
     "Pixal3DConditioning", "Pixal3DMultiViewConditioning",
+    # mesh-solid (a mesh soup -> one closed shell, core mesh nodes, no model; tools/comfy/mesh_solid.py; also SaveGLB)
+    "Load3D", "Get3DComponents", "RemeshMesh", "FillHoles", "GetMeshInfo",
 })
 # /object_info's python_module of a class: core nodes come from these modules. A paid API/partner node
 # (comfy_api_nodes) or a custom node that registered a class under a core name is refused before anything is sent.
@@ -975,7 +986,7 @@ def parse_guide(text):
 def edit_flags(a):
     """The qwen-edit-only flags given on the command line."""
     return [f for f, v in (("--lightning", a.lightning), ("--denoise", a.denoise is not None),
-                           ("--ref-mode", a.ref_mode)) if v]
+                           ("--ref-mode", a.ref_mode), ("--fit", getattr(a, "fit", None))) if v]
 
 
 def check_inputs(a, meta, wid):
@@ -1386,9 +1397,17 @@ def out_gate(a, frames=1, size=None, *, mp4=False, extra_mb=0.0):
     if st is None:
         return None
     frames = max(1, int(frames or 1))
+    wh = tuple(int(x) for x in (size or OUT_SIZE))
     try:
-        r = st.preflight(out, frames, tuple(int(x) for x in (size or OUT_SIZE)), mp4=bool(mp4) and frames > 1,
-                         exr_mb=(float(extra_mb) / frames) or None)
+        try:
+            if extra_mb and frames == 1:        # a mesh (GLB + sidecars): no frame sequence, just its reserve (#235)
+                r = st.preflight(out, 1, None, mp4=False, png=False, extra_bytes=int(float(extra_mb) * 1024 * 1024))
+            else:
+                r = st.preflight(out, frames, wh, mp4=bool(mp4) and frames > 1,
+                                 extra_bytes=int(float(extra_mb) * 1024 * 1024))
+        except TypeError:                       # an older tools/storage.py without extra_bytes / png
+            r = st.preflight(out, frames, wh, mp4=bool(mp4) and frames > 1,
+                             exr_mb=(float(extra_mb) / frames) or None)
     except Exception as e:                  # noqa: BLE001  (an estimate: a broken one warns, the run goes on)
         warn(f"storage preflight failed ({type(e).__name__}: {e}): not checked")
         return None
@@ -1442,12 +1461,12 @@ def hold_gpu(wid, eta=None):
 
 
 # --- estimate, timeout, job file, server-down detection, queue_and_wait (#91, #100) ----------------------------------
-# H3 GPU seconds at 20 steps on the owner's RTX 5070 Ti (setup + decode included). 768p 124 frames measured 2026-11-25
-# (713 s); 768p 192 frames ran over 40 min and was cut by the old 2400 s timeout (#100): 2700 s is a conservative
-# placeholder until it is measured (docs/BACKLOG.md); 480p 124 frames from the owner's Desktop logs. Between anchors the
-# time is interpolated log-log, outside them extrapolated with the 768p slope (~3: attention over the frames), and it
-# scales linearly with the steps (the turbo LoRA's few steps included).
-H3_ANCHORS = {"768p": [(124, 713.0), (192, 2700.0)], "480p": [(124, 235.0)]}
+# H3 GPU seconds at 20 steps on the owner's RTX 5070 Ti (setup + decode included), every anchor measured
+# (docs/knowledge/benchmarks-v1.md): 768p 124 frames 713 s (2026-11-25), 768p 192 frames 1601.5 s (h3-i2v first-last
+# frame, 2026-11-29; #231: the 2700 s placeholder is gone); 480p 124 frames 235 s (the owner's Desktop logs), 480p 192
+# frames 420 s (h3-r2v with guides, 2026-11-27). Between anchors the time is interpolated log-log, outside them
+# extrapolated with the 768p slope (~1.85), and it scales linearly with the steps (the turbo LoRA's few steps included).
+H3_ANCHORS = {"768p": [(124, 713.0), (192, 1601.5)], "480p": [(124, 235.0), (192, 420.0)]}
 H3_STEPS = 20
 TIMEOUT_FLOOR = 2400.0      # seconds: the smallest automatic --timeout (the old fixed default)
 TIMEOUT_FACTOR = 3.0        # automatic --timeout = max(TIMEOUT_FLOOR, TIMEOUT_FACTOR x estimate)
@@ -1701,7 +1720,7 @@ def run_argv(a, seed):
         if tok.startswith("--seed=") or tok == "--dry-run":
             continue
         out.append(tok)
-    return out + ["--seed", str(seed)]
+    return out + (["--seed", str(seed)] if seed is not None else [])      # moge, da3, mesh-solid have no seed
 
 
 def workflow_sha(wid):
@@ -2126,6 +2145,12 @@ MODULE_FLAGS = {
     "faces": ("trellis2", "pixal3d", "pixal3d-mv"),
     "texture_size": ("trellis2", "pixal3d", "pixal3d-mv"),
     "views": ("pixal3d", "pixal3d-mv"),
+    "mesh": ("mesh-solid",),
+    "remesh_res": ("mesh-solid",),
+    "fill": ("mesh-solid",),
+    "holes": ("mesh-solid",),
+    "drop_small": ("mesh-solid",),
+    "revoxel": ("mesh-solid",),
 }
 
 
@@ -2470,11 +2495,22 @@ def check_edit_inputs(a, meta, wid):
         refuse(f"sidecar exists: {a.out}.json (versions only go up)")
     in_w, in_h = image_size(a.image)
     w, h = parse_size(a.size, meta, wid) if a.size else (in_w, in_h)
-    crop = "disabled"
-    if abs(w / h - in_w / in_h) > 0.01 * (in_w / in_h):
-        crop = "center"
-        warn(f"--size {w}x{h} has another aspect than the input ({in_w}x{in_h}): the edited image is center-cropped "
-             "to it, then scaled (Lanczos)")
+    fit = getattr(a, "fit", None)
+    if fit and not a.size:
+        refuse("--fit pad|crop says how --size WxH meets an input of another aspect: give --size too")
+    crop, pad = "disabled", None
+    ratio = max((w / h) / (in_w / in_h), (in_w / in_h) / (w / h))
+    if ratio > 1.01:
+        if fit == "pad":                    # #197: image 1 goes up padded with white to the aspect of --size
+            pad = pad_size(in_w, in_h, w, h)
+        elif fit != "crop" and ratio > FIT_REFUSE:
+            refuse(f"--size {w}x{h} is {ratio:.1f}x away from the aspect of the input ({in_w}x{in_h}): a centre crop "
+                   f"would cut most of the picture away (#197). --fit pad pads the input with white to "
+                   f"{w}x{h}'s aspect before the edit (nothing is lost); --fit crop keeps the centre crop")
+        else:
+            crop = "center"
+            warn(f"--size {w}x{h} has another aspect than the input ({in_w}x{in_h}): the edited image is "
+                 "center-cropped to it, then scaled (Lanczos); --fit pad pads the input with white instead")
     d = meta["defaults"]
     light = meta["lightning"].get(a.lightning) if a.lightning else None
     if a.lightning and not light:
@@ -2507,7 +2543,34 @@ def check_edit_inputs(a, meta, wid):
             "seed": seed, "turbo": bool(light), "lightning": a.lightning if light else None,
             "lora": light["lora"] if light else None, "negative": a.negative if a.negative is not None
             else d.get("negative", ""), "denoise": float(denoise), "refs": refs, "ref_mode": ref_mode,
-            "megapixels": mp, "work": working_size(in_w, in_h, mp), "estimate": est, "loras": loras}
+            "megapixels": mp, "work": working_size(*(pad or (in_w, in_h)), mp), "estimate": est, "loras": loras,
+            "pad": pad, "fit": "pad" if pad else "crop" if crop == "center" else None}
+
+
+FIT_REFUSE = 2.0            # qwen-edit: --size this many times wider/taller than the input needs an explicit --fit
+
+
+def pad_size(in_w, in_h, w, h):
+    """The size of the white canvas that gives an in_w x in_h image the aspect of w x h without scaling it."""
+    if w / h > in_w / in_h:
+        return max(in_w, int(round(in_h * w / h))), in_h
+    return in_w, max(in_h, int(round(in_w * h / w)))
+
+
+def pad_image(src, dst, size, color=(255, 255, 255)):
+    """src centred on a `size` canvas of `color` (transparency flattened onto it), saved as PNG. -> offset (x, y)."""
+    from PIL import Image, ImageOps
+    with Image.open(src) as im0:
+        im = ImageOps.exif_transpose(im0)
+        can = Image.new("RGB", size, color)
+        off = ((size[0] - im.size[0]) // 2, (size[1] - im.size[1]) // 2)
+        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+            im = im.convert("RGBA")
+            can.paste(im, off, im.getchannel("A"))
+        else:
+            can.paste(im.convert("RGB"), off)
+        can.save(dst, "PNG")
+    return off
 
 
 def lora_arg(text):
@@ -2583,6 +2646,9 @@ def run_image(a, wid, template, meta, wf_sha):
           f"{speed}" + (f" · denoise {plan['denoise']:g}" if edit else "") + f" · seed {plan['seed']}")
     if edit:
         ww, wh = plan["work"]
+        if plan["pad"]:
+            print(f"image 1 {a.image}: {plan['in_width']}x{plan['in_height']} -> padded with white to "
+                  f"{plan['pad'][0]}x{plan['pad'][1]} (--fit pad, the aspect of {w}x{h})")
         print(f"image 1 {a.image}: {plan['in_width']}x{plan['in_height']} -> ~{ww}x{wh} working "
               f"({plan['megapixels']:g} MP, multiple of 16) -> {w}x{h} output"
               + (" (center crop)" if plan["crop"] == "center" else "") + " lanczos")
@@ -2626,11 +2692,20 @@ def run_image(a, wid, template, meta, wf_sha):
         try:
             names = []
             for key, path in [("image1", a.image)] + [(f"image{i + 2}", p) for i, p in enumerate(plan["refs"])]:
-                name = upload(path, f"film-lab_{rid[:12]}_{key}{os.path.splitext(path)[1].lower()}")
+                if key == "image1" and plan["pad"]:         # --fit pad (#197): a padded temp copy goes up
+                    with tempfile.TemporaryDirectory(prefix="film-comfy-") as td:
+                        padded = os.path.join(td, "image1.png")
+                        off = pad_image(path, padded, tuple(plan["pad"]))
+                        name = upload(padded, f"film-lab_{rid[:12]}_{key}.png")
+                        extra = {"padded": list(plan["pad"]), "pad_offset": list(off),
+                                 "uploaded_sha256": sha256_file(padded)}
+                else:
+                    name = upload(path, f"film-lab_{rid[:12]}_{key}{os.path.splitext(path)[1].lower()}")
+                    extra = {}
                 names.append(name)
                 inputs[key] = {"path": path, "sha256": sha256_file(path), "size": list(image_size(path)),
-                               "uploaded": name}
-        except (ComfyError, OSError) as e:
+                               "uploaded": name, **extra}
+        except (ComfyError, OSError, ValueError) as e:
             refuse(f"upload failed ({e}); nothing queued, no ledger row")
         values.update(image=names[0], refs=names[1:])
         graph = build_graph(template, meta, values)
@@ -2708,6 +2783,7 @@ def run_image(a, wid, template, meta, wf_sha):
         if edit:
             sidecar.update(lightning=plan["lightning"], denoise=plan["denoise"], ref_mode=plan["ref_mode"],
                            megapixels=plan["megapixels"], working_size=list(plan["work"]), crop=plan["crop"],
+                           fit=plan["fit"],
                            input_size=[plan["in_width"], plan["in_height"]], inputs=inputs,
                            loras=[{"file": x["file"], "strength": x["strength"], "sha256": x["sha256"]}
                                   for x in plan["loras"]])
@@ -2906,7 +2982,11 @@ def models_cmd(a):
         refuse("no models folder: set FILM_COMFY_MODELS (or FILM_COMFY_HOME)")
     sets = sorted({m["set"] for m in lock["models"]})
     if a.set and a.set not in sets:
-        refuse(f"--set {a.set}: the lock has {', '.join(sets) or 'no set'}")
+        glock = load_geo3d_lock() if a.lock is None else None       # #235: the sets of tools/geo3d/geo3d.lock.json
+        if glock and a.set in glock["sets"]:
+            return geo3d_set_cmd(glock, a.set)
+        refuse(f"--set {a.set}: the lock has {', '.join(sets) or 'no set'}"
+               + (f"; tools/geo3d/geo3d.lock.json has {', '.join(sorted(glock['sets']))}" if glock else ""))
     print(f"models folder: {mdir}")
     rows = model_rows(lock, mdir, a.set, a.verify)
     for m, p, state, ok in rows:
@@ -2915,6 +2995,92 @@ def models_cmd(a):
     bad = sum(1 for *_, ok in rows if not ok)
     print(f"{len(rows) - bad}/{len(rows)} ok")
     return FAILED if bad else 0
+
+
+# --- the sets of tools/geo3d/geo3d.lock.json: check and plan, never a download (#235) ------------------------------------
+def geo3d_set_rows(glock, name, root):
+    return [r for r in geo3d_rows(glock, root) if r[0]["set"] == name]
+
+
+def geo3d_head(glock, name, root):
+    """The lines every geo3d listing starts with: the folder, the licence, the registry verdict."""
+    info = glock["sets"].get(name) or {}
+    print(f"geo3d set {name} (tools/geo3d/geo3d.lock.json) -> {root or '? (set FILM_GEO3D_MODELS)'}")
+    if info.get("license"):
+        print(f"licence: {info['license']}")
+    if info.get("note"):
+        print(f"note: {info['note']}")
+    print(f"registry: status {info.get('status') or 'not classified'} · decision {info.get('decision') or '-'} · "
+          f"commercial {info.get('commercial') or '-'} · verified {info.get('verified') or '-'}"
+          + (f" · {info['reason']}" if info.get("reason") else ""))
+    return info
+
+
+def geo3d_set_cmd(glock, name):
+    """`models --set <geo3d set>`: every lock file of the set under the geo3d weights folder (read-only)."""
+    root = geo3d_root()
+    geo3d_head(glock, name, root)
+    rows = geo3d_set_rows(glock, name, root)
+    for m, p, state, ok in rows:
+        size = f"{m['size'] / 1e9:.2f} GB" if m.get("size") else "-"
+        label = "/".join(x for x in (m["dir"], "" if m["folder"] == "." else m["folder"], m["file"]) if x)
+        print(f"{'ok ' if ok else 'BAD'} {name:20} {label:70} {size:>9}  {state}")
+    bad = sum(1 for *_, ok in rows if not ok)
+    print(f"{len(rows) - bad}/{len(rows)} ok")
+    return FAILED if bad else 0
+
+
+def geo3d_fetch_plan(a, glock, name):
+    """`models --fetch <geo3d set>`: the download PLAN only (files, sizes, sources, free space). comfy.py never
+    downloads geo3d weights: no network call here, and --yes is refused (exit 2)."""
+    if a.yes:
+        refuse(f"--fetch {name} --yes: {name} is a set of tools/geo3d/geo3d.lock.json: comfy.py only prints its "
+               "plan and never downloads geo3d weights (#235); run it without --yes, show the plan to the owner; "
+               "nothing downloaded")
+    root = geo3d_root()
+    info = geo3d_head(glock, name, root)
+    if info.get("status") == "blocked" or info.get("decision") in ("rejected", "removed"):
+        warn(f"geo3d set {name} is {info.get('status') or '-'}/{info.get('decision') or '-'} in the registry: do not "
+             "install it before that is settled")
+    for req in info.get("requires") or []:
+        rr = geo3d_set_rows(glock, req, root)
+        print(f"also uses geo3d set {req}: {sum(1 for _, p, state, ok in rr if ok and state == 'ok')}/{len(rr)} present")
+    need, todo, problems = 0, 0, []
+    for m, p, state, ok in geo3d_set_rows(glock, name, root):
+        label = "/".join(x for x in (m["dir"], "" if m["folder"] == "." else m["folder"], m["file"]) if x)
+        hf, size = m.get("hf"), m.get("size")
+        src = (f"hf {hf['repo']}@{hf.get('revision', 'main')}:{hf['path']}" if isinstance(hf, dict) and hf.get("repo")
+               and hf.get("path") else "no source in the lock")
+        if state == "ok":
+            print(f"  {'present':8} {label:74} {(size or 0) / GB:7.2f} GB")
+        elif p and os.path.isfile(p):
+            problems.append(label)
+            print(f"  {'BAD':8} {label:74} {(size or 0) / GB:7.2f} GB  CONFLICT: {state}: never overwritten")
+        elif src.startswith("no source") or size is None:
+            if not m.get("optional"):
+                problems.append(label)
+            print(f"  {'MISSING':8} {label:74} {(size or 0) / GB:7.2f} GB  {src}"
+                  + (" (optional)" if m.get("optional") else "") + ("" if size is not None else "; no size in the lock"))
+        else:
+            todo, need = todo + 1, need + size
+            print(f"  {'fetch':8} {label:74} {size / GB:7.2f} GB  {src}" + (" (optional)" if m.get("optional") else "")
+                  + (" · sha256 pinned in the lock" if m.get("sha256") else " · sha256 not pinned"))
+    target = existing_dir(root) if root else None
+    try:
+        free = shutil.disk_usage(target).free if target else None
+    except OSError:
+        free = None
+    print(f"to download: {todo} file(s), {need / GB:.2f} GB · {drive_of(target) if target else '?'} free "
+          + ("?" if free is None else f"{free / GB:.1f} GB (after: {(free - need) / GB:.1f} GB)"))
+    if problems:
+        print(f"cannot be fetched safely: {', '.join(problems)}")
+    if free is not None and free - need < FETCH_MARGIN:
+        print(f"NOT ENOUGH SPACE on {drive_of(target)} (keeps {FETCH_MARGIN / GB:.0f} GB free): see models --inventory "
+              "--suggest-clean")
+    print("plan only: nothing downloaded, nothing contacted. comfy.py never downloads geo3d weights (#235): show this "
+          "plan to the owner (CLAUDE.md: no model download without a yes); state of the folder: python "
+          "tools/geo3d/geo3d.py models")
+    return 0
 
 
 # --- models --inventory / --suggest-clean (read-only) -----------------------------------------------------------------
@@ -3306,13 +3472,17 @@ def fetch_cmd(a):
     lock = load_lock(a.lock)
     sets = sorted({m["set"] for m in lock["models"]})
     if name not in sets:
+        glock = load_geo3d_lock() if a.lock is None else None       # #235: a geo3d set: its plan, never a download
+        if glock and name in glock["sets"]:
+            return geo3d_fetch_plan(a, glock, name)
         cand = next((c for c in lock.get("candidates") or [] if c.get("name") == name), None)
         if cand:
             refuse(f"--fetch {name}: a registry candidate (status {cand.get('status') or 'not classified'}, decision "
                    f"{cand.get('decision') or '-'}), not installed and with no lock set: nothing to download. "
                    "Register its set (folder, file, size, sha256, hf, licence) in comfy.lock.json after the owner "
                    "approved it")
-        refuse(f"--fetch {name}: the lock has {', '.join(sets)}")
+        refuse(f"--fetch {name}: the lock has {', '.join(sets)}"
+               + (f"; tools/geo3d/geo3d.lock.json has {', '.join(sorted(glock['sets']))} (plan only)" if glock else ""))
     mdir = models_dir(layout(comfy_home()))
     if not mdir:
         refuse("no models folder: set FILM_COMFY_MODELS (or FILM_COMFY_HOME)")
@@ -3732,6 +3902,9 @@ r.add_argument("--seed", type=int, default=None, help="default: random (printed 
 r.add_argument("--steps", type=int, default=None, help="default: the workflow's (H3 20, qwen-t2i 30; --turbo: the LoRA's)")
 r.add_argument("--size", default=None, metavar="WxH",
                help="image workflows: image size (qwen-t2i default 1664x928; qwen-edit default: the input's)")
+r.add_argument("--fit", choices=["pad", "crop"], default=None,
+               help="qwen-edit with --size of another aspect than the input: pad (the input padded with white to that "
+                    "aspect, nothing lost) | crop (centre crop; the default up to 2x, beyond that one must be given)")
 r.add_argument("--cfg", type=float, default=None,
                help="image workflows: CFG scale (qwen-t2i 2.5, --turbo 1; qwen-edit 4, --lightning 1)")
 r.add_argument("--turbo", action="store_true", help="the workflow's speed LoRA (few steps): drafts only")
@@ -3766,6 +3939,19 @@ r.add_argument("--voxel-res", type=int, default=None,
 r.add_argument("--faces", type=int, default=None, help="trellis2, pixal3d: triangle budget of the GLB (default 200000)")
 r.add_argument("--texture-size", type=int, default=None,
                help="trellis2, pixal3d: PBR texture size 1024 | 2048 | 4096 (default 2048)")
+r.add_argument("--mesh", default=None, metavar="IN.glb",
+               help="mesh-solid: the raw mesh to close (a GLB of pixal3d, trellis2 or hunyuan3d)")
+r.add_argument("--remesh-res", type=int, default=None,
+               help="mesh-solid: voxel grid of the remesh, 32..2048 (default 512; 256 ~ 100k faces, 512 ~ 1M)")
+r.add_argument("--fill", type=float, default=None,
+               help="mesh-solid: cost of closing an opening, 0..1000 (default 20; lower closes larger openings)")
+r.add_argument("--holes", type=float, default=None,
+               help="mesh-solid: FillHoles closes holes up to this perimeter (default 0.03; 0 = off)")
+r.add_argument("--drop-small", type=float, default=None,
+               help="mesh-solid: drop shells below this share of the largest one's faces (default 0.01; 0 = keep all)")
+r.add_argument("--revoxel", type=int, default=None, metavar="RES",
+               help="mesh-solid: a second remesh pass at RES (sdf, manifold dual contouring) after FillHoles; "
+                    "not measured on the lab PC yet")
 r.add_argument("--out", required=True,
                help="<clips>/<name>_v<NN>.mp4 | <concepts>/<id>_v<NN>.png | <dir>/<id>_v<NN>.png | "
                     "<asset>_raw_v<NN>.glb | <dir>/<name>_v<NN>.glb (moge) | <dir>/<name>_depth_v<NN> (da3 --video) "

@@ -2,10 +2,14 @@
 Run by tools/blender/blender.py mesh-clean, never by hand:
 
   blender -b --factory-startup --python-exit-code 1 -P tools/blender/meshclean.py -- --glb RAW.glb --out DIR
-          --name NAME [--min-island 0.002] [--merge-dist 3e-5] [--hole-sides 24]
+          --name NAME [--min-island 0.002] [--merge-dist 3e-5] [--hole-sides 24] [--keep-zone zones.json]
+          [--keep-min-verts 30]
 
 1. import the GLB, join its meshes, apply transforms (Blender axes: Z up);
-2. drop the loose parts under --min-island of the vertices (debris of broken thin parts; the largest part always stays);
+2. drop the loose parts under --min-island of the vertices (debris of broken thin parts; the largest part always
+   stays). With --keep-zone zones.json a small part whose centre lies in a zone and that has at least
+   --keep-min-verts vertices stays in the mesh too (#223: loose whiskers and mane locks of the head are detail, not
+   debris; clean.json "islands.kept_in_zone");
 3. merge doubles closer than --merge-dist (the surface-net seams), dissolve zero-area faces, delete loose vertices,
    wire edges and duplicate faces;
 4. fill holes of at most --hole-sides edges (0 = none), recalculate normals (outside);
@@ -45,7 +49,30 @@ NAME = opt("--name") or os.path.splitext(os.path.basename(GLB))[0]
 MIN_ISLAND = float(opt("--min-island", "0.002"))
 MERGE = float(opt("--merge-dist", "3e-5"))
 SIDES = int(opt("--hole-sides", "24"))
+KEEP_ZONE = opt("--keep-zone")
+KEEP_MIN = int(opt("--keep-min-verts", "30"))
 FILES = {"glb": f"{NAME}_clean.glb", "blend": f"{NAME}_clean.blend", "json": "clean.json"}
+
+
+def zone_keep(V, lab, ids, cnt, keep_ids):
+    """Component ids under the size limit that --keep-zone saves (centre of the part's bounding box in a zone)."""
+    if not KEEP_ZONE:
+        return np.zeros(0, ids.dtype), []
+    sp = importlib.util.spec_from_file_location("film_meshclean_meshtopo", os.path.join(HERE, "meshtopo.py"))
+    mt = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mt)
+    zones = mt.load_zones(KEEP_ZONE)
+    out, info = [], []
+    for i, c in zip(ids, cnt):
+        if c < KEEP_MIN or i in keep_ids:
+            continue
+        P = V[lab == i]
+        centre = (P.min(0) + P.max(0)) / 2
+        if mt.in_zones(centre[None], zones)[0]:
+            out.append(i)
+            info.append({"verts": int(c), "size": round(float(np.ptp(P, axis=0).max()), 5),
+                         "centre": [round(float(x), 5) for x in centre]})
+    return np.array(out, ids.dtype), info
 
 
 def components(n, edges):
@@ -100,9 +127,16 @@ def clean(ob, rep):
     V0 = V0.reshape(-1, 3)
     E = np.empty(len(me.edges) * 2, np.int64)
     me.edges.foreach_get("vertices", E)
-    lab = components(n0, E.reshape(-1, 2))
+    # loose parts are counted on the mesh welded by exact position: a GLB with UVs (Pixal3D, TRELLIS) splits its
+    # vertices along every UV seam, and each UV chart then read as a "loose part" under --min-island (#223: 99 % of
+    # the Chuc Long blank was dropped as debris). Nothing is welded here; the merge below does that.
+    _, weld = np.unique(V0, axis=0, return_inverse=True)
+    weld = weld.reshape(-1)
+    lab = components(int(weld.max()) + 1 if n0 else 0, weld[E.reshape(-1, 2)])[weld]
     ids, cnt = np.unique(lab, return_counts=True)
     keep_ids = ids[(cnt >= MIN_ISLAND * n0) | (cnt == cnt.max())] if MIN_ISLAND > 0 else ids
+    zone_ids, zone_info = zone_keep(V0, lab, ids, cnt, set(keep_ids.tolist()))
+    keep_ids = np.concatenate([keep_ids, zone_ids]) if len(zone_ids) else keep_ids
     keep = np.isin(lab, keep_ids)
     bm = bmesh.new()
     bm.from_mesh(me)
@@ -113,6 +147,9 @@ def clean(ob, rep):
     rep["stages"]["islands"] = {"parts": int(len(ids)), "kept": int(len(keep_ids)),
                                 "removed": int(len(ids) - len(keep_ids)), "removed_verts": int((~keep).sum()),
                                 "min_share": MIN_ISLAND}
+    if KEEP_ZONE:
+        rep["stages"]["islands"].update({"keep_zone": KEEP_ZONE, "keep_min_verts": KEEP_MIN,
+                                         "kept_in_zone": zone_info})
     say(f"loose parts: {len(ids)}, kept {len(keep_ids)}, removed {(~keep).sum()} verts")
     before = len(bm.verts)
     bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=MERGE)

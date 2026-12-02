@@ -337,7 +337,9 @@ class TestRun(MeshCase):
         self.assertEqual(ev[0], ["hook", "ho-giao-blank", "comfy", "model", {"project": "lab", "engine": "comfy-hunyuan3d"},
                                  "hunyuan3d"])
         self.assertEqual(ev[1][0], "start")
-        self.assertEqual(ev[2], ["step", "ho-giao_raw_v01", self.glb, {"verts": 3, "tris": 1}])
+        self.assertEqual(ev[2][:3], ["step", "ho-giao_raw_v01", self.glb])
+        self.assertEqual((ev[2][3]["verts"], ev[2][3]["tris"]), (3, 1))
+        self.assertIn("budget", ev[2][3])                           # #157: the step goes through glbstep
         self.assertEqual(ev[3], ["finish", 40.5])
 
 

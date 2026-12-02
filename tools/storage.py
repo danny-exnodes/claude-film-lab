@@ -8,9 +8,13 @@
         the same as tab-separated "OK|WARN<TAB>storage-<drive><TAB>message" lines (tools/doctor.sh; never FAIL).
   python tools/storage.py preflight --out DIR --frames N|A:B --size WxH [--preset P] [--passes depth,normal]
                                     [--masks M] [--exr-mb MB] [--no-mp4] [--margin-gb G] [--json]
+  python tools/storage.py preflight --out FILE --no-png [--extra-mb MB] [--frames N --size WxH] [--no-mp4]
         estimate what a render writes (MB/frame of the preset, measured on bench-v2, x frames x passes, + mp4,
         x 1.15) and compare it with the free space of --out's disk minus the safety margin. Exit 0 ok, 2 refused:
         not enough room, or a long output (more than one frame, or > LONG_MB) on the system drive.
+        --no-png (#235): the output is not a frame sequence (a GLB, a clip that exists only as mp4): no PNG frames
+        or passes are counted, only the mp4 (when --frames > 1 and --size are given) and --extra-mb, the size of
+        everything else the job writes (a mesh, a model's working files). --extra-mb also adds to a render.
   python tools/storage.py inventory [ROOT ...] [--depth 2] [--top 25] [--json]
         sizes by class (default ROOT: <main checkout>/out): approved · irreplaceable · intermediate · regenerable ·
         unknown (rules: classify(); marker files .film-approved / .film-keep in a folder win over every rule).
@@ -27,6 +31,8 @@ plan (copy to a backup first). Deleting is always the owner's own command.
 In Python (tools/blender/blender.py calls it before the GPU lock):
     import storage; r = storage.preflight(out, frames=120, size=(1920, 1080), preset="cycles-fast")
     r["ok"], r["why"], r["line"]
+    storage.preflight(out_glb, extra_bytes=150 * storage.MB, png=False)             # a mesh: no frames at all
+    storage.preflight(out_mp4, frames=121, size=(1280, 720), png=False)             # a clip written as mp4 only
 
 Env: FILM_STORAGE_MARGIN_GB (data drive margin, default 5), FILM_STORAGE_SYSTEM_KEEP_GB (system drive, default 40),
 FILM_STORAGE_FAKE_FREE_GB (tests: free space of every disk, "C:=30,D:=2" or one number).
@@ -168,20 +174,32 @@ def render_size(preset, size):
     return tuple(size)
 
 
-def estimate(frames, size, *, preset=None, passes=(), masks=0, exr_mb=None, mp4=True):
-    """Bytes a render writes (x SAFETY): beauty PNGs at the preset's MB/frame, the PNG passes (fastrender's
-    bytes/pixel), EXR (exr_mb per frame, opt-in), the mp4 at the output size."""
-    n = int(frames)
-    rw, rh = render_size(preset, size)
-    px = rw * rh
-    bpp = PRESET_BPP.get(preset or "", (fr.BYTES_PER_PIXEL["beauty"] if fr else 4.2))
-    total = n * px * bpp
-    table = fr.BYTES_PER_PIXEL if fr else {"depth": 2.1, "normal": 6.2, "line": 0.3, "mask": 0.3}
-    for p in passes or ():
-        if p == "mask":
-            total += n * px * table["mask"] * max(1, int(masks))
-        elif p in table and p != "beauty":
-            total += n * px * table[p]
+def estimate(frames=1, size=None, *, preset=None, passes=(), masks=0, exr_mb=None, mp4=True, extra_bytes=0,
+             png=True):
+    """Bytes a job writes (x SAFETY): beauty PNGs at the preset's MB/frame, the PNG passes (fastrender's
+    bytes/pixel), EXR (exr_mb per frame, opt-in), the mp4 at the output size, plus extra_bytes (everything that is
+    not a frame: a GLB, working files). png=False (#235): the output is not a frame sequence, so no PNG frames or
+    passes are counted, only the mp4 (frames > 1 and a size), the EXR and extra_bytes; size may then be None."""
+    n = max(0, int(frames or 0))
+    extra = float(extra_bytes or 0)
+    if extra < 0:
+        raise ValueError("extra_bytes must be >= 0")
+    if size is None and png:
+        raise ValueError("size is needed for PNG frames (png=False for an output that is not a frame sequence)")
+    if size is None and mp4 and n > 1:
+        raise ValueError("size is needed for the mp4 estimate (mp4=False, or frames=1, for a single file)")
+    total = extra
+    if png:
+        rw, rh = render_size(preset, size)
+        px = rw * rh
+        bpp = PRESET_BPP.get(preset or "", (fr.BYTES_PER_PIXEL["beauty"] if fr else 4.2))
+        total += n * px * bpp
+        table = fr.BYTES_PER_PIXEL if fr else {"depth": 2.1, "normal": 6.2, "line": 0.3, "mask": 0.3}
+        for p in passes or ():
+            if p == "mask":
+                total += n * px * table["mask"] * max(1, int(masks))
+            elif p in table and p != "beauty":
+                total += n * px * table[p]
     if exr_mb:
         total += n * float(exr_mb) * MB
     if mp4 and n > 1:
@@ -190,16 +208,20 @@ def estimate(frames, size, *, preset=None, passes=(), masks=0, exr_mb=None, mp4=
     return int(total * SAFETY)
 
 
-def preflight(out, frames, size, *, preset=None, passes=(), masks=0, exr_mb=None, mp4=True, margin=None):
+def preflight(out, frames=1, size=None, *, preset=None, passes=(), masks=0, exr_mb=None, mp4=True, margin=None,
+              extra_bytes=0, png=True):
     """-> {"ok", "why", "line", "need", "free", "keep", "drive"}. Refused when (a) the output is long (> 1 frame or
-    > LONG_MB) and on the system drive, (b) free - need < the margin (system drive: SYSTEM_KEEP_GB)."""
-    need = estimate(frames, size, preset=preset, passes=passes, masks=masks, exr_mb=exr_mb, mp4=mp4)
+    > LONG_MB) and on the system drive, (b) free - need < the margin (system drive: SYSTEM_KEEP_GB).
+    extra_bytes / png=False: see estimate() (an output that is not a frame sequence, #235)."""
+    frames = max(0, int(frames or 0))
+    need = estimate(frames, size, preset=preset, passes=passes, masks=masks, exr_mb=exr_mb, mp4=mp4,
+                    extra_bytes=extra_bytes, png=png)
     drive = drive_of(out)
     sysd = on_system_drive(out)
     keep = system_keep_gb() if sysd else (margin_gb() if margin is None else float(margin))
     free = free_bytes(out)
-    line = (f"~{need / GB:.2f} GB for {int(frames)} frame(s), {free / GB:.1f} GB free on {drive} "
-            f"(keep {keep:g} GB)")
+    what = f"{frames} frame(s)" if png else (f"an mp4 of {frames} frames" if frames > 1 else "one file")
+    line = f"~{need / GB:.2f} GB for {what}, {free / GB:.1f} GB free on {drive} (keep {keep:g} GB)"
     why = None
     if sysd and (int(frames) > 1 or need > LONG_MB * MB):
         why = (f"{out}: a long output ({int(frames)} frames, ~{need / GB:.2f} GB) on the system drive {drive}: the "
@@ -470,11 +492,18 @@ def cmd_doctor(a):
 
 
 def cmd_preflight(a):
-    frames = frame_count(a.frames)
-    size = size_arg(a.size)
+    png = not a.no_png
+    if png and (a.frames is None or a.size is None):
+        raise Refused("--frames and --size are needed for a frame sequence (--no-png: a GLB or an mp4-only clip)")
+    frames = frame_count(a.frames) if a.frames is not None else 1
+    size = size_arg(a.size) if a.size is not None else None
+    if a.extra_mb < 0:
+        raise Refused("--extra-mb must be >= 0")
+    if not png and frames > 1 and size is None and not a.no_mp4:
+        raise Refused("--no-png with --frames > 1 is an mp4: give --size WxH (or --no-mp4)")
     passes = [p for p in (a.passes or "").replace(" ", ",").split(",") if p and p != "none"]
     r = preflight(a.out, frames, size, preset=a.preset, passes=passes, masks=a.masks, exr_mb=a.exr_mb,
-                  mp4=not a.no_mp4, margin=a.margin_gb)
+                  mp4=not a.no_mp4, margin=a.margin_gb, extra_bytes=a.extra_mb * MB, png=png)
     if a.json:
         print(json.dumps(r))
     else:
@@ -537,8 +566,11 @@ def main(argv=None):
     sp.add_parser("doctor", help="status as tab-separated lines for tools/doctor.sh")
     q = sp.add_parser("preflight", help="will a render fit? (exit 2: refused)")
     q.add_argument("--out", required=True)
-    q.add_argument("--frames", required=True, help="N, A:B or A,B,C")
-    q.add_argument("--size", required=True, help="WxH of the shot")
+    q.add_argument("--frames", default=None, help="N, A:B or A,B,C (needed unless --no-png)")
+    q.add_argument("--size", default=None, help="WxH of the shot (needed unless --no-png)")
+    q.add_argument("--no-png", action="store_true",
+                   help="not a frame sequence (a GLB, an mp4-only clip): count only the mp4 and --extra-mb")
+    q.add_argument("--extra-mb", type=float, default=0.0, help="MB the job writes besides frames (a mesh, work files)")
     q.add_argument("--preset", default=None)
     q.add_argument("--passes", default="", help="depth,normal,line,mask")
     q.add_argument("--masks", type=int, default=0)

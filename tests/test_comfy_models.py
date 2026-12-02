@@ -541,6 +541,96 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestGeo3dSets(ModelsCase):
+    """#235: `models --set/--fetch` know the sets of tools/geo3d/geo3d.lock.json: check and plan, never a download."""
+
+    def setUp(self):
+        super().setUp()
+        lock = {"sets": {"unirig": {"license": "MIT (test)", "status": "blocked", "decision": "watch",
+                                    "reason": "needs spconv (sm_120)", "requires": ["dinov2-large"]},
+                         "dinov2-large": {"license": "Apache-2.0", "status": "official_only", "decision": "planned"}},
+                "models": [
+                    {"set": "unirig", "dir": "VAST-AI__UniRig", "folder": "skeleton/x", "file": "model.ckpt", "size": 700,
+                     "hf": {"repo": "VAST-AI/UniRig", "path": "skeleton/x/model.ckpt", "revision": "main"}},
+                    {"set": "unirig", "dir": "VAST-AI__UniRig", "folder": "skin", "file": "skin.ckpt", "size": 300,
+                     "hf": {"repo": "VAST-AI/UniRig", "path": "skin/skin.ckpt"}},
+                    {"set": "unirig", "dir": "facebook__opt-350m", "folder": ".", "file": "config.json", "size": 644,
+                     "optional": True},
+                    {"set": "dinov2-large", "dir": "facebook__dinov2-large", "folder": ".", "file": "model.safetensors",
+                     "size": 900, "hf": {"repo": "facebook/dinov2-large", "path": "model.safetensors"}}]}
+        p = self.tmp / "geo3d.lock.json"
+        p.write_text(json.dumps(lock), encoding="utf-8")
+        patch = mock.patch.object(comfy, "GEO3D_LOCK", str(p))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.calls = []                                         # any network call of the command fails the test
+        for name in ("hf_open", "hf_file_info", "download_verified"):
+            pt = mock.patch.object(comfy, name, side_effect=lambda *a, _n=name, **k: self.calls.append(_n))
+            pt.start()
+            self.addCleanup(pt.stop)
+
+    def test_set_lists_the_geo3d_files(self):
+        self.put("geo3d/VAST-AI__UniRig/skeleton/x/model.ckpt", 700)
+        self.put("geo3d/VAST-AI__UniRig/skin/skin.ckpt", 299)                      # wrong size
+        code, out, err = self.run_comfy("models", "--set", "unirig")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"geo3d set unirig (tools/geo3d/geo3d.lock.json) -> {self.models / 'geo3d'}", out)
+        self.assertIn("registry: status blocked · decision watch", out)
+        self.assertIn("needs spconv (sm_120)", out)
+        self.assertRegex(out, r"(?m)^ok  unirig +VAST-AI__UniRig/skeleton/x/model\.ckpt .* ok$")
+        self.assertRegex(out, r"(?m)^BAD unirig +VAST-AI__UniRig/skin/skin\.ckpt .* size 299 != 300$")
+        self.assertRegex(out, r"(?m)^ok  unirig +facebook__opt-350m/config\.json .*optional\)$")
+        self.assertIn("2/3 ok", out)
+        self.put("geo3d/facebook__dinov2-large/model.safetensors", 900)
+        code, out, err = self.run_comfy("models", "--set", "dinov2-large")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1/1 ok", out)
+        code, out, err = self.run_comfy("models", "--set", "nope")
+        self.assertEqual(code, 2)
+        self.assertIn("tools/geo3d/geo3d.lock.json has dinov2-large, unirig", err)
+
+    def test_fetch_prints_the_plan_and_never_downloads(self):
+        self.put("geo3d/VAST-AI__UniRig/skeleton/x/model.ckpt", 700)
+        code, out, err = self.run_comfy("models", "--fetch", "unirig")
+        self.assertEqual(code, 0, err)
+        self.assertIn("licence: MIT (test)", out)
+        self.assertIn("also uses geo3d set dinov2-large: 0/1 present", out)
+        self.assertRegex(out, r"(?m)^  present +VAST-AI__UniRig/skeleton/x/model\.ckpt")
+        self.assertRegex(out, r"(?m)^  fetch +VAST-AI__UniRig/skin/skin\.ckpt .* hf VAST-AI/UniRig@main:skin/skin\.ckpt")
+        self.assertRegex(out, r"(?m)^  MISSING +facebook__opt-350m/config\.json .* no source in the lock \(optional\)$")
+        self.assertIn("to download: 1 file(s), 0.00 GB", out)
+        self.assertIn("plan only: nothing downloaded, nothing contacted", out)
+        self.assertIn("is blocked/watch in the registry", err)
+        self.assertEqual(self.calls, [])
+        before = sorted(str(p) for p in self.models.rglob("*"))
+        code, out, err = self.run_comfy("models", "--fetch", "unirig", "--yes")
+        self.assertEqual(code, 2)
+        self.assertIn("never downloads geo3d weights", err)
+        self.assertIn("nothing downloaded", err)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(sorted(str(p) for p in self.models.rglob("*")), before)   # no .part, no folder
+        code, out, err = self.run_comfy("models", "--fetch", "nope")
+        self.assertEqual(code, 2)
+        self.assertIn("geo3d.lock.json has dinov2-large, unirig (plan only)", err)
+
+    def test_a_comfy_set_still_fetches_through_the_comfy_lock(self):
+        code, out, err = self.run_comfy("models", "--fetch", "geometry")
+        self.assertEqual(code, 0, err)
+        self.assertIn("set geometry ->", out)
+        self.assertNotIn("geo3d set", out)
+
+    def test_the_real_geo3d_lock_plans_every_set(self):
+        real = os.path.join(os.path.dirname(comfy.HERE), "geo3d", "geo3d.lock.json")
+        with mock.patch.object(comfy, "GEO3D_LOCK", real):
+            glock = comfy.load_geo3d_lock()
+            self.assertTrue(glock and glock["sets"])
+            for name in glock["sets"]:
+                code, out, err = self.run_comfy("models", "--fetch", name)
+                self.assertEqual(code, 0, (name, err))
+                self.assertIn("plan only: nothing downloaded, nothing contacted", out)
+        self.assertEqual(self.calls, [])
+
+
 class TestRegistry(ModelsCase):
     """#226 (+ #134): verification status per set / tool, and the candidates the lab did not install."""
 

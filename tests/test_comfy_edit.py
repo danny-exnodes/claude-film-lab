@@ -231,6 +231,60 @@ class TestEditRun(EditCase):
         self.assertEqual(f.frees, [{"unload_models": True, "free_memory": True}])   # VRAM back before the lock goes
         self.assertFalse((self.tmp / "gpu" / "gpu.owner").exists())
 
+    def test_fit_pad_uploads_a_padded_copy(self):
+        """#197: a portrait input and a wide --size: padded with white to that aspect, nothing cropped."""
+        f = self.server()
+        tall = self.image("tall.png", (928, 1664), (120, 80, 40))
+        code, out, err = self.run_comfy("run", EDIT, "--prompt", "four views in a row", "--seed", "3", "--image", tall,
+                                        "--out", self.edited, "--ledger", self.ledger, "--size", "2048x768",
+                                        "--fit", "pad", "--lightning", "4")
+        self.assertEqual(code, 0, err)
+        self.assertIn("padded with white to 4437x1664 (--fit pad, the aspect of 2048x768)", out)
+        self.assertNotIn("center crop", out + err)
+        g = f.prompts[-1]["prompt"]
+        self.assertEqual((g["43"]["inputs"]["width"], g["43"]["inputs"]["height"], g["43"]["inputs"]["crop"]),
+                         (2048, 768, "disabled"))
+        import io
+        with Image.open(io.BytesIO(f.uploads[g["10"]["inputs"]["image"]])) as im:
+            self.assertEqual((im.size, im.mode), ((4437, 1664), "RGB"))
+            self.assertEqual(im.getpixel((10, 800)), (255, 255, 255))               # white beside the picture
+            self.assertEqual(im.getpixel((4437 // 2, 800)), (120, 80, 40))          # the whole input in the middle
+            self.assertEqual(im.getpixel(((4437 - 928) // 2 + 2, 2)), (120, 80, 40))
+        with Image.open(tall) as im:
+            self.assertEqual(im.size, (928, 1664))                                  # the source is never touched
+        side = json.loads(Path(self.edited + ".json").read_text(encoding="utf-8"))
+        self.assertEqual((side["fit"], side["crop"], side["input_size"]), ("pad", "disabled", [928, 1664]))
+        self.assertEqual(side["inputs"]["image1"]["padded"], [4437, 1664])
+        self.assertEqual(side["inputs"]["image1"]["pad_offset"], [1754, 0])
+        self.assertEqual(side["working_size"], list(comfy.working_size(4437, 1664, 1.0)))
+
+    def test_fit_rules(self):
+        self.server()
+        tall = self.image("tall.png", (928, 1664), (120, 80, 40))
+        base = ["run", EDIT, "--prompt", "p", "--image", tall, "--out", self.edited, "--ledger", self.ledger]
+        code, out, err = self.run_comfy(*base, "--size", "2048x768", "--dry-run")
+        self.assertEqual(code, 2)                                          # 4.8x away: the old silent centre crop
+        self.assertIn("--fit pad", err)
+        self.assertIn("4.8x away", err)
+        code, out, err = self.run_comfy(*base, "--size", "2048x768", "--fit", "crop", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(center crop)", out)
+        code, out, err = self.run_comfy(*base, "--size", "2048x768", "--fit", "pad", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("padded with white", out)
+        code, out, err = self.run_comfy(*base, "--fit", "pad", "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("give --size too", err)
+        code, out, err = self.run_comfy(*base, "--size", "928x1664", "--fit", "pad", "--dry-run")
+        self.assertEqual(code, 0, err)                                     # same aspect: nothing to pad
+        self.assertNotIn("padded", out)
+        code, out, err = self.run_comfy("run", "qwen-t2i", "--prompt", "p", "--out", self.edited, "--ledger",
+                                        self.ledger, "--fit", "pad", "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("--fit", err)
+        self.assertEqual(comfy.pad_size(1000, 500, 100, 100), (1000, 1000))
+        self.assertEqual(comfy.pad_size(500, 1000, 200, 100), (2000, 1000))
+
     def test_never_overwrites_and_rechecks_after_the_gpu_wait(self):
         f = self.server()
         Path(self.edited).parent.mkdir(parents=True)

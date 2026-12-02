@@ -1330,5 +1330,101 @@ class TestStyle(TmpDirCase, unittest.TestCase):
         self.assert_error(r"style.yaml: not valid YAML: day is out of range")
 
 
+V2_GRADE = {      # a synthetic "thuỷ mặc v2" grade file (global / frames / subject): no project data
+    "global": {"sat": {"global": 0.7, "green": 0.5},
+               "hue_pull": {"green": {"to": "#6E8467", "centre": 100, "width": 40, "amt": 0.45}},
+               "tone": {"pivot": 0.42, "contrast": 0.88, "gamma": 1.0, "black": 0.045, "white": 0.94}},
+    "subject": {"sat": {"global": 1.0}},
+    "frames": {"sf02": {"sat": {"green": 0.55}}, "sf04": {"sat": {"global": 0.85}}}}
+
+
+def _numpy():
+    try:
+        import numpy  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+@unittest.skipUnless(_numpy(), "tools/compose/grade.py needs numpy")
+class TestEpisodeGrade(EpisodeCase):
+    """#230: <episode>/grade.json must pass `grade.py --check`: WARN, never ERROR."""
+
+    def grade_lines(self, data, raw=None):
+        import json
+        (self.ep / "grade.json").write_text(raw if raw is not None else json.dumps(data), encoding="utf-8")
+        code, out, _ = self.check()
+        return code, [l for l in out.splitlines() if " grade.json: " in l]
+
+    def test_no_file_no_line_and_a_good_file_passes(self):
+        code, out, _ = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("grade.json", out)
+        self.assertEqual(self.grade_lines({"seed": 3, "scene": {"saturation": {"global": 0.8}}}), (0, []))
+        self.assertEqual(self.grade_lines(V2_GRADE), (0, []))
+
+    def test_a_bad_file_is_a_warning_with_the_command(self):
+        code, lines = self.grade_lines({"scene": {"saturation": {"global": 9.0}, "bogus": {}}})
+        self.assertEqual(code, 0, "a WARN does not fail the check")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("WARN  grade.json: does not pass grade.py --check: "), lines[0])
+        self.assertIn("bogus", lines[0])
+        self.assertIn("python3 tools/compose/grade.py --check --params <episode>/grade.json", lines[0])
+        code, lines = self.grade_lines(None, raw="{not json")
+        self.assertEqual((code, len(lines)), (0, 1))
+        self.assertIn("not valid JSON", lines[0])
+
+    def test_every_frame_of_a_v2_file_is_checked(self):
+        import copy
+        bad = copy.deepcopy(V2_GRADE)
+        bad["frames"]["sf04"]["sat"]["global"] = 99
+        code, lines = self.grade_lines(bad)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("(frame sf04)", lines[0])
+        self.assertIn("--params-frame sf04", lines[0])
+        bad = copy.deepcopy(V2_GRADE)
+        bad["global"]["tone"]["nope"] = 1                      # wrong for every frame: said once
+        code, lines = self.grade_lines(bad)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertNotIn("(frame", lines[0])
+
+    def test_a_partial_file_is_merged_over_the_styles_grade(self):
+        import json
+        partial = {"scene": {"hue_pull": {"blue": {"amount": 0.2}}}}       # only an amount: needs the style's pull
+        (self.ep / "grade.json").write_text(json.dumps(partial), encoding="utf-8")
+        rep = ce.Report()
+        ce.check_episode_grade(str(self.ep), {"style": "chan-thuc-blender"}, rep)
+        self.assertEqual(rep.lines, [], "styles/chan-thuc-blender has a grade: block: --style is passed")
+        rep = ce.Report()
+        ce.check_episode_grade(str(self.ep), {"style": "thuy-mac"}, rep)
+        self.assertEqual((rep.warns, rep.errors), (1, 0), rep.lines)
+        self.assertNotIn("--style", rep.lines[0], "a style without grade: is not passed")
+
+    def test_grade_py_is_called_not_copied(self):
+        calls = []
+        real = ce.check_episode_grade.__globals__["os"].path.join
+
+        class Fake:
+            @staticmethod
+            def is_v2(pj):
+                return False
+
+            @staticmethod
+            def main(argv):
+                calls.append(list(argv))
+                return 0
+
+        import importlib.util
+        (self.ep / "grade.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(importlib.util, "module_from_spec", lambda spec: Fake), \
+                mock.patch.object(importlib.util, "spec_from_file_location",
+                                  lambda name, path: mock.Mock(loader=mock.Mock(exec_module=lambda m: None))):
+            rep = ce.Report()
+            ce.check_episode_grade(str(self.ep), {}, rep)
+        self.assertEqual(calls, [["--check", "--params", real(str(self.ep), "grade.json")]])
+        self.assertEqual(rep.lines, [])
+
+
 if __name__ == "__main__":
     unittest.main()

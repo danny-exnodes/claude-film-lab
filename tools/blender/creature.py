@@ -3,10 +3,13 @@ tools/blender/blender.py as a CLI module (add_parsers). The blank keeps 100 % of
 label and rig it, they never remesh or smooth it.
 
   python tools/blender/blender.py mesh-clean <raw.glb> --out <dir> [--min-island 0.002] [--merge-dist 3e-5]
+                                  [--keep-zone zones.json [--keep-min-verts 30]]
                                   [--hole-sides 24 | --no-fill] [--concept c.png] [--turntable [--stills front,34,side]
                                   [--frames N] [--front DEG]] [--dry-run] [--timeout S] [--review BUILD]
         Blender (tools/blender/meshclean.py, CPU): loose debris dropped, doubles merged, holes filled, normals out;
-        no remesh, no smoothing -> <name>_clean.glb/.blend + clean.json; on the CPU side clean_report.json (mesh report
+        no remesh, no smoothing; --keep-zone: small loose parts whose centre lies in a zone of zones.json (the head:
+        whiskers, mane locks) are kept, not dropped as debris (#223) -> <name>_clean.glb/.blend + clean.json; on
+        the CPU side clean_report.json (mesh report
         raw vs clean, dropped share, silhouette IoU raw/clean/concept, warnings) and compare.png. The GPU lock only
         for the --turntable render (a clay turntable of the clean mesh); the clean itself never holds it.
   python tools/blender/blender.py mesh-regions <clean.glb> --out <dir> [--radius 0.075] [--voxel auto|SIZE]
@@ -118,6 +121,25 @@ def frame_masks(mc, meshes, view, size=512, pad=4):
     return out
 
 
+def keep_zone_args(a, bl):
+    """--keep-zone zones.json [--keep-min-verts N] for meshclean.py / meshprep.py ([] without it); Refused when the
+    file is not a zones.json with at least one zone (#223)."""
+    if not getattr(a, "keep_zone", None):
+        return []
+    try:
+        with open(a.keep_zone, encoding="utf-8") as f:
+            spec = phoi().parse_zones(json.load(f))
+    except OSError as e:
+        raise bl.Refused(f"--keep-zone {a.keep_zone}: cannot read it ({e})")
+    except (ValueError, TypeError, AttributeError) as e:
+        raise bl.Refused(f"--keep-zone {a.keep_zone}: {e}")
+    if not spec["zones"]:
+        raise bl.Refused(f"--keep-zone {a.keep_zone}: no zone in it")
+    if not 1 <= a.keep_min_verts <= 10000000:
+        raise bl.Refused("--keep-min-verts must be 1..10000000")
+    return ["--keep-zone", os.path.abspath(a.keep_zone), "--keep-min-verts", str(a.keep_min_verts)]
+
+
 def cmd_mesh_clean(a, bl):
     mc = bl._load_meshcheck()
     if not 0 <= a.min_island < 0.5:
@@ -141,6 +163,7 @@ def cmd_mesh_clean(a, bl):
     cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", MESHCLEAN, "--",
            "--glb", os.path.abspath(a.glb), "--out", os.path.abspath(a.out), "--name", name,
            "--min-island", f"{a.min_island:g}", "--merge-dist", f"{a.merge_dist:g}", "--hole-sides", str(sides)]
+    cmd += keep_zone_args(a, bl)
     tt_out = os.path.join(a.out, "turntable")
     if a.dry_run:
         print(show(cmd))
@@ -258,8 +281,7 @@ def _clean_claimed(a, bl, mc, cmd, name, look, stills, raw_mesh, concept, tt_out
     bl.write_json(os.path.join(a.out, "clean_report.json"), report)
     renders = list(tt[1]) if tt else []
     renders.append({"label": f"{name} compare", "image": os.path.join(a.out, "compare.png"), "engine": "blender"})
-    if hook:
-        hook.rv.step(f"{name}_clean", glb=glb, stats={"verts": cst["verts"], "tris": cst["tris"]})
+    bl.publish_glb_step(hook, f"{name}_clean", glb, {"verts": cst["verts"], "tris": cst["tris"]})
     return report, renders
 
 
@@ -405,9 +427,8 @@ def _regions_claimed(a, bl, P, mc, V, F, info, spec, voxel, spacing, name, conce
                    "<clean.blend> --regions regions.npz --landmarks rig.json --out <dir>",
            "seconds": round(time.time() - t0, 2)}
     bl.write_json(os.path.join(a.out, "regions.json"), rep)
-    if hook:
-        hook.rv.step(f"{name}_regions", glb=os.path.join(a.out, "regions_preview.glb"),
-                     stats={"verts": n, "tris": int(len(F))})
+    bl.publish_glb_step(hook, f"{name}_regions", os.path.join(a.out, "regions_preview.glb"),
+                        {"verts": n, "tris": int(len(F))})
     return rep, [{"label": f"{name} regions", "image": os.path.join(a.out, "regions_sheet.png"), "engine": "numpy"}]
 
 
@@ -541,6 +562,8 @@ def add_parsers(sp, common, review_arg, bl):
     q.add_argument("--min-island", type=float, default=0.002,
                    help="drop loose parts under this share of the vertices (default 0.002; 0 keeps all)")
     q.add_argument("--merge-dist", type=float, default=3e-5, help="merge doubles closer than this (default 3e-5)")
+    q.add_argument("--keep-zone", default=None, help="zones.json: small loose parts centred in a zone are kept (#223)")
+    q.add_argument("--keep-min-verts", type=int, default=30, help="--keep-zone: at least N vertices (default 30)")
     q.add_argument("--hole-sides", type=int, default=24, help="fill holes of at most N edges (default 24)")
     q.add_argument("--no-fill", action="store_true", help="fill no hole")
     q.add_argument("--concept", default=None, help="the concept image (silhouette IoU, sheet)")

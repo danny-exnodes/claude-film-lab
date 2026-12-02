@@ -725,6 +725,24 @@ def review_hook(a, **extra_tags):
         return None
 
 
+def publish_glb_step(hook, label, glb, stats=None):
+    """One GLB step of a review build through tools/review/glbstep.py publish_glb (#157: budgeted preview rules, mesh
+    sidecar, the same step never sent twice), the plain rv.step when this checkout has no glbstep. Never raises."""
+    if not hook:
+        return False
+    try:
+        path = os.path.join(os.path.dirname(REVIEW_CLIENT), "glbstep.py")
+        if os.path.isfile(path):
+            sp_ = importlib.util.spec_from_file_location("film_review_glbstep", path)
+            gs = importlib.util.module_from_spec(sp_)
+            sp_.loader.exec_module(gs)
+            return bool(gs.publish_glb(hook.rv, label, glb, extra_stats=stats))
+        return bool(hook.rv.step(label, glb=glb, stats=stats))
+    except Exception as e:
+        print(f"blender: review GLB step {label!r} not published ({type(e).__name__}: {e})", file=sys.stderr)
+        return False
+
+
 def render_entry(out, info, label):
     """A review render for a finished render folder: beauty.mp4 (if any) + the first beauty frame."""
     frames = info.get("frames") or []
@@ -1458,6 +1476,8 @@ def mesh_prep_command(blender, a, name):
            "--voxel", voxel_arg(a.voxel), "--quad-faces", str(a.quad_faces), "--min-island", f"{a.min_island:g}"]
     if a.decimate:
         cmd += ["--decimate", str(a.decimate)]
+    if getattr(a, "keep_zone", None):       # #223: loose parts of the head kept apart (creature.keep_zone_args)
+        cmd += next(m for m in _cli_modules() if hasattr(m, "keep_zone_args")).keep_zone_args(a, _Host())
     return cmd
 
 
@@ -1610,8 +1630,7 @@ def _mesh_prep_claimed(a, mc, cmd, name, look, stills, raw_mesh, concept, tt_out
     write_json(os.path.join(a.out, "mesh_report.json"), report)
     renders = list(tt[1]) if tt else []
     renders.append({"label": f"{name} compare", "image": os.path.join(a.out, "compare.png"), "engine": "blender"})
-    if hook:
-        hook.rv.step(f"{name}_prep", glb=prep_glb, stats={"verts": pstats["verts"], "tris": pstats["tris"]})
+    publish_glb_step(hook, f"{name}_prep", prep_glb, {"verts": pstats["verts"], "tris": pstats["tris"]})
     return report, renders
 
 
@@ -1716,6 +1735,9 @@ def main(argv=None):
     q.add_argument("--decimate", type=int, default=None, help="decimate to N triangles instead of QuadriFlow")
     q.add_argument("--min-island", type=float, default=0.002,
                    help="drop loose parts under this share of the vertices (default 0.002; 0 keeps all)")
+    q.add_argument("--keep-zone", default=None, help="zones.json: small loose parts centred in a zone go to "
+                                                     "<name>_loose.glb instead of being dropped (#223)")
+    q.add_argument("--keep-min-verts", type=int, default=30, help="--keep-zone: at least N vertices (default 30)")
     q.add_argument("--no-turntable", action="store_true", help="skip the clay turntable")
     q.add_argument("--stills", default=MESH_STILLS,
                    help=f"turntable stills, of {','.join(spec.TURNTABLE_VIEWS)} or none (default {MESH_STILLS})")

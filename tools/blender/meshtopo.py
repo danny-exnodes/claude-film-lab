@@ -206,6 +206,38 @@ def density_regions(V, faces, vert_label, names):
     return out
 
 
+def load_zones(path):
+    """The zones of a zones.json (as blender.py mesh-regions: {"zones": [{"name", "box": {"x|y|z": [lo, hi]}} |
+    {"name", "near": [x, y, z, r]}]}) for in_zones; ValueError when it holds none."""
+    import json
+    with open(path, encoding="utf-8") as f:
+        spec = json.load(f)
+    zones = spec.get("zones") if isinstance(spec, dict) else None
+    if not isinstance(zones, list) or not zones:
+        raise ValueError(f"{path}: needs a non-empty 'zones' list")
+    for z in zones:
+        if not isinstance(z, dict) or (z.get("box") is None) == (z.get("near") is None):
+            raise ValueError(f"{path}: every zone needs exactly one of box or near")
+    return zones
+
+
+def in_zones(P, zones):
+    """Bool per point: inside any zone (box: per-axis [lo, hi]; near: within r of a point). Blender axes."""
+    P = np.asarray(P, np.float64).reshape(-1, 3)
+    hit = np.zeros(len(P), bool)
+    for z in zones or []:
+        if z.get("box") is not None:
+            m = np.ones(len(P), bool)
+            for ax, (lo, hi) in z["box"].items():
+                c = P[:, "xyz".index(ax)]
+                m &= (c >= float(lo)) & (c <= float(hi))
+        else:
+            x, y, zz, r = (float(v) for v in z["near"])
+            m = np.linalg.norm(P - (x, y, zz), axis=1) <= r
+        hit |= m
+    return hit
+
+
 def nearest_labels(P, LV, LL, chunk=4096):
     """Label of the nearest labelled vertex for every point (scipy cKDTree when there, else brute force in chunks)."""
     P, LV = np.asarray(P, np.float64), np.asarray(LV, np.float64)

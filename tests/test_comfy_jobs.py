@@ -109,8 +109,8 @@ class TestEstimateAndTimeout(JobCase):
             code, out, err = self.run_clip(I2V, "--seconds", "8")
         self.assertEqual(code, 0, err)
         self.assertEqual(seen[0][0], "film-animator: comfy run h3-i2v")       # the label format is unchanged
-        self.assertGreaterEqual(seen[0][1], 2400)
-        self.assertIn("long job (~45 min): the GPU is held for the whole run", out)
+        self.assertEqual(seen[0][1], 1601.5)                                  # #231: the measured 768p 8 s
+        self.assertIn("long job (~27 min): the GPU is held for the whole run", out)
 
     def test_main_keeps_a_numeric_timeout_for_every_workflow(self):
         seen = {}

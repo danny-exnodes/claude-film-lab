@@ -7,7 +7,9 @@
                                          [--passes depth normal line mask | none] [--look L] [--samples N] [--no-mp4]
   python tools/blender/blender.py render <shot3d.json> --out <dir of an interrupted render> --resume [same flags]
         renders only the frames its journal.jsonl does not show complete (same spec sha256, preset, flags); a cut
-        frame's files are renamed *.partial, nothing is deleted; render.json gets `resumed`
+        frame's files are renamed *.partial, nothing is deleted; render.json gets `resumed`. Also for
+        render --scene FILE.blend [--preset P] and render <shot3d.json> --preset P (#176, fastcli: same source
+        sha256, preset + profile_sha256, flags, frames; not with --segment / --delete-frames)
   python tools/blender/blender.py still <shot3d.json> --frame N --out <png> [--size WxH] [--preview] [--look L]
   python tools/blender/blender.py turntable <asset.glb|file.blend[#Collection]|preset:id> --out <dir> [--look L]
                                          [--frames 72 | --seconds 4] [--samples N] [--fill 0.7] [--front DEG]
@@ -989,10 +991,9 @@ def resume_plan(a, frames, extra, passes, masks):
 
 
 def cmd_render(a):
-    if getattr(a, "resume", False) and (not a.spec or getattr(a, "scene", None) or any(
-            hasattr(m, "takes_render") and m.takes_render(a) for m in _cli_modules())):
-        raise Refused("--resume: shot3d.json renders without --scene/--preset/--segment only (blender.py); .blend and "
-                      "preset renders: re-render the missing frames with --frames")
+    if getattr(a, "resume", False) and a.spec and getattr(a, "scene", None) and not getattr(a, "preset", None):
+        raise Refused("--resume: a shot3d.json with --scene needs --preset to be resumed (fastcli keeps the journal); "
+                      "re-render the missing frames with --frames")
     if not a.spec:
         mod = next((m for m in _cli_modules() if hasattr(m, "render_scene")), None)
         if not getattr(a, "scene", None) or mod is None:

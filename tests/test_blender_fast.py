@@ -616,6 +616,144 @@ class TestScene(FastCase):
         self.assertEqual(code, 2)
 
 
+class TestResumeFast(FastCase):
+    """#176: render --resume for .blend / preset renders (fastcli): journal.jsonl, only the missing and cut frames."""
+
+    def setUp(self):
+        super().setUp()
+        self.blend = self.tmp / "set.blend"
+        self.blend.write_bytes(b"BLENDER-fake")
+        os.environ["FAKE_BLEND_RANGE"] = "1:12"
+        self.out = self.tmp / "r"
+        self.cmd = ["render", "--scene", self.blend, "--out", self.out, "--preset", "cycles-fast2"]
+
+    def interrupt_after(self, k, cmd=None, first=1, last=12):
+        """A full render, then what a kill during frame k leaves: no render.json / mp4, journal up to k-1 and a torn
+        line, frame k cut, later frames missing, a stale claim."""
+        code, so, err = self.run_cli(*(cmd or self.cmd))
+        self.assertEqual(code, 0, so + err)
+        j = (self.out / self.bl.JOURNAL).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(j), 1 + last - first + 1, "header + one line per frame")
+        n = k - first
+        (self.out / self.bl.JOURNAL).write_text("\n".join(j[:1 + n + 1]) + "\n" + j[1 + n + 1][:7], encoding="utf-8")
+        (self.out / "render.json").unlink()
+        (self.out / "beauty.mp4").unlink()
+        for f in range(k + 1, last + 1):
+            (self.out / "beauty" / f"{f:04d}.png").unlink()
+        cut = self.out / "beauty" / f"{k:04d}.png"
+        cut.write_bytes(cut.read_bytes()[:-12])
+        (self.out / self.bl.CLAIM).write_text("999999999\n", encoding="utf-8")
+        self.log.unlink()
+        self.fflog.unlink()
+
+    def test_journal_of_a_blend_preset_render(self):
+        code, so, err = self.run_cli(*self.cmd)
+        self.assertEqual(code, 0, so + err)
+        head, *rows = [json.loads(l) for l in (self.out / self.bl.JOURNAL).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((head["journal"], head["preset"], head["frames"]), (1, "cycles-fast2", list(range(1, 13))))
+        self.assertEqual(head["profile_sha256"], rp.profile_sha256(rp.get("cycles-fast2")))
+        self.assertEqual(head["source_sha256"], self.bl.sha256(str(self.blend)))
+        self.assertEqual([r["frame"] for r in rows], list(range(1, 13)))
+
+    def test_resume_blend_renders_the_cut_and_missing_frames_only(self):
+        self.interrupt_after(6)
+        kept = {f: (self.out / "beauty" / f"{f:04d}.png").read_bytes() for f in range(1, 6)}
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        self.assertIn("5 frame(s) kept, 7 to render (6:12), 1 cut file(s) set aside", so)
+        render_call = self.calls()[-1]
+        self.assertEqual(Path(render_call[render_call.index("-P") + 1]).name, "blendscene.py")
+        self.assertEqual(self.opt(render_call, "--frames"), "6:12")
+        self.assertEqual(self.opt(render_call, "--preset"), "cycles-fast2")
+        self.assertIsNone(self.opt(render_call, "--mp4"))
+        self.assertTrue((self.out / "beauty" / "0006.png.partial").exists(), "the cut frame is set aside, not deleted")
+        self.assertTrue(list(self.out.glob(self.bl.CLAIM + ".partial*")), "the stale claim is set aside")
+        self.assertFalse((self.out / self.bl.CLAIM).exists())
+        for f in range(1, 13):
+            self.assertTrue(self.bl.png_complete(str(self.out / "beauty" / f"{f:04d}.png")), f)
+        for f, b in kept.items():
+            self.assertEqual((self.out / "beauty" / f"{f:04d}.png").read_bytes(), b, "kept frames untouched")
+        info = self.render_json(self.out)
+        self.assertEqual(info["frames"], [1, 12])
+        self.assertEqual(info["frames_rendered"], list(range(6, 13)))
+        self.assertEqual((info["resumed"]["reused_count"], info["resumed"]["rendered"]), (5, 7))
+        self.assertEqual(info["resumed"]["set_aside"], ["beauty/0006.png.partial"])
+        self.assertEqual(info["mp4"]["decoded_frames"], 12, "the mp4 is encoded over every frame")
+        self.assertEqual(info["output_size"], [64, 36])
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2)
+        self.assertIn("finished", err)
+
+    def test_resume_twice_and_non_contiguous_rest(self):
+        # a second interruption during the resume: the journal's frames add up; a hole renders as "A,B,C"
+        self.interrupt_after(6)
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        (self.out / "render.json").unlink()
+        (self.out / "beauty.mp4").unlink()
+        for f in (3, 9, 10):
+            (self.out / "beauty" / f"{f:04d}.png").unlink()
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        self.assertEqual(self.opt(self.calls()[-1], "--frames"), "3,9,10")
+        self.assertEqual(self.render_json(self.out)["mp4"]["decoded_frames"], 12)
+
+    def test_resume_refusals_start_no_render(self):
+        self.interrupt_after(4)
+        n = len(self.calls())
+        for cmd, frag in ((self.cmd[:-1] + ["cycles-fast", "--resume"], "preset 'cycles-fast2' in the journal"),
+                          (self.cmd + ["--resume", "--mist", "hide"], "flags or frames differ"),
+                          (self.cmd + ["--resume", "--frames", "1:8"], "flags or frames differ"),
+                          (self.cmd + ["--resume", "--segment", "4"], "not with --segment"),
+                          (self.cmd[:4] + [self.tmp / "none"] + self.cmd[5:] + ["--resume"], "not a folder of an earlier render")):
+            code, so, err = self.run_cli(*cmd)
+            self.assertEqual(code, 2, so + err)
+            self.assertIn(frag, err)
+        (self.out / self.bl.CLAIM).write_text(f"{os.getpid()}\n", encoding="utf-8")       # a live job holds it
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2, so + err)
+        self.assertIn("still taken", err)
+        os.remove(self.out / self.bl.CLAIM)
+        self.blend.write_bytes(b"BLENDER-fake-edited")
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2, so + err)
+        self.assertIn("changed since the render started", err)
+        renders = [c for c in self.calls()[n:] if "-P" in c and c[c.index("-P") + 1].endswith("blendscene.py")]
+        self.assertEqual(renders, [], "no render was started by a refused resume")
+        self.assertTrue((self.out / "beauty" / "0004.png").exists(), "nothing was set aside either")
+
+    def test_changed_preset_settings_are_refused(self):
+        self.interrupt_after(4)
+        real = rp.profile_sha256
+        with mock.patch.object(fastcli(self.bl).rp, "profile_sha256", lambda p: "0" * 64):
+            code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2, so + err)
+        self.assertIn("profile_sha256", err)
+        self.assertEqual(len(real(rp.get("cycles-fast2"))), 64)
+
+    def test_resume_spec_with_preset(self):
+        self.spec_path.write_text(json.dumps(shot(seconds=1, passes=["depth"])), encoding="utf-8")   # 12 frames
+        cmd = ["render", self.spec_path, "--out", self.out, "--preset", "final"]
+        self.interrupt_after(8, cmd)
+        code, so, err = self.run_cli(*cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        self.assertIn("7 frame(s) kept, 5 to render (8:12)", so)
+        call = self.calls()[-1]
+        self.assertEqual(Path(call[call.index("-P") + 1]).name, "scene.py")
+        self.assertEqual(self.opt(call, "--frames"), "8:12")
+        info = self.render_json(self.out)
+        self.assertEqual((info["frames"], info["resumed"]["rendered"]), ([1, 12], 5))
+        self.assertEqual(info["mp4"]["decoded_frames"], 12)
+
+    def test_resume_dry_run_changes_nothing(self):
+        self.interrupt_after(6)
+        before = sorted(p.name for p in self.out.rglob("*"))
+        code, so, err = self.run_cli(*self.cmd, "--resume", "--dry-run")
+        self.assertEqual(code, 0, so + err)
+        self.assertIn("--frames 6:12", so)
+        self.assertEqual(sorted(p.name for p in self.out.rglob("*")), before)
+
+
 class TestPlayblastBench(FastCase):
     def test_playblast_spec(self):
         out = self.tmp / "pb"

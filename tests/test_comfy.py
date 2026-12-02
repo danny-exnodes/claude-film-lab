@@ -324,7 +324,8 @@ class TestPure(ComfyCase):
         classes = set()
         for wid in comfy.workflow_ids():
             classes |= comfy.graph_classes(comfy.load_workflow(wid)[0])
-        self.assertEqual(sorted(comfy.workflow_ids()), ["da3", I2V, R2V, "hunyuan3d", "moge", "moge-pano", "pixal3d",
+        self.assertEqual(sorted(comfy.workflow_ids()), ["da3", I2V, R2V, "hunyuan3d", "mesh-solid", "moge", "moge-pano",
+                                                        "pixal3d",
                                                         "pixal3d-mv", EDIT, QWEN, "trellis2"])
         self.assertEqual(comfy.ALLOWED_NODES, classes | {"LoadImage", "MiniMaxH3AddGuide"})
         for cls in PAID:

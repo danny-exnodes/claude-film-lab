@@ -114,7 +114,8 @@ def plan(c, a, meta, wid):
                                   ("--negative", a.negative), ("--size", a.size), ("--turbo", a.turbo),
                                   ("--lightning", getattr(a, "lightning", None)),
                                   ("--denoise", getattr(a, "denoise", None)),
-                                  ("--ref-mode", getattr(a, "ref_mode", None))) if v is not None and v is not False]
+                                  ("--ref-mode", getattr(a, "ref_mode", None)),
+                                  ("--fit", getattr(a, "fit", None))) if v is not None and v is not False]
     if other:
         c.refuse(f"{wid} makes a mesh from one image: {', '.join(other)} belong to the other workflows "
                  "(its inputs: --image, --steps, --octree, --cfg, --seed, --allow-bg)")
@@ -352,7 +353,8 @@ def run(c, a, wid, template, meta, wf_sha):
         c.job_done(a)
         final("ok", "", usage)
         if hook:
-            hook.rv.step(os.path.splitext(os.path.basename(a.out))[0], glb=a.out, stats=counts or {})
+            c.comfy_module("geometry").publish_glb(c, hook, os.path.splitext(os.path.basename(a.out))[0], a.out,
+                                                   counts)       # #157: one GLB step through glbstep
             hook.finish([], gpu_s=gpu, message=f"{gpu:g} GPU s")
         n = f"{counts['verts']} verts, {counts['tris']} tris, " if counts else ""
         print(f"saved {a.out} ({n}{gpu:g} GPU s) + {os.path.basename(a.out)}.json")

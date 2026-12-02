@@ -1,0 +1,109 @@
+{
+  "id": "mesh-solid",
+  "title": "Mesh soup -> one closed shell: ComfyUI core RemeshMesh (solid) -> FillHoles (no model weights)",
+  "source": "the lab's own graph (out/_v2-lab/b1/zhulong/geo/scripts/comfy_remesh.py, run over the API on ComfyUI 0.43.1, 2026-12-01: 256/512/1024 in 2.0/2.0/4.0 s, one piece, no open edge); node classes and input names from ComfyUI 0.43.1 core (comfy_extras/nodes_load_3d.py, nodes_mesh_io.py, nodes_mesh_postprocess.py, nodes_save_3d.py)",
+  "verified": false,
+  "kind": "mesh",
+  "module": "mesh_solid",
+  "model_set": null,
+  "ledger_model": "comfy:mesh-solid",
+  "licence": "no model weights (ComfyUI core mesh nodes only); the result keeps the licence of the input mesh",
+  "resolution": {
+    "default": 512,
+    "min": 32,
+    "max": 2048
+  },
+  "defaults": {
+    "fill": 20.0,
+    "holes": 0.03,
+    "drop_small": 0.01
+  },
+  "limits": {
+    "fill": [
+      0.0,
+      1000.0
+    ],
+    "holes": [
+      0.0,
+      10.0
+    ],
+    "drop_small": [
+      0.0,
+      0.5
+    ]
+  },
+  "estimate": {
+    "seconds": 15,
+    "note": "owner's RTX 5070 Ti, a 12-17 MB Pixal3D GLB: 2 s at 256 and 512, 4 s at 1024 (2026-12-01, one pass); the result at 512 still had ~117 edges shared by more than two faces: re-voxel in Blender (mesh-prep) or try --revoxel (not measured yet)"
+  },
+  "params": {
+    "mesh": [
+      [
+        "1",
+        "model_file"
+      ]
+    ],
+    "res": [
+      [
+        "3",
+        "resolution"
+      ]
+    ],
+    "fill": [
+      [
+        "3",
+        "sign_mode.fill"
+      ]
+    ],
+    "drop_small": [
+      [
+        "3",
+        "drop_small_components"
+      ],
+      [
+        "7",
+        "drop_small_components"
+      ]
+    ],
+    "holes": [
+      [
+        "4",
+        "max_perimeter"
+      ]
+    ],
+    "revoxel": [
+      [
+        "7",
+        "resolution"
+      ]
+    ],
+    "prefix": [
+      [
+        "6",
+        "filename_prefix"
+      ]
+    ]
+  },
+  "optional": {
+    "revoxel": {
+      "remove": [
+        "7"
+      ],
+      "rewire": [
+        [
+          "5",
+          "mesh",
+          "4",
+          0
+        ]
+      ]
+    }
+  },
+  "stub_node": "1",
+  "info_node": "5",
+  "output": {
+    "node": "6",
+    "type": "mesh",
+    "ext": ".glb"
+  }
+}

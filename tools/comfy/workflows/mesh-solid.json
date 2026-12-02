@@ -1,0 +1,96 @@
+{
+  "1": {
+    "class_type": "Load3D",
+    "inputs": {
+      "model_file": "<mesh>",
+      "width": 64,
+      "height": 64,
+      "image": {
+        "image": "<stub>",
+        "mask": "<stub>",
+        "normal": "<stub>",
+        "recording": "",
+        "camera_info": {}
+      }
+    }
+  },
+  "2": {
+    "class_type": "Get3DComponents",
+    "inputs": {
+      "model_3d": [
+        "1",
+        6
+      ]
+    }
+  },
+  "3": {
+    "class_type": "RemeshMesh",
+    "inputs": {
+      "mesh": [
+        "2",
+        0
+      ],
+      "resolution": 512,
+      "sign_mode": "solid",
+      "sign_mode.fill": 20.0,
+      "sign_mode.qef": false,
+      "band": 1.0,
+      "project_back": 0.0,
+      "fix_poles": true,
+      "smooth_iters": 0,
+      "drop_small_components": 0.01,
+      "precluster_max_verts": 20000000
+    }
+  },
+  "4": {
+    "class_type": "FillHoles",
+    "inputs": {
+      "mesh": [
+        "3",
+        0
+      ],
+      "max_perimeter": 0.03,
+      "weld_epsilon_rel": 1e-05,
+      "max_vertices": 16,
+      "fill_chains": false
+    }
+  },
+  "7": {
+    "class_type": "RemeshMesh",
+    "inputs": {
+      "mesh": [
+        "4",
+        0
+      ],
+      "resolution": 512,
+      "sign_mode": "sdf",
+      "sign_mode.qef": false,
+      "sign_mode.manifold": true,
+      "band": 1.0,
+      "project_back": 0.0,
+      "fix_poles": true,
+      "smooth_iters": 0,
+      "drop_small_components": 0.01,
+      "precluster_max_verts": 20000000
+    }
+  },
+  "5": {
+    "class_type": "GetMeshInfo",
+    "inputs": {
+      "mesh": [
+        "7",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "SaveGLB",
+    "inputs": {
+      "mesh": [
+        "5",
+        0
+      ],
+      "filename_prefix": "film-lab/mesh-solid"
+    }
+  }
+}

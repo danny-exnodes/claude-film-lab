@@ -29,7 +29,8 @@ PLATE = os.path.join(os.path.dirname(HERE), "env", "plate.py")
 GENERIC = (("--last", "last"), ("--ref", "ref"), ("--guide", "guide"), ("--ref-size", "ref_size"),
            ("--seconds", "seconds"), ("--res", "res"), ("--keep-frames", "keep_frames"), ("--prompt", "prompt"),
            ("--prompt-file", "prompt_file"), ("--negative", "negative"), ("--size", "size"), ("--turbo", "turbo"),
-           ("--lightning", "lightning"), ("--denoise", "denoise"), ("--ref-mode", "ref_mode"), ("--steps", "steps"),
+           ("--lightning", "lightning"), ("--denoise", "denoise"), ("--ref-mode", "ref_mode"), ("--fit", "fit"),
+           ("--steps", "steps"),
            ("--cfg", "cfg"), ("--seed", "seed"))
 
 
@@ -106,85 +107,36 @@ def derived_paths(meta, out):
             for k, v in (meta.get("outputs") or {}).items() if v.get("ext")}
 
 
-# --- the poll loop ----------------------------------------------------------------------------------------------------
-def _queue_and_wait_local(c, a, graph, *, pid, client_id, rid, final, est, hook=None, steps=None, t0=None, job=None):
-    """POST /prompt and poll /history until the prompt ends. -> (entry, wall seconds) on success, else None after
-    final(status, note, usage, cat=...) was called. A private copy of comfy.py's loop until infra's
-    comfy.queue_and_wait lands (same signature; `job` is ignored here)."""
-    t0 = time.monotonic() if t0 is None else t0
-    try:
-        c.call("POST", "/prompt", {"prompt": graph, "client_id": client_id, "prompt_id": pid})
-    except c.ComfyError as e:
-        detail = " ".join((e.body or str(e)).split())[:300]
-        final("failed", "prompt refused by ComfyUI: " + detail, cat="prompt refused")
-        print(f"ComfyUI refused the prompt: {detail}", file=sys.stderr)
-        return None
-    print(f"queued prompt {pid} (req {rid[:12]})", flush=True)
-    entry, last_state, last_print, errors, st = None, None, 0.0, 0, {}
-    while True:
-        el = time.monotonic() - t0
-        try:
-            hist = c.call("GET", f"/history/{pid}")
-            errors = 0
-        except c.ComfyError as e:
-            errors += 1
-            if errors > c.POLL_ERRORS:
-                gone = c.wait_gone(pid)
-                final("failed", f"polling stopped: {e}; {gone}", f"gpu_s={round(el, 1)}", cat="server lost")
-                print(f"lost the server while polling ({e}); {gone}", file=sys.stderr)
-                return None
-            hist = {}
-        entry = hist.get(pid)
-        st = (entry or {}).get("status") or {}
-        if entry and (st.get("completed") or st.get("status_str") in ("success", "error")):
-            break
-        if el > a.timeout:
-            note = c.stop_prompt(pid)
-            final("interrupted", f"timeout after {a.timeout:g}s ({note})", f"gpu_s={round(el, 1)}", cat="timeout")
-            print(f"timeout after {a.timeout:g}s: prompt {pid} stopped ({note})", file=sys.stderr)
-            return None
-        s = c.queue_state(pid)
-        if hook:
-            hook.update(min(0.9, el / est) if est else 0.0, f"{s} · {int(el)} s / ~{int(est)} s")
-        if s != last_state or el - last_print >= c.PROGRESS_SECONDS:
-            print(f"step {s} elapsed {int(el)}s", flush=True)
-            last_state, last_print = s, el
-        time.sleep(c.POLL_SECONDS)
-    wall = time.monotonic() - t0
-    gpu = c.gpu_seconds(entry, wall)
-    msgs = c.exec_messages(entry)
-    if st.get("status_str") != "success" or "execution_error" in msgs or "execution_interrupted" in msgs:
-        if "execution_interrupted" in msgs:
-            final("interrupted", "interrupted on the server", f"gpu_s={gpu:g}", cat="interrupted on the server")
-            print(f"prompt {pid} was interrupted", file=sys.stderr)
-            return None
-        err = msgs.get("execution_error") or {}
-        why = f"{err.get('node_type', '?')} (node {err.get('node_id', '?')}): {err.get('exception_message', st)}"
-        final("failed", "execution error: " + " ".join(str(why).split())[:300], f"gpu_s={gpu:g}",
-              cat="execution error")
-        print(f"ComfyUI execution error: {why}", file=sys.stderr)
-        return None
-    return entry, wall
-
-
-def waiter(c):
-    """infra's comfy.queue_and_wait when this checkout has it, else the private copy above."""
-    import functools
-    wait = getattr(c, "queue_and_wait", None) or functools.partial(_queue_and_wait_local, c)  # r4-dedupe: infra comfy.queue_and_wait
-    return wait
-
-
+# --- shared with the other module workflows ---------------------------------------------------------------------------
 def set_timeout(c, a, est):
-    fn = getattr(c, "auto_timeout", None)
-    if fn:
-        return fn(a, est)
-    return a.timeout
+    return c.auto_timeout(a, est)
 
 
 def job_done(c, a):
-    fn = getattr(c, "job_done", None)
-    if fn:
-        fn(a)
+    c.job_done(a)
+
+
+GLBSTEP = os.path.join(os.path.dirname(HERE), "review", "glbstep.py")
+
+
+def publish_glb(c, hook, label, glb, stats=None):
+    """The GLB of a finished run as ONE review step through tools/review/glbstep.py (#157: triangle budget, mesh
+    sidecar, robust bounding box; the same bytes twice in a row are one step), `stats` added to glbstep's. Falls
+    back to a plain rv.step when this checkout has no glbstep. Never raises (the run is already saved)."""
+    try:
+        if os.path.isfile(GLBSTEP):
+            import importlib.util
+            mod = sys.modules.get("film_review_glbstep")
+            if mod is None:
+                sp = importlib.util.spec_from_file_location("film_review_glbstep", GLBSTEP)
+                mod = importlib.util.module_from_spec(sp)
+                sp.loader.exec_module(mod)
+                sys.modules["film_review_glbstep"] = mod
+            return bool(mod.publish_glb(hook.rv, label, glb, extra_stats=dict(stats or {})))
+        return bool(hook.rv.step(label, glb=glb, stats=dict(stats or {})))
+    except Exception as e:                  # noqa: BLE001
+        c.warn(f"review: GLB step not published ({type(e).__name__}: {e})")
+        return False
 
 
 def node_items(entry, node):
@@ -532,7 +484,7 @@ def run(c, a, wid, template, meta, wf_sha):
         if hook:
             hook.key = f"comfy-{pid}"
             hook.start(f"{wid} · {knobs} · ~{est:.0f} s GPU (estimate)")
-        res = waiter(c)(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook, t0=t0,
+        res = c.queue_and_wait(a, graph, pid=pid, client_id=client_id, rid=rid, final=final, est=est, hook=hook, t0=t0,
                         job={"seed": None, "inputs": {p["src"]: inp["sha256"]}, "plan_sha256": gsha})
         if res is None:
             return c.FAILED
@@ -593,7 +545,7 @@ def run(c, a, wid, template, meta, wf_sha):
         job_done(c, a)
         if hook:
             if wid in ("moge", "moge-pano") and os.path.isfile(a.out):
-                hook.rv.step(os.path.splitext(os.path.basename(a.out))[0], glb=a.out, stats=sidecar.get("mesh") or {})
+                publish_glb(c, hook, os.path.splitext(os.path.basename(a.out))[0], a.out, sidecar.get("mesh"))
             imgs = [] if p["video"] else [{"label": os.path.basename(v), "image": v} for k, v in saved.items()
                                           if v.lower().endswith(".png")]
             hook.finish(imgs, gpu_s=gpu, message=f"{gpu:g} GPU s")

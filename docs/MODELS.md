@@ -73,7 +73,7 @@ tính vào trần nào. Cách dùng:
   ghép; `.claude/skills/film-compose-shot/references/local-video.md` §9). Bài học: Qwen-Image chỉ chữ hay bỏ chi tiết lạ,
   cụm từ gây nhiễu kéo theo giải phẫu riêng ("water buffalo" → hai sừng); số sừng/chân/mắt sửa trong 3D, không bằng edit.
 - Qwen-Edit (`qwen-edit`): `--image` ảnh 1 (ảnh được sửa), `--ref` tối đa 2 ảnh ("Picture 2/3"), cỡ ra = cỡ ảnh vào
-  (`--size` đổi), `--denoise` mặc định 1.0. **Không** đổi được số lượng (thêm/dời chân, sừng: có khi mọc thêm); denoise
+  (`--size` đổi; khác tỉ lệ hơn 2 lần phải chọn `--fit pad` – đệm nền trắng – hoặc `--fit crop`, #197), `--denoise` mặc định 1.0. **Không** đổi được số lượng (thêm/dời chân, sừng: có khi mọc thêm); denoise
   1.0 mỗi khung một con khác, 0.75 giữ dáng nhưng chỉ đổi màu → chỉ cho ảnh đơn và khung khoá; ảnh concept làm `--ref`
   thì model chép nguyên concept, bỏ ảnh 1; `--negative` vô tác dụng ở cfg 1 (`comfy.py` từ chối).
   `python tools/comfy/comfy.py run qwen-edit --image <in>.png --prompt "..." --lightning 4 --out <dir>/<id>_v<NN>.png --ledger L`.
@@ -88,7 +88,8 @@ tính vào trần nào. Cách dùng:
   model trước khi phát hành. Cách dùng: `.claude/skills/film-compose-shot/references/blender-method.md` §8.
 - Pixal3D (`pixal3d`, TencentARC, MIT; bản int8 Comfy-Org): TRELLIS.2 với điều kiện bám điểm ảnh (đặc trưng DINOv3 + NAF
   chiếu ngược vào voxel qua camera). Một ảnh: FOV camera do MoGe-3 ước (hoặc `--fov`); mesh giữ **đúng tư thế và phối
-  cảnh của ảnh** (TRELLIS.2 xoay vật về tư thế chuẩn của nó). Nhiều góc (`--views TRÁI,SAU,PHẢI`, cùng độ cao, cách 90°):
+  cảnh của ảnh** (TRELLIS.2 xoay vật về tư thế chuẩn của nó). Nhiều góc (`--views TRÁI,SAU,PHẢI`, cùng độ cao, cách 90°; nền trắng
+  hoặc PNG RGBA đã tách nền – mask lấy từ alpha, #195; cắt bảng nhiều góc: `python tools/comfy/sheet_split.py split`):
   các góc dựng cùng tỉ lệ tại chỗ, `--fov` mặc định 20°. Thử 2026-12-01 trên giot (có lưới gốc) và hai sinh vật Qwen:
   sai số Chamfer giot (% đường chéo khung bao) TRELLIS.2 0,79 · Pixal3D 1 ảnh 0,47 · Pixal3D 4 góc **0,25**; IoU bóng
   phối cảnh của qilin: TRELLIS.2 0,75 (sau khi xoay tìm góc) · Pixal3D 0,91 (không xoay); 2 góc (trước + bên) đã bằng 4

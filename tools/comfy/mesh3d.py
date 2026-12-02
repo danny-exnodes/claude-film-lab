@@ -114,7 +114,8 @@ def plan(c, a, meta, wid):
                                   ("--negative", a.negative), ("--size", a.size), ("--turbo", a.turbo),
                                   ("--lightning", getattr(a, "lightning", None)),
                                   ("--denoise", getattr(a, "denoise", None)),
-                                  ("--ref-mode", getattr(a, "ref_mode", None))) if v is not None and v is not False]
+                                  ("--ref-mode", getattr(a, "ref_mode", None)),
+                                  ("--fit", getattr(a, "fit", None))) if v is not None and v is not False]
     if other:
         c.refuse(f"{wid} makes a mesh from one image: {', '.join(other)} belong to the other workflows "
                  "(its inputs: --image, --steps, --octree, --cfg, --seed, --allow-bg)")

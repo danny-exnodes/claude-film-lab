@@ -33,7 +33,8 @@
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
   python tools/comfy/comfy.py run qwen-edit --image IN.png [--ref R.png ...] (--prompt TEXT | --prompt-file F.txt)
                      --out <dir>/<id>_v<NN>.png [--lightning 4|8] [--steps N] [--cfg C] [--denoise D] [--seed N]
-                     [--size WxH] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)] [--lora FILE[:S] ...]
+                     [--size WxH [--fit pad|crop]] [--ref-mode full|vl] [--negative TEXT (cfg > 1 only)]
+                     [--lora FILE[:S] ...]
   python tools/comfy/comfy.py run hunyuan3d --image <concept on white>.png --out <asset>_raw_v<NN>.glb
                      [--octree 256|512] [--steps 30] [--cfg 5] [--seed N] [--allow-bg]
                      (--ledger L.csv | --no-ledger) [--dry-run] [--review BUILD] [--keep-models]
@@ -66,8 +67,9 @@ Workflows (tools/comfy/workflows/<id>.json in ComfyUI API format + <id>.meta.jso
            Turbo LoRA, 2 steps, cfg 1, drafts only. Ledger kind image, model comfy:qwen-image. --review: the sampler steps as progress and the
            image as a step of an "image" build.
   qwen-edit Qwen-Image-Edit 2511 image edit (one PNG): --image = image 1 (the one redrawn, scaled to ~1 MP, multiple
-           of 16), --ref = images 2-3 ("Picture 2/3" in the prompt); output size = the input's (--size WxH overrides,
-           center-cropped when the aspect differs). 40 steps, cfg 4; --lightning 4|8 = lightx2v LoRA (4/8 steps,
+           of 16), --ref = images 2-3 ("Picture 2/3" in the prompt); output size = the input's (--size WxH overrides;
+           another aspect: center-cropped with a warning, refused beyond 2x unless --fit pad (the input is padded
+           with white to that aspect before the edit, #197) or --fit crop is given). 40 steps, cfg 4; --lightning 4|8 = lightx2v LoRA (4/8 steps,
            cfg 1). --negative only when cfg > 1 (refused at cfg 1: no effect). --denoise < 1 keeps more of image 1.
            --ref-mode vl: refs only seen by the VL encoder. Ledger kind image, model comfy:qwen-edit.
            --lora FILE[:STRENGTH] (repeat, at most 3; strength -2..2, not 0, default 1): extra LoRAs chained after the
@@ -975,7 +977,7 @@ def parse_guide(text):
 def edit_flags(a):
     """The qwen-edit-only flags given on the command line."""
     return [f for f, v in (("--lightning", a.lightning), ("--denoise", a.denoise is not None),
-                           ("--ref-mode", a.ref_mode)) if v]
+                           ("--ref-mode", a.ref_mode), ("--fit", getattr(a, "fit", None))) if v]
 
 
 def check_inputs(a, meta, wid):
@@ -2470,11 +2472,22 @@ def check_edit_inputs(a, meta, wid):
         refuse(f"sidecar exists: {a.out}.json (versions only go up)")
     in_w, in_h = image_size(a.image)
     w, h = parse_size(a.size, meta, wid) if a.size else (in_w, in_h)
-    crop = "disabled"
-    if abs(w / h - in_w / in_h) > 0.01 * (in_w / in_h):
-        crop = "center"
-        warn(f"--size {w}x{h} has another aspect than the input ({in_w}x{in_h}): the edited image is center-cropped "
-             "to it, then scaled (Lanczos)")
+    fit = getattr(a, "fit", None)
+    if fit and not a.size:
+        refuse("--fit pad|crop says how --size WxH meets an input of another aspect: give --size too")
+    crop, pad = "disabled", None
+    ratio = max((w / h) / (in_w / in_h), (in_w / in_h) / (w / h))
+    if ratio > 1.01:
+        if fit == "pad":                    # #197: image 1 goes up padded with white to the aspect of --size
+            pad = pad_size(in_w, in_h, w, h)
+        elif fit != "crop" and ratio > FIT_REFUSE:
+            refuse(f"--size {w}x{h} is {ratio:.1f}x away from the aspect of the input ({in_w}x{in_h}): a centre crop "
+                   f"would cut most of the picture away (#197). --fit pad pads the input with white to "
+                   f"{w}x{h}'s aspect before the edit (nothing is lost); --fit crop keeps the centre crop")
+        else:
+            crop = "center"
+            warn(f"--size {w}x{h} has another aspect than the input ({in_w}x{in_h}): the edited image is "
+                 "center-cropped to it, then scaled (Lanczos); --fit pad pads the input with white instead")
     d = meta["defaults"]
     light = meta["lightning"].get(a.lightning) if a.lightning else None
     if a.lightning and not light:
@@ -2507,7 +2520,34 @@ def check_edit_inputs(a, meta, wid):
             "seed": seed, "turbo": bool(light), "lightning": a.lightning if light else None,
             "lora": light["lora"] if light else None, "negative": a.negative if a.negative is not None
             else d.get("negative", ""), "denoise": float(denoise), "refs": refs, "ref_mode": ref_mode,
-            "megapixels": mp, "work": working_size(in_w, in_h, mp), "estimate": est, "loras": loras}
+            "megapixels": mp, "work": working_size(*(pad or (in_w, in_h)), mp), "estimate": est, "loras": loras,
+            "pad": pad, "fit": "pad" if pad else "crop" if crop == "center" else None}
+
+
+FIT_REFUSE = 2.0            # qwen-edit: --size this many times wider/taller than the input needs an explicit --fit
+
+
+def pad_size(in_w, in_h, w, h):
+    """The size of the white canvas that gives an in_w x in_h image the aspect of w x h without scaling it."""
+    if w / h > in_w / in_h:
+        return max(in_w, int(round(in_h * w / h))), in_h
+    return in_w, max(in_h, int(round(in_w * h / w)))
+
+
+def pad_image(src, dst, size, color=(255, 255, 255)):
+    """src centred on a `size` canvas of `color` (transparency flattened onto it), saved as PNG. -> offset (x, y)."""
+    from PIL import Image, ImageOps
+    with Image.open(src) as im0:
+        im = ImageOps.exif_transpose(im0)
+        can = Image.new("RGB", size, color)
+        off = ((size[0] - im.size[0]) // 2, (size[1] - im.size[1]) // 2)
+        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+            im = im.convert("RGBA")
+            can.paste(im, off, im.getchannel("A"))
+        else:
+            can.paste(im.convert("RGB"), off)
+        can.save(dst, "PNG")
+    return off
 
 
 def lora_arg(text):
@@ -2583,6 +2623,9 @@ def run_image(a, wid, template, meta, wf_sha):
           f"{speed}" + (f" · denoise {plan['denoise']:g}" if edit else "") + f" · seed {plan['seed']}")
     if edit:
         ww, wh = plan["work"]
+        if plan["pad"]:
+            print(f"image 1 {a.image}: {plan['in_width']}x{plan['in_height']} -> padded with white to "
+                  f"{plan['pad'][0]}x{plan['pad'][1]} (--fit pad, the aspect of {w}x{h})")
         print(f"image 1 {a.image}: {plan['in_width']}x{plan['in_height']} -> ~{ww}x{wh} working "
               f"({plan['megapixels']:g} MP, multiple of 16) -> {w}x{h} output"
               + (" (center crop)" if plan["crop"] == "center" else "") + " lanczos")
@@ -2626,11 +2669,20 @@ def run_image(a, wid, template, meta, wf_sha):
         try:
             names = []
             for key, path in [("image1", a.image)] + [(f"image{i + 2}", p) for i, p in enumerate(plan["refs"])]:
-                name = upload(path, f"film-lab_{rid[:12]}_{key}{os.path.splitext(path)[1].lower()}")
+                if key == "image1" and plan["pad"]:         # --fit pad (#197): a padded temp copy goes up
+                    with tempfile.TemporaryDirectory(prefix="film-comfy-") as td:
+                        padded = os.path.join(td, "image1.png")
+                        off = pad_image(path, padded, tuple(plan["pad"]))
+                        name = upload(padded, f"film-lab_{rid[:12]}_{key}.png")
+                        extra = {"padded": list(plan["pad"]), "pad_offset": list(off),
+                                 "uploaded_sha256": sha256_file(padded)}
+                else:
+                    name = upload(path, f"film-lab_{rid[:12]}_{key}{os.path.splitext(path)[1].lower()}")
+                    extra = {}
                 names.append(name)
                 inputs[key] = {"path": path, "sha256": sha256_file(path), "size": list(image_size(path)),
-                               "uploaded": name}
-        except (ComfyError, OSError) as e:
+                               "uploaded": name, **extra}
+        except (ComfyError, OSError, ValueError) as e:
             refuse(f"upload failed ({e}); nothing queued, no ledger row")
         values.update(image=names[0], refs=names[1:])
         graph = build_graph(template, meta, values)
@@ -2708,6 +2760,7 @@ def run_image(a, wid, template, meta, wf_sha):
         if edit:
             sidecar.update(lightning=plan["lightning"], denoise=plan["denoise"], ref_mode=plan["ref_mode"],
                            megapixels=plan["megapixels"], working_size=list(plan["work"]), crop=plan["crop"],
+                           fit=plan["fit"],
                            input_size=[plan["in_width"], plan["in_height"]], inputs=inputs,
                            loras=[{"file": x["file"], "strength": x["strength"], "sha256": x["sha256"]}
                                   for x in plan["loras"]])
@@ -3732,6 +3785,9 @@ r.add_argument("--seed", type=int, default=None, help="default: random (printed 
 r.add_argument("--steps", type=int, default=None, help="default: the workflow's (H3 20, qwen-t2i 30; --turbo: the LoRA's)")
 r.add_argument("--size", default=None, metavar="WxH",
                help="image workflows: image size (qwen-t2i default 1664x928; qwen-edit default: the input's)")
+r.add_argument("--fit", choices=["pad", "crop"], default=None,
+               help="qwen-edit with --size of another aspect than the input: pad (the input padded with white to that "
+                    "aspect, nothing lost) | crop (centre crop; the default up to 2x, beyond that one must be given)")
 r.add_argument("--cfg", type=float, default=None,
                help="image workflows: CFG scale (qwen-t2i 2.5, --turbo 1; qwen-edit 4, --lightning 1)")
 r.add_argument("--turbo", action="store_true", help="the workflow's speed LoRA (few steps): drafts only")

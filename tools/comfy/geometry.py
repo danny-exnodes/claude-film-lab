@@ -29,7 +29,8 @@ PLATE = os.path.join(os.path.dirname(HERE), "env", "plate.py")
 GENERIC = (("--last", "last"), ("--ref", "ref"), ("--guide", "guide"), ("--ref-size", "ref_size"),
            ("--seconds", "seconds"), ("--res", "res"), ("--keep-frames", "keep_frames"), ("--prompt", "prompt"),
            ("--prompt-file", "prompt_file"), ("--negative", "negative"), ("--size", "size"), ("--turbo", "turbo"),
-           ("--lightning", "lightning"), ("--denoise", "denoise"), ("--ref-mode", "ref_mode"), ("--steps", "steps"),
+           ("--lightning", "lightning"), ("--denoise", "denoise"), ("--ref-mode", "ref_mode"), ("--fit", "fit"),
+           ("--steps", "steps"),
            ("--cfg", "cfg"), ("--seed", "seed"))
 
 

@@ -66,8 +66,13 @@ CLAIM_GRACE = 300.0             # a state file without a pid older than this is 
 IDLE_MAX_H = 6.0
 TIMEOUT_EXIT = 124
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
-RENDER_CODE = re.compile(r"\bops\s*\.\s*render\s*\.\s*(render|opengl)\b|\bops\s*\.\s*object\s*\.\s*bake(_image)?\b")
-BAKE_CODE = re.compile(r"\bops\s*\.\s*object\s*\.\s*bake(_image)?\b")
+# The checks on the code of a call are a guard against accidents, not a security boundary: Python can always reach
+# an operator another way. They match the operator names without the `bpy.ops` prefix (an alias `o = bpy.ops` must
+# not get through) and refuse code that touches the handlers the session's own guard (mcp_guard.py) lives in.
+RENDER_CODE = re.compile(r"\brender\s*\.\s*(render|opengl)\b|\bobject\s*\.\s*bake(_image)?\b")
+BAKE_CODE = re.compile(r"\bobject\s*\.\s*bake(_image)?\b|\bbake(_image)?\s*\(")
+HANDLER_CODE = re.compile(r"\bhandlers\s*\.\s*(render_\w+|object_bake_\w+)")
+CLI_TOOL_SUFFIX = "_for_cli"    # these tools start ANOTHER Blender (no pathguard, no render guard, no GPU lock)
 WINDOW_TOOLS = ("get_screenshot_", "jump_to_")      # need a window: a background Blender has none
 
 
@@ -309,6 +314,13 @@ def sweep(env=None, now=None, say=None, idle_max_h=None):
             release(port, env)
             done.append((port, f"Blender (pid {st['pid']}) is gone: state dropped" + (f" [{why}]" if why else "")))
             continue
+        if not PORT_OPEN(port) and now - float(st.get("started") or st.get("claimed") or 0) > CLAIM_GRACE \
+                and not IS_SESSION(st["pid"], port):
+            # the pid is alive, but nothing listens on the port and its command line is not this session: the
+            # session's Blender died and the pid was reused. Nothing is killed; only the stale state goes.
+            release(port, env)
+            done.append((port, f"pid {st['pid']} is no longer this session and the port is closed: state dropped"))
+            continue
         if idle_max_h and now - last_used(st) > idle_max_h * 3600:
             if IS_SESSION(st["pid"], port):
                 KILL(st["pid"])
@@ -359,15 +371,45 @@ def render_call_refusal(tool, args, allow_render):
     """None when the call may be sent, else why it is refused (it would render, bake or need a window)."""
     if tool.startswith(WINDOW_TOOLS):
         return f"{tool} needs a Blender window: a session runs in the background (use the owner's GUI: mcp_call.py)"
+    if tool.endswith(CLI_TOOL_SUFFIX):
+        return (f"{tool} starts another Blender outside this session (no path guard, no render guard, no GPU lock): "
+                "use the in-session tool (execute_blender_code) or a script through blender.py")
     if tool.startswith("render_") and not allow_render:
         return f"{tool} renders: this session was started without --allow-render (blender.py still under the GPU lock)"
     code = str((args or {}).get("code") or "")
+    if HANDLER_CODE.search(code):
+        return "the code touches bpy.app.handlers.render_* / object_bake_*: the session's render guard lives there"
     if BAKE_CODE.search(code):
         return "the code bakes (bpy.ops.object.bake): bake with a script under the GPU lock, never in an MCP session"
     if not allow_render and RENDER_CODE.search(code):
         return ("the code renders (bpy.ops.render.*): this session was started without --allow-render; final and "
                 "Cycles renders always go through blender.py under the GPU lock")
     return None
+
+
+PREVIEW_VRAM_GB = 2.0
+PREVIEW_GPU_WAIT = 60.0
+
+
+@contextlib.contextmanager
+def preview_gpu_slot(st, agent, bl):
+    """A session started with --allow-render can draw EEVEE/Workbench previews on the GPU: every call of such a session
+    holds the lab's light GPU slot (tools/gpu_run.py), so it never renders beside a heavy job. Other sessions do not
+    render and take no lock."""
+    if not st.get("allow_render"):
+        yield
+        return
+    gr = _mod("gpu_run", TOOLS)
+    try:
+        cm = gr.gpu_lock(f"mcp-session {agent}", wait=PREVIEW_GPU_WAIT, light=True, vram=PREVIEW_VRAM_GB, quiet=True)
+        cm.__enter__()
+    except gr.GpuBusy as e:
+        raise bl.Refused(f"the GPU is busy ({e}): a session with --allow-render waits for the light GPU slot; call "
+                         "again later, or use a session without --allow-render for mesh work")
+    try:
+        yield
+    finally:
+        cm.__exit__(None, None, None)
 
 
 def code_failed(texts):
@@ -404,6 +446,46 @@ def cmd_start(a, bl):
     if not _mod("mcp_setup").find_addon():
         raise bl.Refused(f"the Blender MCP add-on ({ADDON}) is not installed: blender.py mcp-status")
     sweep(say=print, idle_max_h=idle_max())
+    if not agent_start_lock(agent):
+        raise bl.Refused(f"another `mcp-session start` of agent {agent} is running: wait for it (a lock older than "
+                         f"{CLAIM_GRACE:g} s is dropped by itself)")
+    try:
+        return _start_locked(a, bl, agent, blender, ps, env)
+    finally:
+        agent_start_unlock(agent)
+
+
+def agent_lock_path(agent, env=None):
+    return os.path.join(state_dir(env), f"agent_{agent}.lock")
+
+
+def agent_start_lock(agent, env=None, now=None):
+    """One `start` at a time per agent (two at once could each claim a port). A lock left by a start that died is
+    dropped after CLAIM_GRACE."""
+    now = time.time() if now is None else now
+    path = agent_lock_path(agent, env)
+    os.makedirs(state_dir(env), exist_ok=True)
+    for _ in range(2):
+        try:
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(f"{os.getpid()}\n")
+            return True
+        except FileExistsError:
+            try:
+                if now - os.path.getmtime(path) <= CLAIM_GRACE:
+                    return False
+                os.remove(path)
+            except OSError:
+                return False
+    return False
+
+
+def agent_start_unlock(agent, env=None):
+    with contextlib.suppress(OSError):
+        os.remove(agent_lock_path(agent, env))
+
+
+def _start_locked(a, bl, agent, blender, ps, env):
     mine = find_session(agent)
     if mine is not None:
         raise bl.Refused(f"agent {agent} already has a session on port {mine['port']} (pid {mine.get('pid')}): use it "
@@ -485,6 +567,10 @@ def stop_session(st, env=None):
     port, pid = st["port"], st.get("pid")
     if pid and PID_ALIVE(pid):
         if not IS_SESSION(pid, port):
+            if not PORT_OPEN(port):
+                release(port, env)
+                return True, (f"port {port}: pid {pid} is alive but is not this session and nothing listens on the "
+                              "port (pid reused): nothing killed, stale state dropped")
             return False, (f"port {port}: pid {pid} is alive but its command line does not show this session "
                            "(pid reused?): nothing killed, state kept")
         KILL(pid)
@@ -533,7 +619,9 @@ def cmd_call(a, bl):
             texts.append(str(text))
             print(text, flush=True)
 
-        rc = mc.run(ns, out=show, deadline=t0 + a.timeout)
+        with preview_gpu_slot(st, agent, bl):
+            t0 = time.monotonic()
+            rc = mc.run(ns, out=show, deadline=t0 + a.timeout)
         if rc == 0 and code_failed(texts):
             rc = 1                              # the add-on answers {"status": "error", ...} without isError
     except mc.TimedOut:

@@ -693,8 +693,17 @@ class Ticket:
                      "priority": normalize_priority(priority), "host": socket.gethostname()[:60],
                      "light": bool(light)}
         os.write(self.fd, (json.dumps(self.data) + "\n").encode("utf-8"))
-        if not _byte_lock(self.fd):
-            raise OSError(f"cannot lock the new ticket {self.path}")
+        # A scanner may hold the byte for an instant while it tests whether this ticket is alive: try for a second
+        # before giving up, and leave neither the descriptor nor the file behind when it fails.
+        end = time.monotonic() + 1.0
+        while not _byte_lock(self.fd):
+            if time.monotonic() >= end:
+                fd, self.fd = self.fd, None
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                _remove(self.path)
+                raise OSError(f"cannot lock the new ticket {self.path}")
+            time.sleep(0.02)
 
     def close(self):
         """Give the place up: unlock, close, remove (a scanner removes it when the remove loses a race)."""

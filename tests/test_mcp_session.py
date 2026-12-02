@@ -245,6 +245,19 @@ class TestCall(SessionCase):
         self.assertEqual(rc, 0, "render settings are not a render")
         self.assertEqual(self.ms.read_state(self.ports[0])["calls"], 1)
 
+    def test_cli_tools_aliases_and_guard_handlers_are_refused(self):
+        f = self.ms.render_call_refusal
+        # *_for_cli starts another Blender without any of the session's guards: never sent, whatever the session
+        for allow in (False, True):
+            self.assertIn("another Blender", f("execute_blender_code_for_cli", {"code": "print(1)"}, allow))
+        # an alias of bpy.ops must not get a render or a bake through
+        self.assertIn("renders", f("execute_blender_code", {"code": "o = bpy.ops; o.render.render()"}, False))
+        self.assertIn("bakes", f("execute_blender_code", {"code": "o = bpy.ops\no.object.bake(type='DIFFUSE')"}, True))
+        self.assertIn("handlers", f("execute_blender_code",
+                                    {"code": "bpy.app.handlers.render_init.clear()"}, True))
+        self.assertIsNone(f("execute_blender_code", {"code": "bpy.context.scene.render.resolution_x = 64"}, False))
+        self.assertIsNone(f("execute_blender_code", {"code": "bpy.ops.mesh.primitive_cube_add()"}, False))
+
     def test_allow_render_still_refuses_bakes_and_window_tools(self):
         f = self.ms.render_call_refusal
         self.assertIsNone(f("execute_blender_code", {"code": "bpy.ops.render.render()"}, True))

@@ -1505,9 +1505,18 @@ class TestGpuSafety(ComfyCase):
         with mock.patch.object(st, "preflight", wraps=st.preflight) as pre:
             self.assertTrue(comfy.out_gate(a, 124, (1280, 768), mp4=True)["ok"])
             self.assertEqual(pre.call_args.args, (a.out, 124, (1280, 768)))
-            self.assertEqual(pre.call_args.kwargs, {"mp4": True, "exr_mb": None})
-            comfy.out_gate(a, 1, None, extra_mb=comfy.MESH_MB)                      # a GLB: MB reserved, default size
-            self.assertEqual(pre.call_args.args, (a.out, 1, comfy.OUT_SIZE))
+            self.assertEqual(pre.call_args.kwargs, {"mp4": True, "extra_bytes": 0})
+            r = comfy.out_gate(a, 1, None, extra_mb=comfy.MESH_MB)                  # a GLB: its reserve, no PNG (#235)
+            self.assertEqual(pre.call_args.args, (a.out, 1, None))
+            self.assertEqual(pre.call_args.kwargs, {"mp4": False, "png": False,
+                                                    "extra_bytes": int(comfy.MESH_MB * 1024 * 1024)})
+            mb = comfy.MESH_MB * 1024 * 1024
+            self.assertTrue(mb <= r["need"] <= 1.25 * mb, "the reserve (+ storage's margin), no phantom frame")
+
+        def old(out, frames=1, size=None, *, mp4=True, exr_mb=None):                # a storage.py before #235
+            return {"ok": True, "why": "", "line": "old", "need": 0, "free": 1, "keep": 0, "drive": "D:"}
+        with mock.patch.object(st, "preflight", side_effect=old) as pre:
+            self.assertEqual(comfy.out_gate(a, 1, None, extra_mb=comfy.MESH_MB)["line"], "old")
             self.assertEqual(pre.call_args.kwargs, {"mp4": False, "exr_mb": comfy.MESH_MB})
         self.assertIsNone(comfy.out_gate(argparse.Namespace(out=None)))
         with mock.patch.dict(comfy._LAB_TOOLS, {"storage": None, "pathsafe": None}):   # an older checkout: no guard

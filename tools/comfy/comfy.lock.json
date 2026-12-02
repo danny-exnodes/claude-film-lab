@@ -444,6 +444,7 @@
       "size": 21597475,
       "sha256": "cfeab5ca09381bef5d50ed196aa80c15790e84f78080948ba68a8482460d3bbf",
       "exe": "autoremesher.exe",
+      "exe_sha256": "630b06c0c49d8957e4e2cd919c6214edfdd427335c41d05cb8a89bfc321bbedc",
       "license": "MIT (from 1.0.0; the betas were GPL-3)",
       "note": "V2-B1 R01 (#202), installed 2026-12-01 (owner approved 1.0): the zip holds autoremesher-ci-win32-x86_64.zip, unpack both (exe sha256 630b06c0c49d8957e4e2cd919c6214edfdd427335c41d05cb8a89bfc321bbedc); CLI: -i in.obj -o out.obj --report r.txt --target-quads N --adaptivity 0..1; 1.1.0/1.2.0 exist (better quad extraction, --anisotropy) but were not approved",
       "status": "verified_local",

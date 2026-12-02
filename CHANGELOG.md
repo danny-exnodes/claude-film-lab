@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+### V2 đợt 4 – công cụ tạo mẫu 3D vào lõi, không dùng GPU (2026-12-02)
+Mọi thứ trong đợt này mới qua test giả và Blender nền (CPU); các lần chạy cần GPU (ComfyUI thật, turntable, bake) còn hoãn.
+- `blender.py retopo`: gọi AutoRemesher CLI đã đăng ký trong `comfy.lock.json` (kiểm `exe_sha256`, không tự tải), báo cáo
+  manifold, mặt tự cắt, mật độ theo vùng. `blender.py uv`: cắt quai, SLIM, tile UDIM theo nhóm ở chế độ chọn MẶT, báo cáo
+  px/m, độ giãn, texel hai đảo chồng và texel tự gấp; `--check-only` (#242, #212, #220).
+- Sửa: `mesh-clean` đếm mảnh rời trên lưới đã gộp đỉnh (trước đây xoá gần hết phôi có UV); `mesh-clean|mesh-prep
+  --keep-zone` giữ mảnh rời vùng đầu (râu, bờm) (#223).
+- `mesh-check --fov/--yaw-search/--porosity` (IoU phối cảnh, độ rỗ), `--vcol/--fix-vcol` (màu đỉnh sRGB mã hoá hai lần)
+  (#167, #146); `phoi.penetration_report`: đo xuyên bằng voxel đặc hoặc winding number (#216).
+- `blender.py mcp-session start|call|stop|list`: phiên Blender MCP nền riêng cho từng agent, cổng 9881–9889 khoá theo
+  `FILM_AGENT`, không render/bake, từ chối tool `*_for_cli`, hạn đồng hồ mỗi lệnh, dọn phiên mồ côi; phiên
+  `--allow-render` giữ khe GPU nhẹ cho mỗi lệnh (#232).
+- `tools/comfy/sheet_split.py split|check`: cắt bảng nhiều góc, số đo lọc seed, kiểm từng góc theo clay của chính góc đó
+  (#196, #191). `run pixal3d --views` nhận PNG RGBA (#195); `run qwen-edit --fit pad|crop` (#197); `run mesh-solid`
+  (RemeshMesh solid → FillHoles, node lõi, #201); `H3_ANCHORS` theo số đo thật (#231); `models --set/--fetch` đọc lock
+  geo3d, chỉ in kế hoạch (#235). Sửa: job không seed ghi `--seed None` làm hỏng `--resume`.
+- `tools/evidence.py`: gom số đo có sẵn của một shot hoặc asset thành `evidence.json` (nguồn, công cụ, thời điểm; thiếu
+  thì `missing`; không có điểm tổng), schema v1 ở `docs/CONVENTIONS.md` mục 12 (#240). Failure DB: mỗi lỗi có `check`
+  (49 có bước kiểm, 43 chỉ mắt, 75 chưa có), `tools/knowledge.py check` chạy trong `tools/ci.sh` (#241).
+  `docs/knowledge/metrics-candidates.md`: giấy phép RAFT, LPIPS, Depth Anything, Qwen3-VL (#225, chưa tải gì).
+- `storage.preflight`: `extra_bytes`, `png=False` (`--extra-mb`, `--no-png`) cho GLB và clip chỉ có mp4, `comfy.py` dùng
+  theo; `geo3d.py models --migrate --yes` kiểm bản chép trong `.part` trước khi đổi tên (#235). `check_episode.py`: WARN
+  khi `grade.json` của tập không qua `grade.py --check` (#230). `gpu_run.py`: mốc vé hàng đợi không lùi, vé lấy lại giữ
+  chỗ, khoá vé thử lại (#234, nguyên nhân gốc của hai test chập chờn chưa chứng minh).
+- Dọn round 4: mọi bước GLB lên review đi qua `glbstep`, F-curve đọc qua `motion_bpy.action_fcurves`, comfy dùng chung
+  `queue_and_wait` (#157). Tài liệu: ba mục còn thiếu của `blender-method.md`, bảng lệnh module CLI, `tools/env/README.md`
+  (#229).
+
 ## [1.7.1] - 2026-12-02
 
 Bản cuối của dòng 1.x. Không đổi mã so với 1.7.0; từ đây `main` phát triển V2 và bản phát hành kế tiếp là 2.0.0.

@@ -147,7 +147,9 @@ def _tool_doc(d, name):
         return None
     if t.endswith("blender.py mesh-check"):
         body = {"numbers": {"stats": scalars(d.get("stats")), "silhouette": scalars(d.get("silhouette")),
-                            "view": d.get("view"), "glb_info": scalars(d.get("glb_info"))},
+                            "view": d.get("view"), "glb_info": scalars(d.get("glb_info")),
+                            **{k: scalars(d[k]) for k in ("perspective", "porosity", "vertex_colors")
+                               if isinstance(d.get(k), dict)}},
                 "refs": pick(d, "glb", "glb_sha256", "concept"),
                 "verdict": {"warnings": list(d.get("warnings") or [])}}
         return "mesh-check", t, body
@@ -403,6 +405,9 @@ def gather(folder, kind="auto", ledger=None, also=(), max_depth=6, created=None)
             got = recognise(path)
         except (OSError, ValueError, UnicodeDecodeError) as e:
             skipped.append({"source": rel, "why": f"unreadable: {type(e).__name__}"})
+            continue
+        except (AttributeError, TypeError, KeyError) as e:      # a known tool's report with an unexpected shape
+            skipped.append({"source": rel, "why": f"unexpected shape: {type(e).__name__}"})
             continue
         if got is OWN:
             continue

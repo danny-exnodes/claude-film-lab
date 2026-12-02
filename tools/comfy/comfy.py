@@ -1397,9 +1397,17 @@ def out_gate(a, frames=1, size=None, *, mp4=False, extra_mb=0.0):
     if st is None:
         return None
     frames = max(1, int(frames or 1))
+    wh = tuple(int(x) for x in (size or OUT_SIZE))
     try:
-        r = st.preflight(out, frames, tuple(int(x) for x in (size or OUT_SIZE)), mp4=bool(mp4) and frames > 1,
-                         exr_mb=(float(extra_mb) / frames) or None)
+        try:
+            if extra_mb and frames == 1:        # a mesh (GLB + sidecars): no frame sequence, just its reserve (#235)
+                r = st.preflight(out, 1, None, mp4=False, png=False, extra_bytes=int(float(extra_mb) * 1024 * 1024))
+            else:
+                r = st.preflight(out, frames, wh, mp4=bool(mp4) and frames > 1,
+                                 extra_bytes=int(float(extra_mb) * 1024 * 1024))
+        except TypeError:                       # an older tools/storage.py without extra_bytes / png
+            r = st.preflight(out, frames, wh, mp4=bool(mp4) and frames > 1,
+                             exr_mb=(float(extra_mb) / frames) or None)
     except Exception as e:                  # noqa: BLE001  (an estimate: a broken one warns, the run goes on)
         warn(f"storage preflight failed ({type(e).__name__}: {e}): not checked")
         return None

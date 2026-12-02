@@ -112,12 +112,16 @@ python tools/blender/blender.py turntable <model>.blend#<Collection> --out <dir>
 python tools/comfy/comfy.py ping | start | workflows | interrupt                              # ComfyUI local (MiniMax H3), chỉ máy chủ lab
 python tools/comfy/comfy.py run h3-i2v --image <start>.png [--last <end>.png] --prompt "..." --out <clips>/<id>_s<NN>_h3_v<NN>.mp4 --ledger L [--dry-run]
 python tools/comfy/comfy.py run qwen-t2i --prompt "..." [--size 1664x928] [--seed N] [--turbo] --out <concepts>/<id>_v<NN>.png --ledger L [--dry-run]   # ảnh concept Qwen-Image local, ~135 s/ảnh
-python tools/comfy/comfy.py run qwen-edit --image <in>.png [--ref <r>.png] --prompt "..." [--lightning 4|8] [--denoise 0.8] --out <dir>/<id>_v<NN>.png --ledger L [--dry-run]   # sửa ảnh/khung khoá, local, miễn phí
+python tools/comfy/comfy.py run qwen-edit --image <in>.png [--ref <r>.png] --prompt "..." [--lightning 4|8] [--denoise 0.8] [--size WxH [--fit pad|crop]] --out <dir>/<id>_v<NN>.png --ledger L [--dry-run]   # sửa ảnh/khung khoá, local, miễn phí
 python tools/comfy/comfy.py run hunyuan3d --image <concept nền trắng>.png --out <c>_raw_v<NN>.glb [--octree 256|512] [--steps 30] [--seed N] --ledger L   # phôi 3D sinh vật (Hunyuan3D 2.1)
-python tools/comfy/comfy.py run pixal3d --image <trước>.png [--views TRÁI,SAU,PHẢI] [--fov ĐỘ] --out <c>_raw_v<NN>.glb --ledger L [--dry-run]   # phôi bám concept (Pixal3D, MIT); ≥ 2 seed; nhiều góc khi có trước + bên cùng tỉ lệ; TRELLIS.2 dự phòng cho màng mỏng
+python tools/comfy/comfy.py run pixal3d --image <trước>.png [--views TRÁI,SAU,PHẢI (nền trắng hoặc PNG RGBA)] [--fov ĐỘ] --out <c>_raw_v<NN>.glb --ledger L [--dry-run]   # phôi bám concept (Pixal3D, MIT); ≥ 2 seed; nhiều góc khi có trước + bên cùng tỉ lệ; TRELLIS.2 dự phòng cho màng mỏng
+python tools/comfy/sheet_split.py split <bảng>.png --out <dir> --slug <slug> [--layout 2x2|1x3] [--order front,left,back,right] [--panels X0,Y0,X1,Y1;...] [--rgba] | check --dir <dir> --slug <slug> [--clay-dir <proxy>]   # cắt bảng nhiều góc + số đo lọc seed; check theo clay của chính góc đó; CPU, không ComfyUI (#196, #191)
+python tools/comfy/comfy.py run mesh-solid --mesh <c>_raw_v<NN>.glb --out <c>_solid_v<NN>.glb [--remesh-res 512] [--fill 20] [--holes 0.03] [--revoxel RES] --ledger L [--dry-run]   # lưới vụn → một vỏ kín (node lõi, không model); chưa chạy thật trên máy lab (#201)
 python tools/blender/blender.py bench-scene --out <dir> [--size ci|lab] [--load S|M|L] [--seed N] [--without a,b] [--mist final|cheap|compositor|none]   # cảnh benchmark bench-v2 (CPU, tất định, không tải); đo: blender.py bench --scene <dir>/<stem>.blend
 python tools/jobs/jobs.py plan <job> --scene <cảnh>.blend|--spec <shot3d.json> --every 30|--cuts A,B -- --preset cycles-fast2 | run <job> [--encode] | redo <job> s02 | check <job> | encode <job> [--scale 1920x1080] [--lut F.cube] | concat <job> | compare <job> <ref>   # video dài theo đoạn: STOP/STOP-DISK, journal.jsonl, _v<NN>, đếm khung giải mã (#120)
 python tools/storage.py status | inventory <dir> | preflight --out <dir> --frames N [--preset P] | plan-clean <dir>   # dung lượng: plan-clean chỉ in kế hoạch, không bao giờ xoá (#129)
+python tools/evidence.py <thư mục shot|asset> [--kind shot|asset] --out <thư mục>/evidence.json [--ledger L] [--also F…] [--strict]   # gom số đo có sẵn, không GPU; thiếu = missing, không có điểm tổng (#240)
+python tools/knowledge.py check | stats [--markdown|--write-readme]   # failure DB: mỗi lỗi có check / eye-only / none; chạy trong ci.sh (#241)
 python tools/geo3d/geo3d.py models [--migrate [--yes]]   # model geo3d ở ComfyUI-Shared/models/geo3d; --yes chỉ phiên chính sau khi chủ lab duyệt (#143)
 python tools/cuda_check.py check --python <venv python> [--scan <checkout>]   # quét mọi extension CUDA; thiếu sm_120/compute_120 → từ chối (#102, #152)
 python tools/comfy/comfy.py models --inventory [--suggest-clean] | --fetch <bộ> [--yes]   # kiểm kê (chỉ đọc) cả trọng số geo3d và registry (status/decision); tải model: không --yes chỉ in kế hoạch
@@ -126,8 +130,12 @@ python tools/concept.py gen <DESIGN-OPTIONS.md|jobs.json> --slug S --out-dir out
 python3 tools/concept.py approve <slug> <ảnh> --episode projects/<project>/<thư mục tập> [--quote "..."]   # ghi CHARACTER.md + bảng Sinh vật của tập
 python tools/comfy/hybrid.py run|keyframes|edit|animate|assemble <shots3d/s<NN>.json> --media out/<project>/<id> --ledger L --edit-prompt-file F --motion-prompt-file F.json [--keys 3] [--dry-run]   # shot lai, dừng ở bước kiểm bằng mắt
 python tools/comfy/hybrid.py approve <shots3d/s<NN>.json> k1=k1_e01.png,k2=k2_e01.png --media out/<project>/<id>   # chỉ sau khi người dùng duyệt đúng các file edit này
-python tools/blender/blender.py mesh-prep <c>_raw_v<NN>.glb --out <dir> [--concept <concept>.png] [--quad-faces 20000 | --decimate N]   # phôi → nền điêu khắc: báo cáo lưới, remesh, turntable đất sét, IoU bóng
+python tools/blender/blender.py mesh-prep <c>_raw_v<NN>.glb --out <dir> [--concept <concept>.png] [--keep-zone zones.json] [--quad-faces 20000 | --decimate N]   # phôi → nền điêu khắc: báo cáo lưới, remesh, turntable đất sét, IoU bóng
 python tools/blender/blender.py mesh-check <mesh>.glb [--concept <concept>.png] [--sheet s.png]   # báo cáo lưới + IoU bóng, không Blender
+python tools/blender/blender.py mesh-check <mesh>.glb --concept C.png --fov 20 [--yaw-search 10:5] [--porosity] [--vcol] [--fix-vcol <mới>.glb]   # IoU phối cảnh, độ rỗ, màu đỉnh sRGB hai lần; --fix-vcol không ghi đè (#167, #146)
+python tools/blender/blender.py retopo <lưới kín>.glb|.obj|.blend --out <dir> [--faces 70000] [--adaptivity 1] [--from-obj F.obj] [--labels regions.npz --drop-labels a,b]   # AutoRemesher CLI trong comfy.lock.json (kiểm exe_sha256, không tự tải), CPU, không khoá GPU (#242)
+python tools/blender/blender.py uv <thân>.blend --out <dir> [--regions uv_regions.json] [--check-only]   # SLIM + UDIM theo nhóm (chọn MẶT), px/m, độ giãn, texel chồng phải = 0, texel tự gấp được báo; không bake (#242, #212, #220)
+python tools/blender/blender.py mcp-session start [<file>.blend] | call --code-file <bước>.py [--timeout 120] | stop | list   # phiên Blender MCP nền riêng của agent: cổng 9881–9889 theo FILM_AGENT, không bao giờ 9876, CPU, không render/bake, không tool *_for_cli; stop khi xong (#232)
 python tools/gpu_run.py [--label L] [--wait SEC] -- <lệnh ...> | status   # khoá GPU chung mọi worktree; render Blender, comfy.py run tự lấy khoá
 python tools/review/review.py up [--no-ngrok | --tunnel ngrok|tailscale|cloudflared] | down | url [--file <build>/<file> [--local] [--inline]] | status   # web app xem trực tiếp (Docker + tunnel), chỉ máy chủ lab; url --file in link tải ?dl=1
 python tools/review/review.py monitor [--stop|--restart] [--comfy-log PATH]  # monitor.py: số đo máy + tiến độ ComfyUI lên bảng theo dõi (chỉ nhãn job, không dòng lệnh)
@@ -199,7 +207,7 @@ bash tools/ci.sh [--install] [-- test_x ...]   # bộ test miễn phí (python �
   docstring của test. Render GPU không lặp lại byte (beauty Cycles – OIDN chạy GPU mặc định, #185 –, normal, line): so bằng SSIM, chỉ
   depth/mask/beauty EEVEE/beauty.mp4 EEVEE so hash.
 - Tri thức kỹ thuật V1 (luật, lỗi đã gặp, số đo): `docs/knowledge/` – tra `rules.md` và `failures.jsonl` trước khi giao việc cho agent;
-  lỗi mới ghi vào đó (phần chung) hoặc `projects/<project>/KNOWLEDGE.md` (phần dự án).
+  lỗi mới ghi vào đó (phần chung; dòng mới của `failures.jsonl` phải có `check`, rồi `python tools/knowledge.py stats --write-readme`) hoặc `projects/<project>/KNOWLEDGE.md` (phần dự án).
 - cinecode được ghim ở `tools/compose/cinecode.ref` (= `CINECODE_REF` trong `docs/setup-script.sh`); đổi ghim theo
   `docs/RUNBOOK.md` ("cinecode đổi template"), không `git pull` trong thư mục skill.
 - Phát hành: `docs/RELEASING.md`. Claude chỉ sửa `CHANGELOG.md` và mở PR; **không** `git tag`, không push tag, không gọi

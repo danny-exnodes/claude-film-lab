@@ -99,13 +99,26 @@ def find_remesher(bl, lock_path=None, name=REMESHER):
         raise bl.Refused(f"lock {lock_path}: no tool named {name!r} under 'tools'")
     if not entry.get("version") or not entry.get("exe"):
         raise bl.Refused(f"tool {name}: planned only in the lock (no version / exe chosen), not installed")
+    rel = str(entry["exe"]).replace("\\", "/")
+    if os.path.isabs(rel) or rel.startswith("/") or ":" in rel or ".." in rel.split("/"):
+        raise bl.Refused(f"tool {name}: exe {entry['exe']!r} in the lock must be a path inside the tool's folder")
     base = lab_tools_dir()
     folder = os.path.join(base, f"{name}-{entry['version']}") if base else None
-    exe = os.path.join(folder, *str(entry["exe"]).split("/")) if folder else None
+    exe = os.path.join(folder, *rel.split("/")) if folder else None
     if not exe or not os.path.isfile(exe):
         raise bl.Refused(f"tool {name} {entry['version']}: {entry['exe']} not found in {folder or 'no lab-tools folder'} "
                          "(set FILM_LAB_TOOLS; this command never downloads it: ask the lab owner, the lock entry has "
                          "the url, size and sha256; `python tools/comfy/comfy.py models --inventory` lists the tools)")
+    want = entry.get("exe_sha256")
+    if want:                                    # the binary that was checked when it was installed, nothing else
+        import hashlib
+        h = hashlib.sha256()
+        with open(exe, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != str(want).lower():
+            raise bl.Refused(f"tool {name} {entry['version']}: {exe} is not the binary of the lock (sha256 differs "
+                             "from exe_sha256): not run")
     return exe, entry
 
 

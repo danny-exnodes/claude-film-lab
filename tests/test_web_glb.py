@@ -475,8 +475,36 @@ BLENDER = real_blender()
 
 
 @unittest.skipUnless(BLENDER, "the real Blender runs on Windows only (or FILM_TEST_BLENDER=1)")
+def machine_snapshot():
+    """What else ran when an export hit its 110 s limit (#234): the other Blender processes, free memory and the
+    GPU lock's holder (read-only: `gpu_run.py status`). Never raises."""
+    lines = ["", "--- machine when the export timed out (#234) ---"]
+    probes = [[sys.executable, str(REPO / "tools" / "gpu_run.py"), "status"]]
+    if os.name == "nt":
+        probes.append(["powershell", "-NoProfile", "-Command",
+                       "Get-CimInstance Win32_Process -Filter \"Name='blender.exe'\" | ForEach-Object { "
+                       "'{0} cpu={1}s {2}' -f $_.ProcessId, [int](($_.KernelModeTime + $_.UserModeTime) / 1e7), "
+                       "($_.CommandLine -replace '^(.{0,200}).*', '$1') }; "
+                       "$o = Get-CimInstance Win32_OperatingSystem; "
+                       "'free RAM {0:N1} GB, free commit {1:N1} GB' -f ($o.FreePhysicalMemory / 1MB), "
+                       "($o.FreeVirtualMemory / 1MB)"])
+    for cmd in probes:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace",
+                               stdin=subprocess.DEVNULL)
+            lines.append((r.stdout or r.stderr).strip()[:3000])
+        except (OSError, subprocess.SubprocessError) as e:
+            lines.append(f"{os.path.basename(cmd[0])}: {type(e).__name__}")
+    return os.linesep.join(lines) + os.linesep
+
+
 class TestWebGlbBlender(TmpDirCase, unittest.TestCase):
-    """Background Blender, CPU, no render; outputs in the test's temp folder (set TMP/TEMP off C:)."""
+    """Background Blender, CPU, no render; outputs in the test's temp folder (set TMP/TEMP off C:).
+
+    LOAD-SENSITIVE (#234): test_heavy_static_scene_fits_the_budget hit the export's 110 s limit twice inside a batch
+    of Blender tests while it takes 16-23 s alone (the export itself: 9-11 s in Blender, decimate 5.5 s, mesh report
+    2.6 s). Measured 2026-12-02: 24 busy CPU threads slow it by 12 % only and memory was free, so plain CPU load is
+    not the cause; the limit stays at 110 s and a timeout now reports the machine's state (machine_snapshot)."""
 
     def setUp(self):
         super().setUp()
@@ -502,6 +530,8 @@ class TestWebGlbBlender(TmpDirCase, unittest.TestCase):
 
     def export(self, src, *extra):
         code, out, err = run_main(wg.main, ["export", str(src), "--blender", BLENDER, "--timeout", "110", *map(str, extra)])
+        if code and "TimeoutExpired" in err:
+            err += machine_snapshot()
         self.assertEqual(code, 0, out + err)
         return out
 

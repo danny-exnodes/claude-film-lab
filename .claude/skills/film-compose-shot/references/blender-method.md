@@ -22,6 +22,12 @@ python tools/blender/blender.py keyframes <shot3d.json> --out <dir> --scene <c�
 python tools/blender/blender.py lookbook --out <dir>                  # một khung mỗi look
 python tools/blender/blender.py mesh-check <mesh.glb> [--concept <concept>.png]   # báo cáo lưới + IoU bóng, không cần Blender
 python tools/blender/blender.py mesh-prep <c>_raw_v<NN>.glb --out <dir> --concept <concept>.png   # phôi → nền điêu khắc (§8)
+python tools/blender/blender.py mesh-clean | mesh-regions | auto-rig ...   # sinh vật "phôi là chính" (§8)
+python tools/blender/blender.py playblast <shot3d.json> --out <dir> [--eevee]             # duyệt chuyển động trong vài phút (mục "Quy trình nhanh")
+python tools/blender/blender.py bench <shot3d.json> --out <dir>                           # một lần mỗi cảnh mới: chọn preset
+python tools/blender/blender.py render <shot3d.json> --out <dir> --preset cycles-fast2    # preset render đóng băng
+python tools/blender/blender.py lod-check | lod-fix | flicker ...                         # LOD theo đường bay, chỉ số chớp
+python tools/blender/blender.py gui <file>.blend | mcp-status | mcp-patch                 # Blender MCP (mục "Blender MCP và script nền")
 ```
 - `--out` phải chưa có hoặc rỗng: không ghi đè. Render lại = thư mục mới `_v<NN>` (§3).
 - `--preview` = 960×540, 12 hình/s, ít sample: dùng cho shot mẫu G2 và thử bố cục.
@@ -154,6 +160,25 @@ python3 tools/compose/grade.py --export-lut review/grade-scene.cube --style ... 
   `check_episode.py style` báo ERROR tương tự.
 - LUT `.cube` chỉ chứa **phần màu** (bão hoà theo dải màu, kéo màu, đường cong tông, tách tông) của một lớp; sương, lớp
   chủ thể, vân giấy, tối viền là phép theo không gian, trình dựng khác không làm được: bản cuối luôn qua `grade.py`.
+- **Grade đã duyệt của tập phải chạy được bằng `grade.py`** (#113). File tham số kiểu "thuỷ mặc v2" của script style
+  frame (`global` + `frames` + `subject` + `masks`, vd. grade v2 đã duyệt của một tập) được `--params` nhận thẳng và tự
+  chuyển sang schema ở bảng dưới; nó là một grade đầy đủ nên khối `grade:` của `--style` không được trộn vào:
+  ```
+  python3 tools/compose/grade.py --check --params <grade v2>.json --params-frame sf02          # kiểm, thoát 0
+  python3 tools/compose/grade.py <render> <OUT> --params <grade v2>.json --params-frame sf02 --subject <asset>
+  python3 tools/compose/grade.py --params <grade v2>.json --params-frame sf02 --convert <tập>/grade.json   # ghi bản đã chuyển
+  ```
+  `--params-frame <tên>` (hoặc `--frame <tên>` không phải số) lấy `frames.<tên>` đè lên `global` và `frames.<tên>.subject`
+  đè lên `subject`; không ghi thì chỉ `global` (lệnh in `note` liệt kê các khung có ghi đè). Ánh xạ: `sat` → `saturation` +
+  `keep_red` (`red_keep` → `gain`, `red_min_sat` → `min_sat`, `amount` 1), `fog` → `mist` (`strength`/`d0`/`d1`/`low_boost`
+  → `amount`/`start`/`falloff`/`low`), `shadow_amt`/`high`/`high_amt`, `amt` của `hue_pull`, `fibre_amt`, `warm`,
+  `fog_keep`/`halo`/`halo_width` → `mist_keep`/`rim`/`rim_width`, `seed` = số trong tên khung + `paper.seed`. Khoá không
+  có chỗ tương ứng bị từ chối (mã 2) kèm đường dẫn khoá. Khối `masks` (cách script đó dựng lại mặt nạ trên khung đã qua
+  Qwen-Edit) **không** được chuyển: đưa mặt nạ bằng `--subject <asset>` (pass `mask` của Blender) hoặc `--mask <png>`; chỉ
+  `feather` của nó thành `subject.layer.edge` (mặt nạ đã làm mềm sẵn thì đặt `edge` 0 trong bản `--convert`).
+  Đo 2026-12-02 trên 7 khung chuẩn đã duyệt của SHK Q1·T3 (1920×1080, ảnh edit + depth + mặt nạ v2 đã lưu): sai khác
+  trung bình so với ảnh grade đã duyệt 0,20–0,45/255 (ngưỡng 2/255). Chỗ khác script gốc: blur hộp thay Gauss, màu qua LUT
+  65 điểm, các `hue_pull` tính từ hue gốc (không dồn lần lượt).
 
 | Khối | Khóa (mặc định = không đổi gì) |
 |---|---|
@@ -172,11 +197,58 @@ python3 tools/compose/grade.py --export-lut review/grade-scene.cube --style ... 
 Chủ thể chưa đủ nổi: tăng `subject.saturation.global`/`tone.contrast` hoặc giảm `layer.mist_keep`; mép cứng hay viền
 trắng: tăng `layer.edge`, giảm `layer.rim`. Duyệt bằng `--preview` trước, rồi grade cả shot.
 
-## 8. Phôi sinh vật từ concept (Hunyuan3D 2.1 → Blender)
+## 8. Phôi sinh vật từ concept: phôi là chính (Hunyuan3D 2.1 → Blender)
 
 Mesh AI từ concept đã duyệt bám hình khối và bóng tốt hơn hẳn model dựng bằng script (thử Q1·T3: IoU bóng 0,85–0,99),
-nhanh (40 s – 3 phút, miễn phí), nhưng **chỉ là phôi điêu khắc**: không kín, không vòng cạnh, phần mảnh vỡ. Chỉ máy chủ
-lab, phiên local; chỉ cho sinh vật đã qua cổng 3a (concept duyệt).
+nhanh (40 s – 3 phút, miễn phí). Chỉ máy chủ lab, phiên local; chỉ cho sinh vật đã qua cổng 3a (concept duyệt).
+
+**Sinh vật: phôi là chính (#97).** Chủ dự án xem phôi thô và thấy nó đẹp, chi tiết, khớp concept hơn model dựng lại:
+voxel remesh 2 cm + opening xoá hết tóc, râu, sừng, lông, rồi script dựng lại các phần đó thì "như robot". Vì vậy với
+sinh vật, phôi hi **giữ 100 % chi tiết** làm tượng; chỉ dọn, gắn nhãn vùng và rig thẳng lên nó – không remesh, không làm
+mờ, không dựng lại bằng script (chỉ thêm mắt, miệng, ngọc, tóc trong bờm khi cần). Chuỗi lệnh của lab:
+
+```
+python tools/blender/blender.py mesh-clean <c>_raw_v<NN>.glb --out <dir>/clean_v01 --concept <concept>.png [--turntable]
+python tools/blender/blender.py mesh-regions <dir>/clean_v01/<c>_clean.glb --out <dir>/regions_v01 [--zones zones.json]
+python tools/blender/blender.py auto-rig <dir>/clean_v01/<c>_clean.blend --regions <dir>/regions_v01/regions.npz \
+    --landmarks rig.json --out <dir>/rig_v01
+python tools/comfy/project_paint.py run <dir>/clean_v01/<c>_clean.glb --work <dir>/paint_v01 --ref <concept>.png \
+    --prompt-file paint.txt --ledger out/<project>/<id>/ledger.csv
+```
+- `mesh-clean` (Blender, CPU, ngoài khoá GPU; chỉ `--turntable` lấy khoá): xoá mảnh vụn theo tỉ lệ (`--min-island`), gộp
+  đỉnh trùng, vá lỗ (`--hole-sides`, `--no-fill`), pháp tuyến ra ngoài; **không remesh, không làm mờ** →
+  `<tên>_clean.glb/.blend`, `clean_report.json` (lưới trước/sau, phần bị bỏ, IoU bóng), `compare.png`.
+- `mesh-regions` (numpy + scipy, không Blender, không GPU): khoảng cách mỗi đỉnh tới lõi thân, vùng mỏng (tóc, bờm, râu,
+  túm đuôi; `--zones` chia theo hộp), cụm → `regions.npz`, `regions_sheet.png`, `landmarks_guess.json` (bản `rig.json` đầu
+  tiên để sửa).
+- `auto-rig` (Blender, CPU, không render, không khoá GPU): sống B-spline, đầu/hàm, chân IK, đuôi, chuỗi lò xo cho cụm tóc,
+  skin thẳng lên lưới đủ chi tiết, bốn action thử + số đo (`slide_mm`, `max_bend_deg`, `edge_stretch_p99/max`) →
+  `<tên>_rig.blend`, `rig_report.json`. Từ chối trước Blender khi có đỉnh không trọng số hay xương dài 0. Chuyển động vẫn
+  phải qua `motion-test` (mục "Chuẩn chuyển động"). `--landmarks-from bones.json` nhận khung xương UniRig
+  (`tools/geo3d/geo3d.py rig auto`; **chưa chạy trên máy lab**, xem bảng dưới).
+- `project_paint.py` (`plan` → `uv` → `clay` → `paint` → `check` → `bake`, mỗi bước chạy riêng được, bước đã có đầu ra thì
+  bỏ qua): clay nhiều góc (mặc định 26) → `comfy.py run qwen-edit` sơn từng góc theo concept (`--ref-mode vl`) → chiếu và
+  bake vào UV 8k, texel không góc nào thấy lấy từ texel gần nhất. Góc có IoU bóng dưới `--min-iou` bị loại khỏi bake.
+  `comfy.py run qwen-edit --lora <file>[:độ mạnh]` (tối đa 3, file phải có trong `comfy.lock.json`) cho LoRA phụ.
+- `mesh-prep --kind creature` (tự nhận khi GLB nằm trong thư mục `characters/`) bỏ voxel remesh và QuadriFlow; đạo cụ,
+  đá, kiến trúc (`--kind prop`) vẫn theo các bước 3–6 dưới đây.
+
+**Phôi nào cho phần nào** (đo trên máy chủ lab; nguồn và điều kiện: `docs/MODELS.md`, `docs/knowledge/benchmarks-v1.md`):
+
+| Việc | Model | Ghi chú |
+|---|---|---|
+| Khối thân đặc, chất "nặn" (thú, rồng, núi karst, đá lớn) | Hunyuan3D 2.1 (`comfy.py run hunyuan3d`) | yếu phần mỏng: cánh xoè mất hoặc dính thành tấm, chân mảnh vỡ, đuôi dải lụa không ra; giấy phép Tencent Community |
+| Phôi bám đúng tư thế và phối cảnh của concept | Pixal3D (`comfy.py run pixal3d`, 2 góc trước + bên khi có) | ≥ 2 seed (màng mỏng lớn có seed ra rỗ); MIT |
+| Phần mỏng và mặt hở: cánh xoè có lớp lông, lá, vải, mái; nhà, kiến trúc, tre | TRELLIS.2 (`comfy.py run trellis2`) | cả con thì trôi dáng (thân thon, đuôi đổi hướng) → dùng cho cánh/chi tiết/màu tham chiếu và kit bối cảnh; MIT |
+| Tách bộ phận trên phôi liền khối | `blender.py mesh-regions` (theo khoảng cách tới lõi) | P3-SAM (`geo3d.py parts segment`) **bị chặn** trên máy lab: spconv không có kernel `sm_120` đã gây 2 BSOD (#102); chỉ `--device cpu` |
+| Khung xương gợi ý | `auto-rig --landmarks rig.json` (điểm mốc tay) | UniRig (`geo3d.py rig auto`): skeleton không cần spconv, **chưa chạy lại** sau khi viết lại wrapper |
+| Ép dáng (cánh xoè) theo khung xương/hộp/điểm | – | Hunyuan3D-Omni (`geo3d.py omni gen`): venv chưa dựng, **chưa chạy** |
+
+Không mở được tượng cánh khép thành cánh xoè bằng biến dạng (đo: 0,6–0,8 m mỗi bên thay vì ~1,7 m, thiếu hình học lông
+bay): cánh xoè cần hình học mới (TRELLIS.2). Gập cánh bằng xương thay shape key: méo texture 25 % → 6,7 %.
+
+Các bước 1–2 dưới đây (ảnh vào, phôi) dùng cho mọi phôi; bước 3–6 là đường **đạo cụ / nền điêu khắc** (`mesh-prep`), không
+dùng cho sinh vật nữa.
 
 1. **Ảnh vào**: concept đã duyệt → Qwen-Image-Edit làm bản **nền trắng, đủ thân, không cắt mép** (giữ thiết kế; soát
    bằng mắt). Ưu tiên tư thế dễ rig: thân duỗi, chân tách khỏi thân, miệng khép. Đổi tư thế thì kiểm lại thiết kế (Qwen
@@ -212,6 +284,146 @@ giấy phép `Tencent Hunyuan 3D 2.1 Community` (`docs/MODELS.md`, `THIRD_PARTY.
 **Giới hạn đã biết:** lưới "súp tam giác" 137k–1M, 18k–56k cạnh non-manifold, 119–473 cạnh hở; vây là tấm dày, tóc/bờm vỡ
 thành ~100 mảnh bay, gạc mất nhánh; tỉ lệ trôi 10–15 % với con nhiều chi; không có vảy nổi. QuadriFlow lỗi thì
 `mesh-prep` tự giảm mặt (decimate) và ghi vào cảnh báo.
+
+## Quy trình nhanh 1 cú máy (#108)
+
+Một cú flycam 42 s (1008 khung 1080p, ~286 nghìn instance) từng mất ~10 giờ từ đường bay tới video (animatic Cycles ~2 h,
+A/B ~1,5 h, render cuối ~4,3 h). Quy trình đóng băng, mục tiêu ≤ 2 giờ mỗi cú: **đường bay → playblast → (bench một lần
+mỗi cảnh) → preset → mã hoá theo đoạn → publish**. Không render animatic Cycles, không A/B theo shot.
+
+```
+python tools/blender/blender.py playblast --scene <cảnh>.blend#Camera --out <dir>/playblast_v01 [--eevee] [--review <build>]
+python tools/blender/blender.py bench --scene <cảnh>.blend#Camera --out <dir>/bench_v01
+python tools/storage.py preflight --out <dir>/render_v01 --frames 1008 --preset cycles-fast2
+python tools/blender/blender.py render --scene <cảnh>.blend#Camera --out <dir>/render_v01 --preset cycles-fast2 [--segment 240 --delete-frames]
+python tools/jobs/jobs.py plan <job> --scene <cảnh>.blend --every 30 -- --preset cycles-fast2      # cú dài: theo đoạn, dừng/chạy tiếp được
+python tools/jobs/jobs.py run <job> --encode
+```
+1. **Playblast** (Workbench 960×540; `--eevee` có ánh sáng và sương): vài phút, có `beauty.mp4`; hoặc mở cảnh trong GUI
+   qua Blender MCP. Đo: Workbench toàn tuyến 2 814 khung 4,7 phút (~0,1 s/khung); bench-v2 M 0,29 s/khung.
+2. **Bench một lần cho mỗi cảnh mới** (`bench`: 24 khung rải đều + 4 khung liền nhau, so với `final`): s/khung, SSIM,
+   chỉ số chớp, cổng chủ thể (`--subject`), VRAM → `bench.json` + `sheet.png`, chọn preset nhanh nhất đạt ngưỡng (SSIM ≥
+   0,85, chớp ≤ 1,35×; chủ thể 0,80 / 1,50×). Trước khi đo: ComfyUI rảnh không được giữ VRAM (`comfy.py free`).
+3. **Preset đóng băng** (`tools/blender/render_presets.json`; `--preset`):
+
+   | Preset | Thiết lập | bench-v2 M / L (s/khung, 2026-12-01) | Dùng |
+   |---|---|---|---|
+   | `final` | như file/spec (tham chiếu) | 6,98 / 8,12 | khung chuẩn, still |
+   | `cycles-fast` (F4) | Cycles 1280×720, 8 spp, adaptive 0,06, bounces ngắn, sương `cheap`, motion blur, phóng Lanczos + unsharp | 2,14 / 3,12 (trượt cổng chớp trên bench-v2) | giữ nguyên để so; flycam 1008 khung 2026-11-30: **43 phút** (2,56 s/khung) so với ~4 h 15 |
+   | **`cycles-fast2`** | `cycles-fast` + light tree bật, 16 spp, OIDN trên GPU | **1,08 / 2,17**, đạt mọi cổng | **mặc định cho cú dài** (1008 khung cỡ L ≈ 36 phút) |
+   | `eevee-fast` | EEVEE 1080p TAA 8 | 0,40 / 0,90; SSIM chủ thể 0,57 (lông gần đen) | chỉ cảnh không có chủ thể lông; mép nước xem ghi chú dưới |
+   | `playblast-wb`, `playblast-eevee` | xem chuyển động | 0,50 / – ; 0,36 / – | không phải bản cuối |
+   | `cycles-fast-cmist` | `cycles-fast` + sương compositor | 1,91 / – (trượt) | chỉ khi `--bench <bench.json>` cho thấy nó đạt |
+
+   Sàn cố định: đồng bộ depsgraph ~286 nghìn instance 1,1 s/khung (không blur) – 1,7 s (có blur) ở mọi engine và độ phân
+   giải → 15 phút cho cú cỡ đó không đạt được. `render.json` ghi `profile`, `profile_sha256` (cùng hash = cùng thiết lập).
+4. **Chỗ trống và mã hoá theo đoạn**: PNG 1080p của Blender ~8,3 MB/khung (1008 khung ≈ 8,4 GB). `blender.py` chạy
+   `tools/storage.py preflight` trước khi lấy khoá GPU (thiếu chỗ → mã 2, chưa render); `--segment N` mã hoá mỗi N khung
+   trong lúc render, ghép và **giải mã lại đếm đủ khung** ở cuối; `--delete-frames` chỉ xoá PNG của đoạn đã giải mã đủ.
+   Cú nhiều phút: `tools/jobs/jobs.py` (`plan`, `run`, `redo`, `check`, `encode`, `concat`; file `STOP`, `journal.jsonl`).
+   Phóng 720p → 1080p và `--segment` cần ffmpeg của Windows (`docs/setup-local-windows.md` §5).
+5. **EEVEE** (`eevee-fast`): motion blur bằng vòng `frame_set` + render từng khung (+0,33 s/khung; `--anim` có blur mất
+   6–13 s/khung). Phản xạ màn hình không thấy rừng sau hàng cây đầu → tia trượt ra trời chân trời sáng → dải đốm trắng ở
+   mép nước bờ xa: làm tối dải chân trời của world chỉ cho tia không phải camera (Light Path), alpha nhị phân (Greater
+   Than 0,5) cho lá/cỏ, nước đục có màu theo độ sâu; planar probe làm tệ hơn. Rừng sáng hơn Cycles.
+6. Chưa đo (không dùng khi chưa thử): render 12 fps + nội suy RIFE; nội suy CPU `minterpolate` đo được SSIM 0,907 trên
+   đoạn rung dưới tán.
+
+Số đo và điều kiện đầy đủ: `docs/knowledge/bench-v2.md` (mốc trên cảnh chuẩn) và `docs/knowledge/benchmarks-v1.md`.
+
+### Scatter: LOD theo cả đường bay, mã ngẫu nhiên ổn định (#109)
+
+Phim offline: instance **tĩnh trong một cú máy**. Đổi LOD theo khoảng cách máy quay ở từng khung (kiểu game) làm thứ tự
+instance xê dịch → `Object Info › Random` của mỗi instance đổi → lá chớp màu (đo: 16–22 lượt đổi LOD mỗi khung, ~86–98
+nghìn instance đổi màu), Cycles báo `Topology differs`, mất motion blur, Persistent Data dựng lại.
+
+- LOD chọn **một lần** theo khoảng cách tới cả đường bay (lưới `film_lodpath` từ mọi vị trí máy quay, Geometry Proximity):
+  `--lod-mode path`. Mặc định `auto` khi có `--preset` (`path` khi máy quay chuyển động), `off` khi render không preset;
+  `--camera-path <path>.json` cho cảnh `--scene` không có spec.
+- Mọi biến thể ngẫu nhiên (màu `tint_rand`, cỡ, hue) là **thuộc tính lưu sẵn** từ hash ổn định, shader đọc bằng node
+  Attribute kiểu Instancer. **Cấm `Object Info › Random` trên instance có LOD.**
+- Kiểm và sửa: `blender.py check --scene <cảnh>.blend [--strict]` (cảnh báo host LOD theo khung, shader đọc Object Info
+  Random), `blender.py lod-check --scene <cảnh>.blend --frames 59,60,61,62` (lượt đổi LOD và đổi mã ngẫu nhiên giữa các
+  khung liền nhau, không render), `blender.py lod-fix <cảnh>.blend --out <cảnh>_lod.blend` (LOD đường bay + `tint_rand` +
+  Attribute Instancer, file gốc không đổi), `blender.py flicker <thư mục PNG|mp4>` (chỉ số chớp, CPU).
+- Đo A/B 24 khung 1080p, 286 076 instance (2026-11-29): LOD theo máy quay 18,1–19,9 s/khung, 16,3 lượt đổi mỗi khung; LOD
+  đóng băng 11,4–14,2 s/khung, 0 lượt đổi, hết cảnh báo topology.
+- Không gộp cỏ/bụi thành lưới theo ô (129 667 instance → 83,5 triệu tam giác: hết VRAM trong EEVEE, 3/8 khung đen); giữ
+  instance.
+
+### Sương thể tích: công thức rẻ (#110)
+
+Hộp sương lớn (90 km × 600 m, Principled Volume + noise) chiếm ~68 % thời gian khung Cycles (12,9 → 4,1 s khi bỏ);
+`volume_step_rate` một mình không đổi gì. Đo trên cùng khung, Cycles 1080p 28 spp, RTX 5070 Ti (2026-11-30):
+
+| Biến thể | s/khung | SSIM so với gốc |
+|---|---|---|
+| gốc (90 km, noise, MIS) | 12,9 | 1 |
+| khối 90 → 20 km | 11,6 | 0,994 |
+| **`cheap`**: lấy mẫu DISTANCE + khối 20 km + bỏ noise + step 4 / 128 bước | **8,3** | **0,986** |
+| DISTANCE + bỏ noise + step 2 / 256 | 8,5 | 0,987 |
+| mật độ hằng (không marching) | 5,8 | 0,938 |
+| DISTANCE mà còn noise (bỏ MIS) | 232 | – (**tránh**) |
+| không sương | 4,1 | – |
+
+- `--mist cheap|final|keep|compositor|hide` của `render` (mặc định: của preset, không thì `keep`); `shot3d.json`:
+  `world.mist_volume`. `cheap` bó hộp sương theo vùng máy quay thấy dọc đường bay, không phủ cả bản đồ; `final` = MIS +
+  noise, step 1 / 1024. Mã (`tools/blender/mist.py`) từ chối DISTANCE kèm noise.
+- Sương compositor (pass Mist) rẻ nhất nhưng đổi hình: chỉ sau khi `bench` so SSIM. Trên bench-v2 M `cycles-fast-cmist`
+  trượt (độ sâu mặc định 8 km làm sương gần như mất trên cảnh 2 km).
+- EEVEE: sương froxel giới hạn 3 km cho hình gần giống, gần như không tốn.
+- Viewport xám khi hộp sương bao kín góc nhìn: `blender.py gui … --hide-mist` (ẩn trong viewport, render giữ sương).
+
+## Blender MCP và script nền (#112)
+
+| Việc | Công cụ |
+|---|---|
+| Soi cảnh, chỉnh look/vật liệu/ánh sáng, đặt và thử máy quay, soi lỗi, chụp viewport, khởi động một việc | **Blender MCP** trong GUI (`mcp__blender__*` của phiên chính, hoặc `python tools/blender/mcp_call.py <tool>` giữa phiên và trong subagent). Đo: ~2 s mỗi lệnh nhỏ, still Workbench ~1,3 s, EEVEE 960×540 1–5 s |
+| Render dài, turntable, khung khoá, bench, mọi thứ ra file của tập | **Script nền**: `blender.py …` (tự lấy khoá GPU, kiểm chỗ trống, ledger, không ghi đè). Một lệnh MCP chờ tối đa 300 s và không qua khoá GPU → không render sản phẩm qua MCP |
+
+- Mở GUI có MCP: `python tools/blender/blender.py gui <file>.blend [--frame N] [--camera-view] [--hide-mist]` (Blender
+  `--online-mode`, chờ cổng 9876). Trạng thái: `blender.py mcp-status`; bản vá stdin Windows: `blender.py mcp-patch`.
+- Kết quả của `execute_blender_code` trả qua biến `result` (dict); `print` không về.
+- Không factory-reset, không đóng GUI của chủ lab; model/rig mới được **append vào một scene mới** trong GUI để chủ lab
+  xem. Cổng 9876 là GUI của chủ lab; phiên MCP nền riêng cho từng agent (`--port` khác) chưa có trong lõi (script tạm
+  của dự án), xem `docs/BACKLOG.md`.
+- Sự cố: `docs/RUNBOOK.md` mục "Blender MCP".
+
+## Sa bàn: địa hình trần, kit, scatter theo luật, hành lang chi tiết (#101)
+
+Hướng của chủ dự án (2026-11-27): không dựng sa bàn 3D từ một ảnh phức tạp có sẵn cây. Dựng **địa hình trần** trước (độ
+mấp mô, lòng sông; DEM thật qua `tools/georef.py` – mục dưới – hoặc ảnh clay/heightmap qua `tools/env/env.py saban`), rồi
+bồi chi tiết bằng model chuyên cho từng loại vật:
+
+| Vật | Nguồn |
+|---|---|
+| Núi karst, đá lớn | Hunyuan3D 2.1 (phôi đặc) |
+| Nhà, kiến trúc, tre, vật có phần mỏng | TRELLIS.2 (`comfy.py run trellis2`, GLB có PBR) |
+| Cây | Modular Tree 5.6 (extension Blender đã cài trên máy chủ lab, GPL-3; preset mặc định ra lưới rất nặng), cây CC0 |
+| Đá nhỏ | scan CC0 (`tools/assets.py`) |
+| Ruộng, đất | PBR CC0 |
+| Nước | shader (lòng sông + hấp thụ theo độ sâu) |
+
+```
+python tools/env/env.py plate-check <ảnh>.png                                  # ảnh cho hình học phải rõ, sáng, không thời tiết
+python tools/env/env.py saban <ảnh clay|heightmap>.png --out <dir> [--kind moge|heightmap] [--size-m 3000] [--regions <bản đồ vùng>.png]
+python tools/env/env.py kit add <kit> --id <id> --kind <loại> --lod0 <x>.glb --height-m <H> --source <nguồn> --licence "<giấy phép>"
+python tools/env/env.py kit lod <kit> --id <id>
+python tools/env/env.py kit check <kit>
+python tools/env/env.py kit index <kit>                                        # kit.json + KIT-INDEX.md
+python tools/env/env.py scatter --terrain <dir>/terrain.npz --kit <kit>/kit.json --rules rules.json --out <dir>/S_v01.npz --flight flight.json
+python tools/env/env.py corridor --flight flight.json --terrain <dir>/terrain.npz --scatter <dir>/S_v01.npz --out <dir>/corridor.json
+python tools/blender/blender.py scatter <dir>/S_v01.npz --kit <kit>/kit.json --terrain <dir>/terrain.npz --out <dir>/saban_v01.blend [--water]
+python tools/env/env.py demo --out <dir> [--blend]                             # sa bàn mẫu không GPU, không tải: 3 loại asset, luật, đường bay, corridor PASS
+```
+- **Kit** (`out/<project>/assets/kit/`): mỗi asset có LOD0 + LOD1 (`kit lod` tạo khi thiếu), tỉ lệ mét, nguồn, giấy phép;
+  nhà mà máy quay bay xuyên qua phải có nội thất (`--interior`).
+- **Scatter theo luật** (độ dốc, độ cao, vùng của bản đồ vùng, bố cục làng/đường): với `--flight`, LOD của mỗi instance
+  chọn một lần theo khoảng cách tới đường bay (`--near`, `--mid`, `--far`) – cùng luật với mục LOD ở trên.
+- **Hành lang chi tiết** (`corridor`): trong `--near` mét quanh đường bay không có instance LOD nhẹ, lỗ lưới hay địa hình
+  không tin được; máy quay cao hơn mặt đất ít nhất `--clear`; báo cáo theo từng giây, thoát 1 khi FAIL.
+- Chưa có: sa bàn thật của một tập dựng bằng chuỗi này trên GPU (mới có `demo` tổng hợp), bộ sinh nhà có nội thất,
+  đánh giá HunyuanWorld 1.0 (`docs/BACKLOG.md`).
 
 ## Bối cảnh từ style frame
 

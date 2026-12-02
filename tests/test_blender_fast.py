@@ -2,7 +2,7 @@
 --preset with verified / segmented / upscaled encode and the free-disk check, render --scene (blendscene.py),
 playblast, bench (SSIM, flicker, pick rule), flicker. A fake Blender and a fake ffmpeg (tests/fastfakes.py): nothing
 renders. Blender-gated part: every preset applies to a factory scene with nothing skipped (background, no render)."""
-import collections, json, os, re, subprocess, sys, tempfile, textwrap, unittest
+import collections, json, math, os, re, subprocess, sys, tempfile, textwrap, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -160,6 +160,35 @@ class TestPresets(unittest.TestCase):
         self.assertTrue(rp.needs_upscale(p, (1920, 1080), (1280, 720)))
         self.assertFalse(rp.needs_upscale(p, (1280, 720), (1280, 720)))
         self.assertFalse(rp.needs_upscale(rp.get("eevee-fast"), (1920, 1080), (1280, 720)))
+
+
+class TestCompositorMistFit(unittest.TestCase):
+    """#183: compositor mist that replaces a volume follows that volume, not a fixed 8 km."""
+    mist = helpers.load("blender/mist.py", "film_mist_t")
+
+    def test_thin_volume_in_a_small_box_is_linear_to_the_box(self):
+        # bench-v2: density 0.0007 x exp(-7/140) x noise 0.5 = 3.3e-4 /m, box corner 2.3 km away
+        fit = self.mist.fit_compositor(0.000329, 2317.1)
+        self.assertEqual((fit["start"], fit["depth"], fit["falloff"]), (0.0, 2317.1, "LINEAR"))
+        self.assertAlmostEqual(fit["strength"], 1 - math.exp(-0.000329 * 2317.1), places=3)
+        # what the old default did at 2 km: (2000 / 8000)^2 x 0.6 = 4 % mist, the volume hides 48 %
+        d = self.mist.COMP_DEFAULT
+        self.assertLess(((2000 - d["start"]) / d["depth"]) ** 2 * d["strength"], 0.04)
+        self.assertAlmostEqual(2000 / fit["depth"] * fit["strength"], 1 - math.exp(-0.000329 * 2000), delta=0.05)
+
+    def test_dense_volume_saturates_at_two_mean_free_paths(self):
+        fit = self.mist.fit_compositor(0.002, 20000.0)
+        self.assertEqual((fit["depth"], fit["falloff"]), (1000.0, "INVERSE_QUADRATIC"))
+        self.assertAlmostEqual(fit["strength"], 1 - math.exp(-2), places=3)
+        for dist in (100.0, 300.0, 600.0, 1000.0):          # 2x - x^2 follows 1 - exp(-sigma d) within 6 %
+            x = dist / fit["depth"]
+            self.assertAlmostEqual((2 * x - x * x) * fit["strength"], 1 - math.exp(-0.002 * dist), delta=0.06)
+        self.assertEqual(self.mist.fit_compositor(0.002, None)["depth"], 1000.0)
+
+    def test_no_density_is_refused(self):
+        for bad in (0, -1.0, None):
+            with self.assertRaises(self.mist.MistError):
+                self.mist.fit_compositor(bad, 1000.0)
 
 
 class TestDefaultsWithoutBlender(unittest.TestCase):
@@ -911,6 +940,61 @@ class TestPresetsInBlender(unittest.TestCase):
             view, px = got["bright"]
             self.assertEqual(view["exposure"], 0.0, view)
             self.assertGreater(px, 110)
+
+    def test_compositor_mist_reads_the_volume_it_replaces(self):
+        # #183 in a real Blender (CPU, nothing rendered): the density chain of build_volume() is read back, the Mist
+        # pass gets the fitted depth / falloff, the volume is hidden; a volume with an unknown graph keeps 8 km
+        script = textwrap.dedent(f"""
+            import importlib.util, json
+            import bpy
+            sp = importlib.util.spec_from_file_location("mist", {str(BL / 'mist.py')!r})
+            mist = importlib.util.module_from_spec(sp); sp.loader.exec_module(mist)
+            sc = bpy.context.scene
+            cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam)
+            cam.location = (0, 0, 7); sc.camera = cam
+            bpy.context.view_layer.update()
+            out = {{}}
+            for recipe in ("final", "cheap"):
+                ob = mist.build_volume(sc, dict(mist.DEFAULTS, recipe=recipe, density=0.0007, height=140.0),
+                                       ([-1300.0, -200.0, -20.0], [1300.0, 1900.0, 520.0]))
+                bpy.context.view_layer.update()
+                out[recipe] = mist.volume_optics(sc, [ob])
+                if recipe == "final":
+                    r = mist.apply(sc, "compositor", say=lambda m: None)
+                    ms = sc.world.mist_settings if sc.world else None
+                    out["apply"] = {{"r": r, "hidden": ob.hide_render, "pass": sc.view_layers[0].use_pass_mist,
+                                    "world": [ms.start, ms.depth, ms.falloff] if ms else None}}
+                bpy.data.objects.remove(ob)
+            ob = mist.build_volume(sc, dict(mist.DEFAULTS, recipe="cheap"), ([-10, -10, 0], [10, 10, 10]))
+            nt = ob.data.materials[0].node_tree
+            pv = next(n for n in nt.nodes if n.bl_idname == "ShaderNodeVolumePrincipled")
+            ramp = nt.nodes.new("ShaderNodeValToRGB")
+            nt.links.new(pv.inputs["Density"].links[0].from_socket, ramp.inputs[0])
+            nt.links.new(ramp.outputs[0], pv.inputs["Density"])
+            out["unknown"] = mist.volume_optics(sc, [ob])
+            out["unknown_apply"] = mist.apply(sc, "compositor", say=lambda m: None)
+            print("RESULT " + json.dumps(out))
+            """)
+        r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr", script],
+                           capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+        res = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("RESULT "))[7:])
+        f, c = res["final"], res["cheap"]
+        for d, noise in ((f, True), (c, False)):
+            self.assertAlmostEqual(d["density"], 0.0007, places=8)       # (float32 socket)
+            self.assertEqual((d["height"], d["noise"]), (140.0, noise))
+        self.assertAlmostEqual(f["sigma"], 0.0007 * math.exp(-7 / 140) * 0.5, places=7)
+        self.assertAlmostEqual(c["sigma"], 2 * f["sigma"], places=7)
+        self.assertAlmostEqual(f["reach"], math.hypot(1300, 1900), delta=0.2)
+        a = res["apply"]
+        self.assertEqual((a["r"]["depth_source"], a["r"]["falloff"], a["r"]["hidden"]), ("volume", "LINEAR", ["film_mist"]))
+        self.assertTrue(a["hidden"] and a["pass"])
+        if a["world"]:
+            self.assertEqual(a["world"][2], "LINEAR")
+            self.assertAlmostEqual(a["world"][1], a["r"]["depth"], delta=0.5)
+        self.assertLess(a["r"]["depth"], 2400)
+        self.assertIsNone(res["unknown"])
+        self.assertEqual((res["unknown_apply"]["depth_source"], res["unknown_apply"]["depth"]), ("default", 8000.0))
 
     def test_lod_default_profile_and_scene_mode_preset(self):
         # #155: no preset -> LOD off (the file's look is kept); with a preset -> auto. scene_mode applies --preset

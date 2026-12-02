@@ -8,9 +8,15 @@ DISTANCE together with noise is refused: without MIS a noisy volume took 232 s/f
 Recipes: `cheap` (default for fast presets) and `final` (MIS, noise, step 1 / 1024). Compositor mist (Mist pass mixed
 over the image) is the cheapest option but changes the look: only after `blender.py bench` compared its SSIM.
 
+Compositor mist that replaces a volume takes its depth, strength and falloff from that volume (#183): density at
+the camera's height (x 0.5 with a noise texture) -> extinction sigma, fit_compositor(sigma, reach of the box). The
+old fixed depth of 8 km / strength 0.6 nearly erased the mist of a 2 km scene; it stays the fallback for a volume
+whose density cannot be read.
+
 Pure part (stdlib): RECIPES, check_recipe(), frustum_box(), path_box(), box_volume(), spec_mist() (the
-shot3d.json value world.mist_volume is validated by spec.py).
-bpy part: build_volume(), find_mist(), describe(), cheapen(), hide(), viewport_bounds(), compositor_mist(), apply().
+shot3d.json value world.mist_volume is validated by spec.py), fit_compositor().
+bpy part: build_volume(), find_mist(), describe(), cheapen(), hide(), viewport_bounds(), volume_optics(),
+compositor_mist(), apply().
 """
 import math
 
@@ -133,6 +139,26 @@ def intersect(a, b):
     if hi[0] <= lo[0] or hi[1] <= lo[1]:
         return None
     return lo, hi
+
+
+COMP_DEFAULT = {"start": 50.0, "depth": 8000.0, "strength": 0.6, "falloff": "QUADRATIC"}
+NOISE_MEAN = 0.5            # mean of a Noise Texture's Fac that multiplies the density (recipe final)
+
+
+def fit_compositor(sigma, reach):
+    """Mist pass settings that follow a homogeneous volume of extinction `sigma` (1/m) seen out to `reach` metres
+    (where the volume box ends; None = no limit): the Mist pass saturates at `depth`, the mix at `strength`
+    = 1 - exp(-sigma * depth), what the volume hides at that distance. depth = 2 / sigma (INVERSE_QUADRATIC,
+    2x - x^2, has the slope of 1 - exp(-2x) at the camera) or the reach when the volume ends earlier; a thin volume
+    (sigma * depth < 1.5) is nearly linear in distance: LINEAR. -> {"start", "depth", "strength", "falloff"}."""
+    if not sigma or sigma <= 0:
+        raise MistError("mist: the volume's density must be > 0 to derive the compositor mist")
+    depth = 2.0 / sigma
+    if reach and reach > 0:
+        depth = min(depth, float(reach))
+    tau = sigma * depth
+    return {"start": 0.0, "depth": round(depth, 1), "strength": round(1.0 - math.exp(-tau), 4),
+            "falloff": "INVERSE_QUADRATIC" if tau >= 1.5 else "LINEAR"}
 
 
 def hex_rgb(h):
@@ -352,7 +378,72 @@ def socket(sockets, identifier, index):
     return sockets[index]
 
 
-def compositor_mist(scene, color="#c8d2dc", start=50.0, depth=8000.0, strength=0.6, hide_volumes=True):
+def _density(nt):
+    """(density, height or None, noise?) of a volume material: the constant on the Principled Volume's Density, or
+    build_volume()'s chain density x exp(z / -height) [x noise]. None when the graph is something else."""
+    pv = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeVolumePrincipled"), None)
+    if pv is None:
+        return None
+    sock = pv.inputs["Density"]
+    if not sock.is_linked:
+        return float(sock.default_value), None, False
+    density = height = None
+    noise = False
+    todo, seen = [sock.links[0].from_node], set()
+    while todo:
+        n = todo.pop()
+        if n.name in seen:
+            continue
+        seen.add(n.name)
+        if n.bl_idname == "ShaderNodeTexNoise":
+            noise = True
+            continue
+        if n.bl_idname != "ShaderNodeMath":
+            if n.bl_idname in ("ShaderNodeSeparateXYZ", "ShaderNodeNewGeometry", "ShaderNodeValue"):
+                continue
+            return None
+        free = [i for i in n.inputs[:2] if not i.is_linked]
+        if n.operation == "MULTIPLY" and len(free) == 1:
+            density = float(free[0].default_value) * (density if density is not None else 1.0)
+        elif n.operation == "DIVIDE" and len(free) == 1 and free[0] == n.inputs[1]:
+            height = -float(free[0].default_value)
+        elif n.operation not in ("MULTIPLY", "EXPONENT"):
+            return None
+        todo += [l.from_node for i in n.inputs[:2] for l in i.links]
+    if density is None:
+        return None
+    return density, (height if height and height > 0 else None), noise
+
+
+def volume_optics(scene, objs):
+    """What the mist volumes do to a ray from the camera (#183): extinction at the camera's height and how far the
+    box reaches. -> {"object", "density", "height", "noise", "camera_z", "sigma", "reach"} of the densest readable
+    volume, or None (no volume, no camera, an unknown node graph)."""
+    cam = scene.camera
+    best = None
+    for ob in objs:
+        for m in _mats(ob):
+            got = _density(m.node_tree)
+            if not got or got[0] <= 0:
+                continue
+            density, height, noise = got
+            lo, hi = world_box(ob)
+            cz = cam.matrix_world.translation[2] if cam else lo[2]
+            cz = min(max(cz, lo[2]), hi[2])
+            sigma = density * (math.exp(-cz / height) if height else 1.0) * (NOISE_MEAN if noise else 1.0)
+            reach = None
+            if cam:
+                cx, cy = cam.matrix_world.translation[0], cam.matrix_world.translation[1]
+                reach = max(math.hypot(x - cx, y - cy) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]))
+            d = {"object": ob.name, "density": density, "height": height, "noise": noise, "camera_z": round(cz, 2),
+                 "sigma": sigma, "reach": round(reach, 1) if reach else None}
+            if best is None or sigma > best["sigma"]:
+                best = d
+    return best
+
+
+def compositor_mist(scene, color="#c8d2dc", start=50.0, depth=8000.0, strength=0.6, hide_volumes=True,
+                    falloff="QUADRATIC"):
     """Mist pass mixed over the image after Render Layers (creates the compositor group when the scene has none);
     the volume mist is hidden. -> {"start", "depth", "strength", "hidden": [...]}."""
     bpy = _bpy()
@@ -360,7 +451,7 @@ def compositor_mist(scene, color="#c8d2dc", start=50.0, depth=8000.0, strength=0
     vl.use_pass_mist = True
     if scene.world:
         ms = scene.world.mist_settings
-        ms.start, ms.depth, ms.falloff = float(start), float(depth), "QUADRATIC"
+        ms.start, ms.depth, ms.falloff = float(start), float(depth), falloff
     scene.render.use_compositing = True
     ng = getattr(scene, "compositing_node_group", None)
     if ng is None:
@@ -383,7 +474,7 @@ def compositor_mist(scene, color="#c8d2dc", start=50.0, depth=8000.0, strength=0
     socket(mix.inputs, "B_Color", 7).default_value = (*hex_rgb(color), 1.0)
     ng.links.new(socket(mix.outputs, "Result_Color", 2), go.inputs[0])
     hidden = hide(find_mist(scene))["hidden"] if hide_volumes else []
-    return {"start": start, "depth": depth, "strength": strength, "hidden": hidden}
+    return {"start": start, "depth": depth, "strength": strength, "falloff": falloff, "hidden": hidden}
 
 
 def apply(scene, mode, box=None, color="#c8d2dc", far=None, say=print):
@@ -402,7 +493,20 @@ def apply(scene, mode, box=None, color="#c8d2dc", far=None, say=print):
             mats = _mats(ob)
             _recipe_on(scene, mats, RECIPES["final"])
     elif mode == "compositor":
-        r = compositor_mist(scene, color=color, depth=float(far or 8000.0))
+        optics = None if far else volume_optics(scene, objs)
+        if optics:                          # #183: follow the volume that is being replaced
+            fit = fit_compositor(optics["sigma"], optics["reach"])
+            r = compositor_mist(scene, color=color, **fit)
+            r.update(depth_source="volume", volume={k: (round(v, 8) if isinstance(v, float) else v)
+                                                    for k, v in optics.items()})
+            say(f"mist compositor: from {optics['object']} (extinction {optics['sigma']:.3g}/m at the camera, box to "
+                f"{optics['reach']} m): depth {fit['depth']:g} m, strength {fit['strength']:g}, {fit['falloff']}")
+        else:
+            r = compositor_mist(scene, color=color, depth=float(far or COMP_DEFAULT["depth"]))
+            r["depth_source"] = "far" if far else "default"
+            if objs and not far:
+                say(f"mist compositor: density of {', '.join(o.name for o in objs)} not readable: default depth "
+                    f"{COMP_DEFAULT['depth']:g} m (compare with the volume before using it)")
     else:
         raise MistError(f"--mist {mode!r} is not one of {', '.join(MODES)}")
     r["mode"] = mode

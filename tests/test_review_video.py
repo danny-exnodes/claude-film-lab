@@ -468,6 +468,64 @@ class TestPublishCli(TmpDirCase, unittest.TestCase):
                          ("s21", 3, "seedance", "huy", 1280, {"seed": 42, "workflow": "i2v"}))
         self.assertEqual(fake.types().count("done"), 1, "--open leaves the video build open")
 
+    def test_publish_video_link_is_a_hard_link(self):
+        """#106: --link puts a hard link in the media folder (a 2.8 GB final is not copied); without it a copy."""
+        fake = FakeIngest()
+        self.addCleanup(fake.stop)
+        media = self.tmp / "media"
+        a, b = self.tmp / "final_v01.mp4", self.tmp / "final_v02.mp4"
+        a.write_bytes(synth_mp4(1280, 720))
+        b.write_bytes(synth_mp4(1280, 720, frames=72))
+        env = {"FILM_REVIEW_URL": fake.url, "FILM_REVIEW_MEDIA": str(media), "FILM_FFMPEG": "off"}
+        with mock.patch.dict(os.environ, env):
+            code, out, err = run_main(review.main, ["publish-video", str(a), "--build", "fin", "--label", "v1", "--link"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("hard link: no extra space", out)
+            code, out, err = run_main(review.main, ["publish-video", str(b), "--build", "fin", "--label", "v2"])
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("hard link", out)
+            with mock.patch.object(client.os, "link", side_effect=OSError("EXDEV")):     # another drive: copied
+                c = self.tmp / "final_v03.mp4"
+                c.write_bytes(synth_mp4(1280, 720, frames=96))
+                code, out, err = run_main(review.main, ["publish-video", str(c), "--build", "fin", "--label", "v3",
+                                                        "--link"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("copied: a hard link needs the same drive", out)
+        self.assertTrue(os.path.samefile(a, media / "fin" / "final_v01.mp4"))
+        self.assertEqual(os.stat(a).st_nlink, 2)
+        self.assertFalse(os.path.samefile(b, media / "fin" / "final_v02.mp4"))
+        self.assertEqual((media / "fin" / "final_v03.mp4").read_bytes(), c.read_bytes())
+        self.assertEqual([v["video"] for v in fake.of("video")],
+                         ["fin/final_v01.mp4", "fin/final_v02.mp4", "fin/final_v03.mp4"])
+
+    def test_url_file_prints_a_download_link(self):
+        """#106: review.py url --file <media path> -> <public url>/media/<path>?dl=1 (quoted), local without tunnel."""
+        media = self.tmp / "media"
+        (media / "sa-ban").mkdir(parents=True)
+        (media / "sa-ban" / "sa ban_v01.mp4").write_bytes(b"x")
+        (media / "_tags.json").write_text("{}")
+        (self.tmp / "secret.txt").write_text("s")
+        pub = ("https://lab.example.test", "ngrok")
+        with mock.patch.dict(os.environ, {"FILM_REVIEW_MEDIA": str(media)}):
+            with mock.patch.object(review, "current_url", lambda: pub):
+                code, out, err = run_main(review.main, ["url", "--file", "sa-ban/sa ban_v01.mp4"])
+                self.assertEqual((code, out.strip()), (0, "https://lab.example.test/media/sa-ban/sa%20ban_v01.mp4?dl=1"), err)
+                code, out, _ = run_main(review.main, ["url", "--file", str(media / "sa-ban" / "sa ban_v01.mp4"),
+                                                      "--file", "sa-ban\\sa ban_v01.mp4", "--inline"])
+                self.assertEqual((code, out.split()), (0, ["https://lab.example.test/media/sa-ban/sa%20ban_v01.mp4"] * 2))
+                for bad in ("sa-ban/../../secret.txt", str(self.tmp / "secret.txt"), "_tags.json", "sa-ban",
+                            "sa-ban/missing.mp4", ""):
+                    code, out, _ = run_main(review.main, ["url", "--file", bad])
+                    self.assertEqual((code, out), (2, ""), bad)
+                code, out, _ = run_main(review.main, ["url"])
+                self.assertEqual((code, out.strip()), (0, pub[0]), "url without --file is unchanged")
+            with mock.patch.object(review, "current_url", lambda: (None, None)):
+                code, out, err = run_main(review.main, ["url", "--file", "sa-ban/sa ban_v01.mp4"])
+                self.assertEqual((code, out.strip()), (1, "http://127.0.0.1:8790/media/sa-ban/sa%20ban_v01.mp4?dl=1"))
+                self.assertIn("no public tunnel", err)
+                code, out, err = run_main(review.main, ["url", "--file", "sa-ban/sa ban_v01.mp4", "--local"])
+                self.assertEqual((code, err), (0, ""))
+
     def test_image_size(self):
         p = self.tmp / "a.jpg"
         p.write_bytes(b"\xff\xd8\xff\xe0" + struct.pack(">H", 16) + b"JFIF\0" + b"\0" * 9 +

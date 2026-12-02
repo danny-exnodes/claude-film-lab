@@ -15,8 +15,10 @@
   python tools/comfy/comfy.py models [--set S] [--verify] [--lock L]
                      each model file of the lock: present / size ok / (--verify) sha256 ok when the lock pins one
   python tools/comfy/comfy.py models --inventory [--suggest-clean]
-                     read-only: every model file in ComfyUI's model folders (size, family, which lab workflow uses it),
-                     free space of each drive; --suggest-clean lists candidates to delete by hand (never deletes)
+                     read-only: every model file in ComfyUI's model folders (size, family, registry status, which lab
+                     workflow uses it), the lab tools, the weights of tools/geo3d/geo3d.lock.json (#143), the model
+                     registry (#226: status, decision, commercial, verified of every set, tool and candidate), free
+                     space of each drive; --suggest-clean lists candidates to delete by hand (never deletes)
   python tools/comfy/comfy.py models --fetch SET [--yes]
                      download a lock set from Hugging Face: without --yes only the plan (files, sizes, total, free
                      space); --yes (main session, after the owner said yes) downloads via <file>.part (resumed with
@@ -149,6 +151,7 @@ import ark  # noqa: E402  (tools/ark.py: the one ledger writer, lock and request
 import gpu_run  # noqa: E402  (tools/gpu_run.py: the lab-wide GPU lock)
 
 LOCK_FILE = os.path.join(HERE, "comfy.lock.json")
+GEO3D_LOCK = os.path.join(os.path.dirname(HERE), "geo3d", "geo3d.lock.json")   # tools/geo3d's weights (#143)
 REVIEW_CLIENT = os.path.join(os.path.dirname(HERE), "review", "client.py")
 WORKFLOWS = os.path.join(HERE, "workflows")
 DEFAULT_URL = "http://127.0.0.1:8188"
@@ -438,7 +441,177 @@ def load_lock(path=None):
         for req in info.get("requires") or []:
             if req not in known:
                 refuse(f"lock {path}: sets.{name}.requires: unknown set {req!r}")
+        bad = registry_problem(info)
+        if bad:
+            refuse(f"lock {path}: sets.{name}: {bad}")
+    for n, t in enumerate(lock.get("tools") or []):
+        bad = registry_problem(t)
+        if bad:
+            refuse(f"lock {path}: tools[{n}] ({t.get('name')}): {bad}")
+    candidate_problems(lock, path, known)
     return lock
+
+
+# --- the model registry (#226, #134): verification status of every set / tool, and the candidates not installed --------
+# Additive fields of a `sets` entry, a `tools` entry and a `candidates` entry of comfy.lock.json, and of a `sets`
+# entry of tools/geo3d/geo3d.lock.json. All optional (an entry without them is "not classified"):
+#   status           how far the lab has verified it (REG_STATUS) or null = not classified yet
+#   decision         the lab's call (REG_DECISION)
+#   commercial       may the output be used commercially (REG_COMMERCIAL): "yes" only after the licence was read
+#   verified         YYYY-MM-DD: the day the lab ran/measured it or read its licence; null = a claim nobody here checked
+#   license_code / license_weights   one line each (they often differ), null = not read
+#   sources          https URLs (leads: the official repo, the model card)
+#   evidence         where the lab's own evidence is (a report path, an issue, docs/MODELS.md)
+#   reason           why (required when status is "blocked" or decision is "rejected"/"removed")
+# `candidates`: models the lab looked at and did NOT install ({name, title, role, installed: false, ...}): no folder,
+# file or hf source, so `models --fetch` can never download one; installing one = registering a lock set first.
+REG_STATUS = ("verified_local", "official_only", "community_only", "research_only", "blocked")
+REG_DECISION = ("default", "fallback", "keep", "planned", "watch", "rejected", "removed")
+REG_COMMERCIAL = ("yes", "no", "conditional", "unknown")
+REG_FIELDS = ("status", "decision", "commercial", "verified", "license_code", "license_weights", "sources", "evidence",
+              "reason")
+CANDIDATE_FORBIDDEN = ("folder", "file", "hf", "url", "size", "sha256")
+
+
+def registry_problem(info):
+    """Why the registry fields of one lock entry are malformed (one line), else None."""
+    for key, allowed in (("status", REG_STATUS), ("decision", REG_DECISION), ("commercial", REG_COMMERCIAL)):
+        v = info.get(key)
+        if v is not None and v not in allowed:
+            return f"{key} {v!r}: one of {' | '.join(allowed)} (or null)"
+    v = info.get("verified")
+    if v is not None:
+        try:
+            if not (isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v)):
+                raise ValueError
+            datetime.date.fromisoformat(v)
+        except ValueError:
+            return f"verified {v!r}: a date YYYY-MM-DD or null"
+    src = info.get("sources")
+    if src is not None and not (isinstance(src, list)
+                                and all(isinstance(u, str) and re.fullmatch(r"https://[^\s]+", u) for u in src)):
+        return "sources must be a list of https URLs"
+    for key in ("license_code", "license_weights", "evidence", "reason"):
+        v = info.get(key)
+        if v is not None and not (isinstance(v, str) and v.strip()):
+            return f"{key} must be a non-empty string or null"
+    if not info.get("reason"):
+        if info.get("status") == "blocked":
+            return "status blocked needs a reason"
+        if info.get("decision") in ("rejected", "removed"):
+            return f"decision {info['decision']} needs a reason"
+    return None
+
+
+def candidate_problems(lock, path, set_names=()):
+    """Refuse a malformed `candidates` list (models looked at, not installed)."""
+    cands = lock.get("candidates")
+    if cands is None:
+        return
+    if not isinstance(cands, list):
+        refuse(f"lock {path}: 'candidates' must be a list")
+    seen = set(set_names) | {t.get("name") for t in lock.get("tools") or [] if isinstance(t, dict)}
+    for n, c in enumerate(cands):
+        if not isinstance(c, dict):
+            refuse(f"lock {path}: candidates[{n}] must be an object")
+        bad = name_problem(c.get("name"), "set")
+        if bad:
+            refuse(f"lock {path}: candidates[{n}].name {c.get('name')!r}: {bad}")
+        if c["name"] in seen:
+            refuse(f"lock {path}: candidates[{n}].name {c['name']!r} is already a set, a tool or a candidate")
+        seen.add(c["name"])
+        if c.get("installed") is not False:
+            refuse(f"lock {path}: candidates[{n}] ({c['name']}): installed must be false (an installed model is a "
+                   "lock set, not a candidate)")
+        has = [k for k in CANDIDATE_FORBIDDEN if k in c]
+        if has:
+            refuse(f"lock {path}: candidates[{n}] ({c['name']}): {', '.join(has)} belong to a lock set (a candidate "
+                   "has nothing to download)")
+        bad = registry_problem(c)
+        if bad:
+            refuse(f"lock {path}: candidates[{n}] ({c['name']}): {bad}")
+
+
+def load_geo3d_lock(path=None):
+    """tools/geo3d/geo3d.lock.json (weights of the 3D models outside ComfyUI, #143) for the inventory: the lock, or
+    None when the file is missing or malformed (a warning: the inventory of ComfyUI's own models still prints).
+    Entries: {set, dir, folder, file, size, ...}; the file is <geo3d root>/<dir>/<folder>/<file>."""
+    path = path or GEO3D_LOCK
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            lock = json.load(f)
+        if not isinstance(lock, dict) or not isinstance(lock.get("models"), list) \
+                or not isinstance(lock.get("sets"), dict):
+            raise ValueError("expected sets {} and models []")
+        for n, m in enumerate(lock["models"]):
+            for k in ("set", "dir", "folder", "file"):
+                if not isinstance(m, dict) or not isinstance(m.get(k), str) or not m[k]:
+                    raise ValueError(f"models[{n}].{k} must be a non-empty string")
+            if ".." in (m["dir"] + "/" + m["folder"] + "/" + m["file"]).replace("\\", "/").split("/"):
+                raise ValueError(f"models[{n}]: '..' is not allowed")
+            if m["set"] not in lock["sets"]:
+                raise ValueError(f"models[{n}].set {m['set']!r} is not in sets")
+        for name, info in lock["sets"].items():
+            bad = registry_problem(info) if isinstance(info, dict) else "must be an object"
+            if bad:
+                raise ValueError(f"sets.{name}: {bad}")
+    except (OSError, ValueError) as e:
+        warn(f"geo3d lock {path}: not read ({e})")
+        return None
+    return lock
+
+
+def geo3d_root():
+    """The geo3d weights folder as tools/geo3d/geo3d.py models_root() finds it: FILM_GEO3D_MODELS, else <shared Comfy
+    models>/geo3d, else (while that does not exist) the old store %LOCALAPPDATA%/film-lab-models."""
+    v = (os.environ.get("FILM_GEO3D_MODELS") or "").strip()
+    if v:
+        return os.path.abspath(v)
+    mdir = models_dir(layout(comfy_home()))
+    new = os.path.join(mdir, "geo3d") if mdir else None
+    la = (os.environ.get("LOCALAPPDATA") or "").strip()
+    old = os.path.join(la, "film-lab-models") if la else None
+    if new and os.path.isdir(new):
+        return new
+    return old if old and os.path.isdir(old) else new
+
+
+def geo3d_path(root, m):
+    return os.path.join(root, m["dir"], *([] if m["folder"] == "." else m["folder"].split("/")), m["file"])
+
+
+def geo3d_rows(glock, root):
+    """[(entry, path, state, ok)] of every geo3d lock file under root (read-only)."""
+    rows = []
+    for m in glock["models"]:
+        p = geo3d_path(root, m) if root else None
+        if not p or not os.path.isfile(p):
+            rows.append((m, p, "not in the folder yet (optional)" if m.get("optional") else "missing",
+                         bool(m.get("optional"))))
+            continue
+        size = os.path.getsize(p)
+        ok = m.get("size") is None or size == m["size"]
+        rows.append((m, p, "ok" if ok else f"size {size} != {m['size']}", ok))
+    return rows
+
+
+def registry_rows(lock, glock=None):
+    """[(kind, name, info)] of everything the registry knows: the sets of comfy.lock.json (a set without a `sets`
+    entry too), its tools, the geo3d sets, the candidates."""
+    sets = lock.get("sets") or {}
+    out = [("set", n, sets.get(n) or {}) for n in sorted({m["set"] for m in lock["models"]})]
+    out += [("tool", t["name"], t) for t in lock.get("tools") or []]
+    out += [("geo3d", n, info) for n, info in sorted(((glock or {}).get("sets") or {}).items())]
+    out += [("candidate", c["name"], c) for c in lock.get("candidates") or []]
+    return out
+
+
+def registry_line(kind, name, info):
+    text = (f"  {kind:9} {name:22} {info.get('status') or '-':14} {info.get('decision') or '-':9} "
+            f"{info.get('commercial') or '-':11} {info.get('verified') or '-':10}")
+    return text + (f"  {info['reason']}" if info.get("reason") else "")
 
 
 def lab_tools_dir():
@@ -2761,7 +2934,7 @@ FAMILIES = (                               # first match wins (Qwen-Edit before 
     ("Pixal3D", r"pixal3d|dino[_-]?v3[_-]?l[_-]?naf"),   # before TRELLIS.2: its DINOv3+NAF encoder
     ("TRELLIS.2", r"trellis[_-]?2|dino[_-]?v3"),
 )
-FAMILY_ORDER = [f for f, _ in FAMILIES] + ["other"]
+FAMILY_ORDER = [f for f, _ in FAMILIES] + ["geo3d", "other"]      # geo3d: the folders of tools/geo3d/geo3d.lock.json
 GB = 1e9
 
 
@@ -2900,20 +3073,40 @@ def inventory_cmd(a):
     rows = scan_models(roots)
     use = lab_usage(lock)
     in_lock = {m["file"]: m["set"] for m in lock["models"]}
+    status = {n: (info or {}).get("status") for n, info in (lock.get("sets") or {}).items()}
+    # tools/geo3d's weights (#143): the files of geo3d.lock.json, and everything else in their <org>__<repo> folders
+    glock = load_geo3d_lock()
+    groot = geo3d_root() if glock else None
+    grows = geo3d_rows(glock, groot) if glock else []
+    key = lambda p: os.path.normcase(os.path.realpath(p))
+    gfile = {key(p): m for m, p, _state, _ok in grows if p and os.path.isfile(p)}
+    gdirs = {key(os.path.join(groot, m["dir"])) + os.sep: m["set"] for m in glock["models"]} if glock and groot else {}
+    for r in rows:
+        k = key(r["path"])
+        r["geo3d"] = gfile.get(k)
+        r["geo3d_set"] = (r["geo3d"] or {}).get("set") or next((s for d, s in gdirs.items() if k.startswith(d)), None)
+        if r["geo3d_set"] and not r["leftover"]:
+            r["family"] = "geo3d"
+    rows.sort(key=lambda r: (FAMILY_ORDER.index(r["family"]), r["rel"].lower()))
     multi = len(roots) > 1
     print("model folders: " + " · ".join(f"[{i}] {r}" if multi else r for i, r in enumerate(roots, 1)))
     if a.inventory:
-        print(f"{'family':10} {'GB':>7}  {'folder/file':74} lab")
+        print(f"{'family':10} {'GB':>7}  {'status':14} {'folder/file':74} lab")
         for r in rows:
+            st = None
             if r["leftover"]:
                 lab = "leftover of a download (see --suggest-clean)"
+            elif r["geo3d_set"]:
+                st = (glock["sets"].get(r["geo3d_set"]) or {}).get("status")
+                lab = f"{(r['geo3d'] or {}).get('used_by') or 'tools/geo3d'} (geo3d lock set {r['geo3d_set']})"
             else:
                 wids = sorted(use.get(r["name"], ()))
                 lab = ", ".join(wids) or "-"
                 if r["name"] in in_lock:
                     lab += f" (lock set {in_lock[r['name']]})"
+                    st = status.get(in_lock[r["name"]])
             where = f"[{roots.index(r['root']) + 1}] {r['rel']}" if multi else r["rel"]
-            print(f"{r['family']:10} {r['size'] / GB:7.2f}  {where:74} {lab}")
+            print(f"{r['family']:10} {r['size'] / GB:7.2f}  {st or '-':14} {where:74} {lab}")
         fams = []
         for fam in FAMILY_ORDER:
             sel = [r for r in rows if r["family"] == fam]
@@ -2927,6 +3120,21 @@ def inventory_cmd(a):
             for t, p, state in trows:
                 print(f"  {t['name']:16} {(tool_dir_name(t) or '-'):28} {state}"
                       + (f"  ({t['home']})" if t.get("home") else ""))
+        if glock:
+            print(f"geo3d weights ({groot or 'no folder'}; tools/geo3d/geo3d.lock.json, run by tools/geo3d/geo3d.py):")
+            for name in sorted(glock["sets"]):
+                sel = [x for x in grows if x[0]["set"] == name]
+                have = [x for x in sel if x[1] and os.path.isfile(x[1])]
+                bad = [f"{m['dir']}/{'' if m['folder'] == '.' else m['folder'] + '/'}{m['file']}: {state}"
+                       for m, _p, state, ok in sel if state != "ok"]
+                note = "not installed" if not have else "; ".join(bad)
+                print(f"  {name:16} {(glock['sets'][name] or {}).get('status') or '-':14} {len(have)}/{len(sel)} files "
+                      f"{sum(os.path.getsize(x[1]) for x in have) / GB:7.2f} GB" + (f"  {note}" if note else ""))
+        reg = registry_rows(lock, glock)
+        print("registry (kind, name, status, decision, commercial, verified, reason; fields: tools/comfy/README.md "
+              "\"Registry model\"; verified '-' = a claim the lab has not checked):")
+        for kind, name, info in reg:
+            print(registry_line(kind, name, info))
     lab_dir = os.path.dirname(os.path.dirname(HERE))
     drives = drive_free(roots + [lab_dir])
     print("drives: " + " · ".join(f"{d} {'?' if free is None else f'{free / GB:.1f}'} GB free of "
@@ -2944,7 +3152,7 @@ def inventory_cmd(a):
             return (dirs.index(parent) if parent in dirs else len(dirs), roots.index(r["root"]), r["rel"].lower())
 
         first = {}
-        for r in sorted((r for r in rows if not r["leftover"]), key=keep_rank):
+        for r in sorted((r for r in rows if not r["leftover"] and not r["geo3d_set"]), key=keep_rank):
             first.setdefault((r["name"], r["size"]), r)
         cands = []
         for r in rows:
@@ -2954,6 +3162,8 @@ def inventory_cmd(a):
                     why += "; the name ends in '_': a \\r from a shell pipe? (RUNBOOK)"
                 cands.append((r, why))
                 continue
+            if r["geo3d_set"]:
+                continue                    # tools/geo3d's weights (geo3d.lock.json, #143): never a candidate
             keep = first[(r["name"], r["size"])]
             if keep is not r:
                 cands.append((r, f"duplicate (same name and size) of {keep['path']}"))
@@ -2962,7 +3172,8 @@ def inventory_cmd(a):
                 cands.append((r, "no lab workflow or lock set uses it"))
         cands.sort(key=lambda c: -c[0]["size"])
         print("clean-up candidates (comfy.py never deletes: delete by hand after the owner said yes; a file a lab "
-              "workflow or comfy.lock.json names is never listed, except a duplicate copy):")
+              "workflow or comfy.lock.json names is never listed, except a duplicate copy; the weights folders of "
+              "tools/geo3d/geo3d.lock.json are never listed):")
         for r, why in cands:
             print(f"  {r['size'] / GB:7.2f} GB  {r['family']:10} {r['path']}  -- {why}")
         total = sum(r["size"] for r, _ in cands)
@@ -3095,6 +3306,12 @@ def fetch_cmd(a):
     lock = load_lock(a.lock)
     sets = sorted({m["set"] for m in lock["models"]})
     if name not in sets:
+        cand = next((c for c in lock.get("candidates") or [] if c.get("name") == name), None)
+        if cand:
+            refuse(f"--fetch {name}: a registry candidate (status {cand.get('status') or 'not classified'}, decision "
+                   f"{cand.get('decision') or '-'}), not installed and with no lock set: nothing to download. "
+                   "Register its set (folder, file, size, sha256, hf, licence) in comfy.lock.json after the owner "
+                   "approved it")
         refuse(f"--fetch {name}: the lock has {', '.join(sets)}")
     mdir = models_dir(layout(comfy_home()))
     if not mdir:

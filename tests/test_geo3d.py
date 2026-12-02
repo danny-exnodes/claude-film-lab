@@ -158,6 +158,145 @@ class TestMigrate(Case):
         self.assertIn("not yet: models --migrate", out)
 
 
+class TestExtras(Case):
+    """#172: UniRig's opt-350m config lives outside the shared folder: registered in the lock (optional), planned
+    as a small copy by `models --migrate`, read from the shared folder by the runner once it is there."""
+    LOCK = {"sets": {"unirig": {}}, "models": [
+        {"set": "unirig", "dir": "VAST-AI__UniRig", "folder": "skeleton/x", "file": "model.ckpt", "size": 7,
+         "sha256": None},
+        {"set": "unirig", "dir": "facebook__opt-350m", "folder": ".", "file": "config.json", "size": 5,
+         "sha256": None, "optional": True}]}
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(g3, "load_lock", lambda path=None: self.LOCK)
+        p.start()
+        self.addCleanup(p.stop)
+        self.src = self.mk("ai3d/hf/opt-350m/config.json", 5).parent
+        os.environ["FILM_GEO3D_OPT350M"] = str(self.src)
+        os.makedirs(self.old)                                       # the old store is empty: #143 is done
+
+    def run_cli(self, *args):
+        return helpers.run_main(g3.main, ["models", *args])
+
+    def test_default_source_is_beside_the_main_checkout(self):
+        os.environ.pop("FILM_GEO3D_OPT350M")
+        with mock.patch.object(g3, "lab_parent", lambda: str(self.tmp / "lab")):
+            self.assertEqual(g3.extra_source(g3.EXTRAS[0]), os.path.join(str(self.tmp / "lab"), ".ai3d", "hf", "opt-350m"))
+
+    def test_plan_prints_the_copy_and_touches_nothing(self):
+        before = sorted(self.tmp.rglob("*"))
+        code, out, _ = self.run_cli("--migrate")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"(?m)^  copy +facebook__opt-350m +1 files +5 B   ")
+        self.assertIn("lock files outside the shared folder (#172): copied, the source stays", out)
+        self.assertIn("old store: no model folder", out)            # not a refusal while something is to copy
+        self.assertIn("plan only", out)
+        self.assertEqual(sorted(self.tmp.rglob("*")), before)
+        self.assertFalse(os.path.exists(self.new))
+
+    def test_optional_weight_does_not_block_the_model(self):
+        self.mk("la/Comfy-Desktop/ComfyUI-Shared/models/geo3d/VAST-AI__UniRig/skeleton/x/model.ckpt", 7)
+        rows = g3.weight_rows("unirig", self.new)
+        self.assertEqual([(m["dir"], ok) for m, _p, _s, ok in rows],
+                         [("VAST-AI__UniRig", True), ("facebook__opt-350m", True)])
+        self.assertIn("not in the shared folder yet", rows[1][2])
+        code, out, _ = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertIn("unirig: 2/2 lock files ok  [unirig: no status]", out)
+        self.assertIn("facebook__opt-350m/config.json: not in the shared folder yet", out)
+
+    def test_yes_copies_checks_and_keeps_the_source(self):
+        code, out, err = self.run_cli("--migrate", "--yes")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("copied facebook__opt-350m", out)
+        self.assertIn("checked: 1 copied folder(s)", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.new, "facebook__opt-350m", "config.json")))
+        self.assertTrue((self.src / "config.json").is_file(), "the source stays")
+        self.assertEqual([x["state"] for x in g3.extras_plan(self.new)], ["present"])
+        code, out, _ = self.run_cli("--migrate")                    # nothing left: as before #172
+        self.assertEqual(code, 2)
+        self.assertIn("SKIP (already in the shared folder)", out)
+        self.assertIn("REFUSED: no model folder", out)
+
+    def test_agent_cannot_copy(self):
+        os.environ["FILM_AGENT"] = "w3-comfy"
+        code, out, _ = self.run_cli("--migrate", "--yes")
+        self.assertEqual(code, 2)
+        self.assertIn("main session only", out)
+        self.assertFalse(os.path.exists(self.new))
+
+    def test_states_that_copy_nothing(self):
+        (self.src / "config.json").unlink()
+        self.assertEqual(g3.extras_plan(self.new)[0]["state"], "no-source")              # the lock's file is not there
+        self.mk("ai3d/hf/opt-350m/config.json", 5)
+        with mock.patch.object(g3, "EXTRA_COPY_MAX", 4):
+            x = g3.extras_plan(self.new)[0]
+            self.assertEqual(x["state"], "too-big")
+            code, out, _ = self.run_cli("--migrate", "--yes")
+            self.assertEqual(code, 2, out)
+            self.assertFalse(os.path.exists(self.new))
+        self.mk("la/Comfy-Desktop/ComfyUI-Shared/models/geo3d/facebook__opt-350m/other.txt", 1)
+        self.assertEqual(g3.extras_plan(self.new)[0]["state"], "conflict")               # never merged into
+        os.environ["FILM_GEO3D_OPT350M"] = str(self.tmp / "nowhere")
+        shutil.rmtree(os.path.join(self.new, "facebook__opt-350m"))
+        self.assertEqual(g3.extras_plan(self.new)[0]["state"], "no-source")
+        self.assertEqual(g3.extras_plan(None)[0]["state"], "no-target")
+        with mock.patch.object(g3, "load_lock", lambda path=None: FAKE_LOCK):            # a lock without the entry
+            self.assertEqual(g3.extras_plan(self.new), [])
+
+    def test_wrong_size_after_the_copy_fails(self):
+        (self.src / "config.json").write_bytes(b"x" * 9)                                 # the lock says 5
+        code, out, _ = self.run_cli("--migrate", "--yes")
+        self.assertEqual(code, 1, out)
+        self.assertIn("CHECK FAILED", out)
+        self.assertIn("size 9 != lock 5", out)
+
+    def test_store_moves_and_the_copy_in_one_run(self):
+        self.mk("la/film-lab-models/VAST-AI__UniRig/skeleton/x/model.ckpt", 7)
+        code, out, err = self.run_cli("--migrate", "--yes")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("copied facebook__opt-350m", out)
+        self.assertIn("checked: 1 folder(s)", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.new, "VAST-AI__UniRig", "skeleton", "x", "model.ckpt")))
+        self.assertTrue(os.path.isfile(os.path.join(self.new, "facebook__opt-350m", "config.json")))
+
+    def test_other_drive_still_refuses_the_store_moves(self):
+        self.mk("la/film-lab-models/VAST-AI__UniRig/skeleton/x/model.ckpt", 7)
+        with mock.patch.object(g3, "same_volume", lambda a, b: False):
+            code, out, _ = self.run_cli("--migrate", "--yes")
+        self.assertEqual(code, 2)
+        self.assertIn("REFUSED: ", out)
+        self.assertFalse(os.path.exists(self.new))
+
+    def test_runner_reads_opt_350m_from_the_shared_folder(self):
+        ur = helpers.load("geo3d/runners/unirig_run.py", "film_geo3d_unirig_opt_test")
+        src, w = self.tmp / "UniRig", self.tmp / "w"
+        cfg = src / "configs" / "model"
+        cfg.mkdir(parents=True)
+        lab = ("__target__: unirig_ar\nllm:\n  pretrained_model_name_or_path: D:/old/place/opt-350m\n"
+               "  hidden_size: 1024\n  _attn_implementation: sdpa\n")
+        (cfg / "lab_unirig_ar_sdpa.yaml").write_text(lab, encoding="utf-8")
+        self.assertIsNone(ur.model_yaml(str(src), str(w)), "not in the shared folder: the checkout's config as it is")
+        self.assertIn("  model: lab_unirig_ar_sdpa\n", ur.task_yaml(str(src), str(w), "skeleton"))
+        (w / "facebook__opt-350m").mkdir(parents=True)
+        (w / "facebook__opt-350m" / "config.json").write_text("{}", encoding="utf-8")
+        text = ur.model_yaml(str(src), str(w))
+        opt = str(w / "facebook__opt-350m").replace("\\", "/")
+        self.assertIn(f"  pretrained_model_name_or_path: {opt}\n", text)
+        self.assertNotIn("D:/old/place", text)
+        self.assertEqual(text.replace(opt, "D:/old/place/opt-350m"), lab, "only that line changes")
+        task = ur.task_yaml(str(src), str(w), "skeleton", model="D:/out/unirig_model")
+        self.assertIn("  model: D:/out/unirig_model\n", task)
+        self.assertNotIn("unirig_model", ur.task_yaml(str(src), str(w), "skin", model="D:/out/unirig_model"))
+        (cfg / "lab_unirig_ar_sdpa.yaml").unlink()                                       # the official config
+        (cfg / "unirig_ar_350m_1024_81920_float32.yaml").write_text(
+            "llm:\n  pretrained_model_name_or_path: facebook/opt-350m\n", encoding="utf-8")
+        self.assertIn(opt, ur.model_yaml(str(src), str(w)))
+        (cfg / "unirig_ar_350m_1024_81920_float32.yaml").write_text("llm: {}\n", encoding="utf-8")
+        self.assertIsNone(ur.model_yaml(str(src), str(w)))
+
+
 class TestKillTree(Case):
     def test_timeout_kills_the_grandchild(self):
         pidf = self.tmp / "gc.pid"

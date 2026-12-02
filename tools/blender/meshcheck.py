@@ -505,3 +505,277 @@ def write_glb(path, V, F, colors=None, *, uv=None, normals=None, texture_png=Non
         f.write(data)
     os.replace(tmp, path)
     return len(data)
+
+
+# --- perspective silhouette, yaw search, porosity (issue #167) ---------------------------------------------------------
+def silhouette_persp(V, F, fov=40.0, yaw=0.0, size=512, pad=4, min_part=0.01, view="front"):
+    """Bool mask of the mesh seen by a pinhole camera of vertical = horizontal field of view `fov` degrees, as the
+    image-to-3D rigs frame their input (the concept image is a perspective picture: an orthographic silhouette of a
+    deep model scored 0.57 where the perspective one scores 0.91). The mesh is turned by `yaw` degrees about the up
+    axis (+Y) first; the camera looks along -Z (view front; back: +Z, side: -X) at the bounding sphere's centre from
+    the distance where the sphere just fits (d = r / sin(fov / 2)). The mask is cropped to the projected mesh like
+    silhouette(); compare() normalises both masks by their bounding box, so only the perspective itself matters."""
+    from PIL import Image, ImageDraw
+    if not 1.0 <= fov <= 120.0:
+        raise ValueError("fov must be 1..120 degrees")
+    if min_part > 0:
+        V, F = main_part(np.asarray(V, dtype=np.float64), np.asarray(F), min_part)
+    V = np.asarray(V, dtype=np.float64)
+    F = np.asarray(F, dtype=np.int64).reshape(-1, 3)
+    if not len(F):
+        return np.zeros((2 * pad + 1, 2 * pad + 1), dtype=bool)
+    turn = {"front": 0.0, "back": 180.0, "side": -90.0}
+    if view not in turn:
+        raise ValueError(f"view {view!r} is not one of {', '.join(VIEWS)}")
+    a = math.radians(yaw + turn[view])
+    used = V[np.unique(F)]
+    c = (used.min(0) + used.max(0)) / 2
+    Q = V - c
+    x = Q[:, 0] * math.cos(a) + Q[:, 2] * math.sin(a)
+    z = -Q[:, 0] * math.sin(a) + Q[:, 2] * math.cos(a)
+    r = float(np.linalg.norm(used - c, axis=1).max()) or 1.0
+    dist = r / math.sin(math.radians(fov) / 2)
+    depth = np.maximum(dist - z, 1e-9 * dist)
+    P = np.stack([x / depth, Q[:, 1] / depth], 1)
+    pu = P[np.unique(F)]
+    lo, hi = pu.min(0), pu.max(0)
+    span = float(max(hi - lo)) or 1.0
+    s = (size - 2 * pad) / span
+    X = (P[:, 0] - lo[0]) * s + pad
+    Y = (hi[1] - P[:, 1]) * s + pad
+    w = int(math.ceil((hi[0] - lo[0]) * s)) + 2 * pad + 1
+    h = int(math.ceil((hi[1] - lo[1]) * s)) + 2 * pad + 1
+    img = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(img)
+    for t in np.stack([X[F], Y[F]], axis=-1).round(2).tolist():
+        d.polygon([tuple(p) for p in t], fill=255, outline=255)
+    return np.asarray(img) > 0
+
+
+def yaw_list(search, step=None):
+    """`search` degrees each way in `step` degree steps (default search / 4, at least 1): 0 first, then +-step ..."""
+    search = abs(float(search))
+    if search == 0:
+        return [0.0]
+    step = float(step) if step else max(1.0, search / 4.0)
+    if step <= 0:
+        raise ValueError("yaw step must be > 0")
+    n = int(math.floor(search / step + 1e-9))
+    return [0.0] + [s * k * step for k in range(1, n + 1) for s in (1, -1)]
+
+
+def compare_persp(concept, V, F, fov, yaws=(0.0,), view="front", size=256, sil_size=512):
+    """compare() of the concept mask with the perspective silhouette at every yaw; the best one (highest IoU; the
+    first of equals, so yaw 0 wins a tie) -> its compare() dict + {"fov", "yaw", "view", "searched": [[yaw, iou],
+    ...]} and the best mask."""
+    best, best_mask, rows = None, None, []
+    for yaw in yaws:
+        mask = silhouette_persp(V, F, fov=fov, yaw=yaw, size=sil_size, view=view)
+        c = compare(concept, mask, size)
+        rows.append([round(float(yaw), 3), c["iou"]])
+        if best is None or c["iou"] > best["iou"]:
+            best, best_mask = dict(c, yaw=round(float(yaw), 3)), mask
+    best.update(fov=float(fov), view=view, searched=rows)
+    return best, best_mask
+
+
+def _holes(mask):
+    """Pixels of the background that the mask encloses (not reachable from the border, 4-connected)."""
+    from PIL import Image, ImageDraw
+    m = np.pad(np.asarray(mask, bool), 1)
+    img = Image.fromarray(np.where(m, 255, 0).astype(np.uint8)).copy()      # fromarray may share a read-only buffer
+    ImageDraw.floodfill(img, (0, 0), 128)
+    return (np.asarray(img) == 0)[1:-1, 1:-1]
+
+
+def porosity(V, F, masks=None, bands=5):
+    """How holed a raw blank is (issue #167: a porous blank still scored IoU 0.90, the silhouette's outline hides the
+    holes). -> {"open_edge_share": boundary edges / all edges, "open_edge_len_share": their length / all edge length,
+    "bands": per slice along the longest axis {"lo", "hi", "open_edges", "open_len_share"} (where the holes are),
+    "silhouette_holes": {view: enclosed background pixels / (mask + holes)} for the masks given (see-through holes
+    only), "score": max(open_edge_len_share, worst silhouette share)}. 0 = closed; compare seeds by "score"."""
+    V, F = weld(np.asarray(V, np.float64), np.asarray(F, np.int64).reshape(-1, 3))
+    F = F[(F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 0] != F[:, 2])]
+    n = len(V)
+    out = {"open_edge_share": 0.0, "open_edge_len_share": 0.0, "bands": [], "silhouette_holes": {}, "score": 0.0}
+    if len(F):
+        E = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+        keys, counts = np.unique(E[:, 0] * n + E[:, 1], return_counts=True)
+        e = np.stack([keys // n, keys % n], axis=1)
+        length = np.linalg.norm(V[e[:, 0]] - V[e[:, 1]], axis=1)
+        opened = counts == 1
+        total = float(length.sum()) or 1.0
+        out["open_edge_share"] = round(float(opened.mean()), 5)
+        out["open_edge_len_share"] = round(float(length[opened].sum()) / total, 5)
+        used = V[np.unique(F)]
+        ax = int(np.argmax(np.ptp(used, axis=0)))
+        lo, hi = float(used[:, ax].min()), float(used[:, ax].max())
+        cuts = np.linspace(lo, hi, bands + 1)
+        mid = (V[e[:, 0], ax] + V[e[:, 1], ax]) / 2
+        b = np.clip(np.searchsorted(cuts, mid, side="right") - 1, 0, bands - 1)
+        out["axis"] = "xyz"[ax]
+        for k in range(bands):
+            m = b == k
+            tl = float(length[m].sum()) or 1.0
+            out["bands"].append({"lo": round(float(cuts[k]), 4), "hi": round(float(cuts[k + 1]), 4),
+                                 "open_edges": int((m & opened).sum()),
+                                 "open_len_share": round(float(length[m & opened].sum()) / tl, 5)})
+    for name, mask in (masks or {}).items():
+        mask = np.asarray(mask, bool)
+        holes = _holes(mask)
+        den = int(mask.sum() + holes.sum())
+        out["silhouette_holes"][name] = round(float(holes.sum()) / den, 5) if den else 0.0
+    out["score"] = round(max([out["open_edge_len_share"]] + list(out["silhouette_holes"].values())), 5)
+    return out
+
+
+# --- vertex colours: sRGB encoded twice (issue #146) -------------------------------------------------------------------
+# glTF COLOR_0 is LINEAR. TRELLIS.2 blanks were found with colours sRGB-encoded (and some encoded twice): the viewer
+# then shows a washed-out, pale model, and a bake from them carries the error into the texture.
+def srgb_to_linear(c):
+    c = np.asarray(c, np.float64)
+    return np.where(c <= 0.04045, c / 12.92, ((np.maximum(c, 0.0) + 0.055) / 1.055) ** 2.4)
+
+
+def linear_to_srgb(c):
+    c = np.asarray(c, np.float64)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.maximum(c, 0.0) ** (1 / 2.4) - 0.055)
+
+
+def _color_accessors(gltf):
+    """Indices of every accessor used as COLOR_0 (in order, once each)."""
+    out = []
+    for mesh in gltf.get("meshes") or []:
+        for prim in mesh.get("primitives") or []:
+            i = (prim.get("attributes") or {}).get("COLOR_0")
+            if isinstance(i, int) and i not in out:
+                out.append(i)
+    return out
+
+
+def _as_unit(arr, acc):
+    a = np.asarray(arr)
+    if a.dtype == np.float32:
+        return a.astype(np.float64)
+    if a.dtype in (np.uint8, np.uint16) and acc.get("normalized"):
+        return a.astype(np.float64) / float(np.iinfo(a.dtype).max)
+    raise GlbError(f"COLOR_0 component type {acc.get('componentType')} (normalized={acc.get('normalized', False)}) "
+                   "is not float, normalized ubyte or normalized ushort")
+
+
+def read_vertex_colors(path):
+    """-> (colors (n,3) floats 0..1 exactly as stored, or None when no primitive has COLOR_0; info {"accessors",
+    "count", "has_base_color_texture"}). The numbers are returned as stored: glTF says they are linear."""
+    gltf, binary = load_glb(path)
+    try:
+        idx = _color_accessors(gltf)
+        cols = [_as_unit(accessor(gltf, binary, i), gltf["accessors"][i])[:, :3] for i in idx]
+        tex = any(isinstance((m.get("pbrMetallicRoughness") or {}).get("baseColorTexture"), dict)
+                  for m in gltf.get("materials") or [])
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+        raise GlbError(f"malformed glTF ({type(e).__name__}: {e})")
+    info = {"accessors": idx, "count": int(sum(len(c) for c in cols)), "has_base_color_texture": bool(tex)}
+    return (np.concatenate(cols) if cols else None), info
+
+
+def vcol_encoding(colors, reference=None):
+    """How many times the vertex colours are sRGB-ENCODED on top of linear: 0 (correct), 1 or 2.
+    With `reference` (the same vertices' true LINEAR colours, e.g. the concept or a texture sampled at the vertices):
+    the decode count k in 0..2 whose result is closest to it (median absolute error) -> verdict "linear", "srgb_once",
+    "srgb_twice", method "reference": reliable when the reference is.
+    Without one there is no proof (a pale creature looks like an encoded dark one), only a HEURISTIC on the value
+    spread: every sRGB encoding lifts the darks (0.02 -> 0.15 -> 0.42), so natural linear albedo has many channel
+    values under 0.05 and a twice-encoded set has none and a 1st percentile above 0.2. -> verdict "suspect_twice"
+    (dark share < 0.1 % and p01 > 0.20), "suspect_once" (dark share < 0.1 % and p01 > 0.06), else "unknown";
+    method "heuristic". A white or pastel model trips it: look before fixing.
+    -> {"verdict", "method", "decode": times to decode (None when unknown), "dark_share", "p01", "median",
+    "errors": [k=0, 1, 2] with a reference}."""
+    c = np.clip(np.asarray(colors, np.float64).reshape(-1, 3), 0.0, 1.0)
+    out = {"dark_share": round(float((c < 0.05).mean()), 5) if len(c) else 0.0,
+           "p01": round(float(np.percentile(c, 1)), 4) if len(c) else 0.0,
+           "median": round(float(np.median(c)), 4) if len(c) else 0.0}
+    if reference is not None:
+        ref = np.clip(np.asarray(reference, np.float64).reshape(-1, 3), 0.0, 1.0)
+        if ref.shape != c.shape:
+            raise ValueError(f"reference: expected {c.shape}, got {ref.shape}")
+        errs, cur = [], c
+        for _ in range(3):
+            errs.append(float(np.median(np.abs(cur - ref))))
+            cur = srgb_to_linear(cur)
+        k = int(np.argmin(errs))
+        out.update(verdict=("linear", "srgb_once", "srgb_twice")[k], method="reference", decode=k,
+                   errors=[round(e, 5) for e in errs])
+        return out
+    out["method"] = "heuristic"
+    if len(c) and out["dark_share"] < 0.001 and out["p01"] > 0.20:
+        out.update(verdict="suspect_twice", decode=2)
+    elif len(c) and out["dark_share"] < 0.001 and out["p01"] > 0.06:
+        out.update(verdict="suspect_once", decode=1)
+    else:
+        out.update(verdict="unknown", decode=None)
+    return out
+
+
+def fix_vertex_colors(path, out_path, decode=1):
+    """Write a copy of the GLB whose COLOR_0 values are sRGB-DECODED `decode` times (1 or 2): only the bytes of the
+    COLOR_0 accessors change (alpha untouched, same component type, same layout, no re-bake); every other byte of
+    the JSON and BIN chunks is kept, except the accessors' min/max when they have them. out_path must not exist.
+    -> {"accessors", "vertices", "decode", "bytes"}."""
+    if decode not in (1, 2):
+        raise ValueError("decode must be 1 or 2")
+    if os.path.exists(out_path):
+        raise GlbError(f"{out_path} exists (nothing is overwritten)")
+    with open(path, "rb") as f:
+        data = f.read()
+    gltf, binary = load_glb(path)
+    idx = _color_accessors(gltf)
+    if not idx:
+        raise GlbError("no COLOR_0 in this GLB: nothing to fix")
+    buf = bytearray(binary)
+    total = 0
+    try:
+        for i in idx:
+            acc = gltf["accessors"][i]
+            arr = accessor(gltf, binary, i)
+            unit = _as_unit(arr, acc)
+            rgb = unit[:, :3]
+            for _ in range(decode):
+                rgb = srgb_to_linear(rgb)
+            unit = np.concatenate([rgb, unit[:, 3:]], axis=1)
+            if arr.dtype == np.float32:
+                new = unit.astype(np.float32)
+            else:
+                new = np.clip(np.round(unit * float(np.iinfo(arr.dtype).max)), 0,
+                              np.iinfo(arr.dtype).max).astype(arr.dtype)
+            bv = gltf["bufferViews"][acc["bufferView"]]
+            start = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+            item = new.dtype.itemsize * new.shape[1]
+            stride = bv.get("byteStride") or item
+            raw = new.tobytes()
+            for r in range(len(new)):
+                buf[start + r * stride:start + r * stride + item] = raw[r * item:(r + 1) * item]
+            if "min" in acc and "max" in acc:
+                acc["min"], acc["max"] = [float(x) for x in new.min(0)], [float(x) for x in new.max(0)]
+            total += len(new)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+        raise GlbError(f"malformed glTF ({type(e).__name__}: {e})")
+    # rebuild the container: chunks in their order, the JSON re-serialised only when min/max changed
+    magic, version, length = struct.unpack_from("<4sII", data, 0)
+    chunks, off, bin_done, changed_json = [], 12, False, any("min" in gltf["accessors"][i] for i in idx)
+    while off + 8 <= min(length, len(data)):
+        clen, ctype = struct.unpack_from("<II", data, off)
+        chunk = data[off + 8:off + 8 + clen]
+        if ctype == 0x4E4F534A and changed_json:
+            chunk = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+            chunk += b" " * (-len(chunk) % 4)
+        elif ctype == 0x004E4942 and not bin_done:
+            chunk, bin_done = bytes(buf) + chunk[len(buf):], True
+        chunks.append(struct.pack("<II", len(chunk), ctype) + chunk + b"\0" * (-len(chunk) % 4))
+        off += 8 + clen + (-clen % 4)
+    body = b"".join(chunks)
+    out = struct.pack("<4sII", magic, version, 12 + len(body)) + body
+    tmp = str(out_path) + ".part"
+    with open(tmp, "wb") as f:
+        f.write(out)
+    os.replace(tmp, out_path)
+    return {"accessors": idx, "vertices": int(total), "decode": int(decode), "bytes": len(out)}

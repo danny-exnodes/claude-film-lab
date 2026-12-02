@@ -198,7 +198,7 @@ _storage = None
 PATHGUARD = os.path.join(HERE, "pathguard.py")
 PATHGUARD_MARK = "film-pathguard: refused"
 TIMEOUT_EXIT = 124              # --timeout ran out: Blender (and its children) were killed (#154)
-OUT_ARGS = ("out", "json", "sheet")     # argparse dests that name a file/folder a command writes (#99, #151)
+OUT_ARGS = ("out", "json", "sheet", "fix_vcol")     # argparse dests that name a file/folder a command writes (#99, #151)
 
 
 class Refused(Exception):
@@ -1439,9 +1439,88 @@ def voxel_arg(text):
     return f"{v:g}"
 
 
+def yaw_search_arg(mc, text):
+    """--yaw-search DEG[:STEP] -> the yaw list of meshcheck.yaw_list; Refused when it is not that."""
+    if not text:
+        return [0.0]
+    try:
+        deg, _, step = str(text).partition(":")
+        yaws = mc.yaw_list(float(deg), float(step) if step else None)
+    except ValueError:
+        yaws = None
+    if not yaws or len(yaws) > 361 or abs(float(str(text).partition(":")[0])) > 180:
+        raise Refused(f"--yaw-search {text!r}: DEG[:STEP], DEG up to 180 each way, at most 361 yaws")
+    return yaws
+
+
+def mesh_check_extras(a, mc, V, F, concept, sil):
+    """The opt-in parts of mesh-check (#167 perspective IoU + porosity, #146 vertex colours): -> (extra JSON keys,
+    warnings, sheet tiles). Empty without their flags: the old report keeps its bytes."""
+    extra, warns, tiles = {}, [], []
+    if a.fov is not None:
+        if concept is None:
+            raise Refused("--fov needs --concept (the perspective silhouette is compared with it)")
+        if not 1 <= a.fov <= 120:
+            raise Refused("--fov must be 1..120 degrees")
+        persp, pmask = mc.compare_persp(concept, V, F, a.fov, yaw_search_arg(mc, a.yaw_search), a.view)
+        extra["perspective"] = persp
+        print(f"view {a.view} vs concept, perspective fov {a.fov:g}: silhouette IoU {persp['iou']:.3f}"
+              + (" (mirrored)" if persp["mirrored"] else "") + f" at yaw {persp['yaw']:+g} deg "
+              f"({len(persp['searched'])} yaw(s) tried) · proportions {persp['aspect_drift']:+.1%}")
+        if persp["iou"] < 0.85:
+            warns.append(f"perspective silhouette IoU {persp['iou']:.2f} < 0.85 at the best yaw {persp['yaw']:+g}")
+        tiles.append((f"perspective fov {a.fov:g} yaw {persp['yaw']:+g} IoU {persp['iou']:.3f}",
+                      mc.overlay(concept, pmask, mirrored=persp["mirrored"])))
+    elif a.yaw_search:
+        raise Refused("--yaw-search needs --fov")
+    if a.porosity:
+        masks = {v: mc.silhouette(V, F, v) for v in mc.VIEWS}
+        por = mc.porosity(V, F, masks)
+        extra["porosity"] = por
+        worst = max(por["bands"], key=lambda b: b["open_len_share"]) if por["bands"] else None
+        print(f"porosity {por['score']:.4f}: open edges {por['open_edge_share']:.2%} of the edges "
+              f"({por['open_edge_len_share']:.2%} of their length), see-through holes "
+              + ", ".join(f"{k} {v:.2%}" for k, v in por["silhouette_holes"].items())
+              + (f" · worst band {por.get('axis')} {worst['lo']:g}..{worst['hi']:g}: {worst['open_len_share']:.2%}"
+                 if worst else ""))
+        if por["score"] > 0.05:
+            warns.append(f"porous blank: score {por['score']:.3f} > 0.05 (pick another seed, or seal it before rigging)")
+    if a.vcol or a.fix_vcol:
+        try:
+            cols, cinfo = mc.read_vertex_colors(a.glb)
+        except mc.GlbError as e:
+            raise Refused(f"{a.glb}: {e}")
+        if cols is None:
+            if a.fix_vcol:
+                raise Refused(f"{a.glb}: no COLOR_0 vertex colours, nothing to fix")
+            extra["vertex_colors"] = None
+            print("vertex colours: none (no COLOR_0)")
+        else:
+            enc = mc.vcol_encoding(cols)
+            extra["vertex_colors"] = dict(enc, **cinfo)
+            print(f"vertex colours: {cinfo['count']} · {enc['verdict']} ({enc['method']}: dark share "
+                  f"{enc['dark_share']:.2%}, p01 {enc['p01']}, median {enc['median']})")
+            if enc["decode"]:
+                warns.append(f"vertex colours look sRGB-encoded {enc['decode']}x on top of linear ({enc['verdict']}, a "
+                             f"heuristic: look at the model first); fix without a re-bake: mesh-check {a.glb} "
+                             f"--fix-vcol <new.glb> --vcol-decode {enc['decode']}")
+            if a.fix_vcol:
+                k = enc["decode"] if a.vcol_decode == "auto" else int(a.vcol_decode)
+                if not k:
+                    raise Refused("--fix-vcol: the colours do not look sRGB-encoded (verdict unknown); give "
+                                  "--vcol-decode 1 or 2 when you know they are")
+                try:
+                    fixed = mc.fix_vertex_colors(a.glb, a.fix_vcol, k)
+                except mc.GlbError as e:
+                    raise Refused(f"--fix-vcol: {e}")
+                extra["vertex_colors"]["fixed"] = dict(fixed, glb=os.path.abspath(a.fix_vcol))
+                print(f"vertex colours decoded {k}x -> {a.fix_vcol} ({fixed['vertices']} vertices, geometry untouched)")
+    return extra, warns, tiles
+
+
 def cmd_mesh_check(a):
     mc = _load_meshcheck()
-    for p in (a.sheet, a.json):
+    for p in (a.sheet, a.json, a.fix_vcol):
         if p and os.path.exists(p):
             raise Refused(f"{p} exists (nothing is overwritten; use a new name, e.g. _v02)")
     V, F, info = read_mesh(mc, a.glb)
@@ -1452,18 +1531,20 @@ def cmd_mesh_check(a):
     cmp = mc.compare(concept, sil) if concept is not None else None
     if cmp:
         print(iou_line(f"view {a.view}", cmp))
-    warns = mc.warnings(st, cmp)
+    extra, more, extra_tiles = mesh_check_extras(a, mc, V, F, concept, sil)
+    warns = mc.warnings(st, cmp) + more
     for w in warns:
         print(f"WARNING: {w}")
     if a.json:
         write_json(a.json, {"tool": "tools/blender/blender.py mesh-check", "glb": os.path.abspath(a.glb),
                             "glb_sha256": sha256(a.glb), "glb_info": info, "stats": st, "view": a.view,
                             "concept": os.path.abspath(a.concept) if a.concept else None, "silhouette": cmp,
-                            "warnings": warns})
+                            "warnings": warns, **extra})
     if a.sheet:
         tiles = ([("concept", a.concept)] if concept is not None else []) + [(f"silhouette ({a.view})", sil)]
         if cmp:
             tiles.append((f"overlay IoU {cmp['iou']:.3f}", mc.overlay(concept, sil, mirrored=cmp["mirrored"])))
+        tiles += extra_tiles
         os.makedirs(os.path.dirname(os.path.abspath(a.sheet)), exist_ok=True)
         mc.compare_sheet(a.sheet, tiles, title=f"{os.path.basename(a.glb)} · {st['tris']} tris")
         print(f"sheet -> {a.sheet}")
@@ -1753,6 +1834,18 @@ def main(argv=None):
                    help="silhouette view (front = from +Z in glTF, the concept's view for Hunyuan3D)")
     q.add_argument("--sheet", default=None, help="write a comparison PNG here (must not exist)")
     q.add_argument("--json", default=None, help="write the report here (must not exist)")
+    q.add_argument("--fov", type=float, default=None,
+                   help="also a PERSPECTIVE silhouette IoU with this field of view in degrees (needs --concept; #167)")
+    q.add_argument("--yaw-search", default=None, metavar="DEG[:STEP]",
+                   help="with --fov: try yaws up to DEG each way (step default DEG/4) and report the best")
+    q.add_argument("--porosity", action="store_true",
+                   help="open-edge share (all, per band) and see-through holes of the silhouettes: pick a seed (#167)")
+    q.add_argument("--vcol", action="store_true",
+                   help="check COLOR_0: linear, or sRGB-encoded once / twice (TRELLIS.2; heuristic, #146)")
+    q.add_argument("--fix-vcol", default=None, metavar="OUT.glb",
+                   help="write a copy with COLOR_0 sRGB-decoded (no re-bake; must not exist)")
+    q.add_argument("--vcol-decode", choices=("auto", "1", "2"), default="auto",
+                   help="--fix-vcol: decode once, twice, or what --vcol found (default auto)")
     ext = {}
     for m in _cli_modules():
         for name in ("render", "still", "keyframes", "turntable"):

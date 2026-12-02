@@ -353,7 +353,8 @@ def run(c, a, wid, template, meta, wf_sha):
         c.job_done(a)
         final("ok", "", usage)
         if hook:
-            hook.rv.step(os.path.splitext(os.path.basename(a.out))[0], glb=a.out, stats=counts or {})
+            c.comfy_module("geometry").publish_glb(c, hook, os.path.splitext(os.path.basename(a.out))[0], a.out,
+                                                   counts)       # #157: one GLB step through glbstep
             hook.finish([], gpu_s=gpu, message=f"{gpu:g} GPU s")
         n = f"{counts['verts']} verts, {counts['tris']} tris, " if counts else ""
         print(f"saved {a.out} ({n}{gpu:g} GPU s) + {os.path.basename(a.out)}.json")

@@ -5,8 +5,10 @@ into a sculpt blank. Run by tools/blender/blender.py mesh-prep, never by hand:
           --name NAME [--voxel auto|SIZE|0] [--quad-faces N] [--decimate N] [--min-island F]
 
 1. import the GLB, join its meshes, apply transforms (Blender axes: Z up; the concept view is seen from -Y);
-2. voxel remesh (Remesh modifier, VOXEL; auto size = longest side / 300, ~1.3 cm on a 4 m creature): closes the holes
-   and the surface-net seams, one manifold skin;
+2. fill the open boundary loops (#189: the voxel remesh is an OpenVDB level set, an open mesh has no inside; a box with
+   one triangle missing came back empty or in shreds, depending on how the voxel grid fell), then voxel remesh (Remesh
+   modifier, VOXEL; auto size = longest side / 300, ~1.3 cm on a 4 m creature): closes the surface-net seams, one
+   manifold skin (prep.json "holes");
 3. drop loose parts smaller than F (share of the vertices, default 0.002): debris of broken thin parts;
 4. retopology: QuadriFlow to N quads (default 20000; edge flow, no rig loops yet), or --decimate N triangles, or
    neither (--quad-faces 0); QuadriFlow that fails falls back to decimate (prep.json says so). Before QuadriFlow the
@@ -120,6 +122,31 @@ def drop_islands(ob, share):
     return bpy.context.view_layer.objects.active, len(keep), len(gone), removed_verts
 
 
+def fill_holes(ob):
+    """Issue #189: cap every open boundary loop before the voxel remesh. Blender's voxel remesh builds an OpenVDB level
+    set: through a hole the inside floods as 'outside', and the part comes back empty or as shreds (the result changes
+    with the voxel grid alignment), so the largest part could vanish and a piece of debris be kept as the model. The
+    caps are triangulated; an edge that cannot be capped stays open and is counted. -> report dict."""
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    if any(e.is_boundary for e in bm.edges):
+        # a glTF with its vertices split per face is all boundary: weld first, or every triangle would get a cap
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=(max(ob.dimensions) or 1.0) * 1e-6)
+    open_edges = [e for e in bm.edges if e.is_boundary]
+    rep = {"boundary_edges_before": len(open_edges), "faces_added": 0, "boundary_edges_after": len(open_edges)}
+    if open_edges:
+        caps = bmesh.ops.holes_fill(bm, edges=open_edges, sides=0)["faces"]
+        tris = bmesh.ops.triangulate(bm, faces=caps)["faces"] if caps else []
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        rep["faces_added"] = len(tris)
+        rep["boundary_edges_after"] = sum(1 for e in bm.edges if e.is_boundary)
+        bm.to_mesh(ob.data)
+        ob.data.update()
+    bm.free()
+    return rep
+
+
 QF_NORM = 50.0          # QuadriFlow runs with the longest side scaled to this many units, then scaled back
 QF_MERGE = 2e-4         # merge distance in that frame (4e-6 of the longest side; the auto voxel is 1/300 of it)
 QF_CLOSE = 1e-4         # Blender's per-axis limit (compare_v3v3 in object_remesh.cc, mesh_is_manifold_consistent)
@@ -203,6 +230,10 @@ def main():
     rep["voxel_size"] = round(voxel, 6)
     if voxel > 0:
         t = time.time()
+        rep["holes"] = fill_holes(ob)
+        if rep["holes"]["boundary_edges_before"]:
+            say(f"holes: {rep['holes']['boundary_edges_before']} open edges, {rep['holes']['faces_added']} cap faces, "
+                f"{rep['holes']['boundary_edges_after']} left open")
         apply_modifier(ob, "REMESH", mode="VOXEL", voxel_size=voxel, adaptivity=0.0, use_smooth_shade=True)
         rep["stages"]["voxel"] = counts(ob)
         rep["seconds"]["voxel"] = round(time.time() - t, 1)

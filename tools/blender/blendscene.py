@@ -14,6 +14,8 @@ with frame_set + render(write_still=True) (EEVEE motion blur stays cheap), beaut
 --lod-mode defaults to auto with a --preset and to off without one (#155: a plain render keeps the file's LOD).
 --presets-file: another render_presets.json (bench ablations; render.json `profile_file`). render.json gets `profile`
 + `profile_sha256` (#130); the preset's `device` picks the GPU backend unless FILM_BLENDER_DEVICE is set.
+A Workbench preset with `auto_exposure` (playblast-wb, #187): view transform Standard + exposure from one probe frame
+(exposure_probe.png in --out), a default world becomes a light sky; render.json `workbench_view`.
 --subject-mask (bench, #164): after the beauty frames a Workbench pass writes mask/NNNN.png, white where the named
 objects / collections (and their children) are visible, black elsewhere (occlusion kept, mist hidden, no blur).
 A Cycles file renders on the GPU only (tools/blender/gpudevice.py, #115): OptiX, CUDA by FILM_BLENDER_DEVICE=CUDA; no
@@ -306,6 +308,10 @@ def main():
     fps = sc.render.fps / (sc.render.fps_base or 1.0)
     say(f"scene built: {W}x{H} {fps:g} fps, {len(frames)} of {sc.frame_end - sc.frame_start + 1} frames, "
         f"engine {sc.render.engine} ({device}), file {os.path.basename(blend)}, camera {cam.name}")
+    wb_view = None
+    if preset and not (a.no_render or a.mask_only):      # #187: Workbench playblast of a Cycles-lit file
+        sc.frame_set(frames[len(frames) // 2])
+        wb_view = rp.workbench_exposure(bpy, sc, preset, os.path.join(out, "exposure_probe.png"), say)
     times = []
     t_all = time.perf_counter()
     for i, f in enumerate([] if (a.no_render or a.mask_only) else frames, 1):
@@ -339,7 +345,7 @@ def main():
         "camera_path": os.path.abspath(a.camera_path) if a.camera_path else None,
         "seconds_per_frame": times, "mean_seconds_per_frame": round(sum(times) / len(times), 3) if times else None,
         "total_seconds": round(total, 2), "mp4": mp4, "preset": preset["name"] if preset else None,
-        **rp.profile(preset, a.presets_file), "denoising_use_gpu": denoise_gpu, "subject_mask": masks,
+        **rp.profile(preset, a.presets_file), "denoising_use_gpu": denoise_gpu, "subject_mask": masks, "workbench_view": wb_view,
         "render_size": [W, H], "preset_skipped": skipped, "lod": lod, "mist": mist_info,
         "compositor_file_outputs_muted": muted, "rendered": not a.no_render,
     }

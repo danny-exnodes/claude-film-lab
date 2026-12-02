@@ -48,9 +48,10 @@
                    "instances": 286076, "date": "2026-11-30"}
     },
     "playblast-wb": {
-      "note": "motion review (playblast --size, default 960x540): Workbench studio light, cavity, material colours, no blur, mist hidden",
+      "note": "motion review (playblast --size, default 960x540): Workbench studio light, cavity, material colours, no blur, mist hidden; a .blend gets view transform Standard and an exposure probed on one frame (#187)",
       "engine": "workbench", "device": "optix", "outputs": {"beauty": "png8"}, "render_height": null, "upscale": null, "samples": null, "adaptive_threshold": null,
       "denoise": "keep", "png_compression": 15, "motion_blur": 0, "persistent_data": true, "mist": "hide",
+      "auto_exposure": {"target": 0.09, "max_stops": 3.0},
       "workbench": {"render_aa": "8", "shading.light": "STUDIO", "shading.color_type": "MATERIAL",
                     "shading.show_shadows": true, "shading.shadow_intensity": 0.35, "shading.show_cavity": true,
                     "shading.cavity_type": "BOTH"},

@@ -2,7 +2,7 @@
 --preset with verified / segmented / upscaled encode and the free-disk check, render --scene (blendscene.py),
 playblast, bench (SSIM, flicker, pick rule), flicker. A fake Blender and a fake ffmpeg (tests/fastfakes.py): nothing
 renders. Blender-gated part: every preset applies to a factory scene with nothing skipped (background, no render)."""
-import collections, json, os, re, subprocess, tempfile, textwrap, unittest
+import collections, json, math, os, re, subprocess, sys, tempfile, textwrap, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -130,6 +130,25 @@ class TestPresets(unittest.TestCase):
         with self.assertRaises(rp.PresetError):
             rp.get("nope")
 
+    def test_workbench_auto_exposure(self):
+        # #187: playblast-wb of a Cycles-lit .blend was nearly black; the preset probes one frame and lifts the exposure
+        self.assertEqual(rp.get("playblast-wb")["auto_exposure"], {"target": 0.09, "max_stops": 3.0})
+        for name in ("final", "cycles-fast", "cycles-fast2", "eevee-fast", "playblast-eevee"):
+            self.assertIsNone(rp.get(name).get("auto_exposure"), name)
+        self.assertEqual(rp.exposure_stops(0.0225, 0.09, 3.0), 2.0)
+        self.assertEqual(rp.exposure_stops(0.001, 0.09, 3.0), 3.0, "capped")
+        self.assertEqual(rp.exposure_stops(0.5, 0.09, 3.0), 0.0, "a bright frame is never darkened")
+        self.assertEqual(rp.exposure_stops(None, 0.09, 3.0), 0.0)
+        self.assertEqual(rp.exposure_stops(0.0, 0.09, 3.0), 0.0)
+        # opaque pixels only; sRGB-encoded 0.5 is 0.214 linear
+        self.assertAlmostEqual(rp.mean_luminance([0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0]), 0.2140, places=3)
+        self.assertIsNone(rp.mean_luminance([1.0, 1.0, 1.0, 0.0]))
+        data = rp.load()
+        for bad in ({"target": 0.09}, {"target": 2, "max_stops": 3.0}, {"target": 0.09, "max_stops": 9}, 2.0):
+            doc = json.loads(json.dumps(data))
+            doc["presets"]["playblast-wb"]["auto_exposure"] = bad
+            self.assertTrue(any("playblast-wb.auto_exposure" in e for e in rp.validate(doc)), bad)
+
     def test_render_size(self):
         p = rp.get("cycles-fast")
         self.assertEqual(rp.render_size(p, (1920, 1080)), (1280, 720))
@@ -141,6 +160,35 @@ class TestPresets(unittest.TestCase):
         self.assertTrue(rp.needs_upscale(p, (1920, 1080), (1280, 720)))
         self.assertFalse(rp.needs_upscale(p, (1280, 720), (1280, 720)))
         self.assertFalse(rp.needs_upscale(rp.get("eevee-fast"), (1920, 1080), (1280, 720)))
+
+
+class TestCompositorMistFit(unittest.TestCase):
+    """#183: compositor mist that replaces a volume follows that volume, not a fixed 8 km."""
+    mist = helpers.load("blender/mist.py", "film_mist_t")
+
+    def test_thin_volume_in_a_small_box_is_linear_to_the_box(self):
+        # bench-v2: density 0.0007 x exp(-7/140) x noise 0.5 = 3.3e-4 /m, box corner 2.3 km away
+        fit = self.mist.fit_compositor(0.000329, 2317.1)
+        self.assertEqual((fit["start"], fit["depth"], fit["falloff"]), (0.0, 2317.1, "LINEAR"))
+        self.assertAlmostEqual(fit["strength"], 1 - math.exp(-0.000329 * 2317.1), places=3)
+        # what the old default did at 2 km: (2000 / 8000)^2 x 0.6 = 4 % mist, the volume hides 48 %
+        d = self.mist.COMP_DEFAULT
+        self.assertLess(((2000 - d["start"]) / d["depth"]) ** 2 * d["strength"], 0.04)
+        self.assertAlmostEqual(2000 / fit["depth"] * fit["strength"], 1 - math.exp(-0.000329 * 2000), delta=0.05)
+
+    def test_dense_volume_saturates_at_two_mean_free_paths(self):
+        fit = self.mist.fit_compositor(0.002, 20000.0)
+        self.assertEqual((fit["depth"], fit["falloff"]), (1000.0, "INVERSE_QUADRATIC"))
+        self.assertAlmostEqual(fit["strength"], 1 - math.exp(-2), places=3)
+        for dist in (100.0, 300.0, 600.0, 1000.0):          # 2x - x^2 follows 1 - exp(-sigma d) within 6 %
+            x = dist / fit["depth"]
+            self.assertAlmostEqual((2 * x - x * x) * fit["strength"], 1 - math.exp(-0.002 * dist), delta=0.06)
+        self.assertEqual(self.mist.fit_compositor(0.002, None)["depth"], 1000.0)
+
+    def test_no_density_is_refused(self):
+        for bad in (0, -1.0, None):
+            with self.assertRaises(self.mist.MistError):
+                self.mist.fit_compositor(bad, 1000.0)
 
 
 class TestDefaultsWithoutBlender(unittest.TestCase):
@@ -568,6 +616,144 @@ class TestScene(FastCase):
         self.assertEqual(code, 2)
 
 
+class TestResumeFast(FastCase):
+    """#176: render --resume for .blend / preset renders (fastcli): journal.jsonl, only the missing and cut frames."""
+
+    def setUp(self):
+        super().setUp()
+        self.blend = self.tmp / "set.blend"
+        self.blend.write_bytes(b"BLENDER-fake")
+        os.environ["FAKE_BLEND_RANGE"] = "1:12"
+        self.out = self.tmp / "r"
+        self.cmd = ["render", "--scene", self.blend, "--out", self.out, "--preset", "cycles-fast2"]
+
+    def interrupt_after(self, k, cmd=None, first=1, last=12):
+        """A full render, then what a kill during frame k leaves: no render.json / mp4, journal up to k-1 and a torn
+        line, frame k cut, later frames missing, a stale claim."""
+        code, so, err = self.run_cli(*(cmd or self.cmd))
+        self.assertEqual(code, 0, so + err)
+        j = (self.out / self.bl.JOURNAL).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(j), 1 + last - first + 1, "header + one line per frame")
+        n = k - first
+        (self.out / self.bl.JOURNAL).write_text("\n".join(j[:1 + n + 1]) + "\n" + j[1 + n + 1][:7], encoding="utf-8")
+        (self.out / "render.json").unlink()
+        (self.out / "beauty.mp4").unlink()
+        for f in range(k + 1, last + 1):
+            (self.out / "beauty" / f"{f:04d}.png").unlink()
+        cut = self.out / "beauty" / f"{k:04d}.png"
+        cut.write_bytes(cut.read_bytes()[:-12])
+        (self.out / self.bl.CLAIM).write_text("999999999\n", encoding="utf-8")
+        self.log.unlink()
+        self.fflog.unlink()
+
+    def test_journal_of_a_blend_preset_render(self):
+        code, so, err = self.run_cli(*self.cmd)
+        self.assertEqual(code, 0, so + err)
+        head, *rows = [json.loads(l) for l in (self.out / self.bl.JOURNAL).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((head["journal"], head["preset"], head["frames"]), (1, "cycles-fast2", list(range(1, 13))))
+        self.assertEqual(head["profile_sha256"], rp.profile_sha256(rp.get("cycles-fast2")))
+        self.assertEqual(head["source_sha256"], self.bl.sha256(str(self.blend)))
+        self.assertEqual([r["frame"] for r in rows], list(range(1, 13)))
+
+    def test_resume_blend_renders_the_cut_and_missing_frames_only(self):
+        self.interrupt_after(6)
+        kept = {f: (self.out / "beauty" / f"{f:04d}.png").read_bytes() for f in range(1, 6)}
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        self.assertIn("5 frame(s) kept, 7 to render (6:12), 1 cut file(s) set aside", so)
+        render_call = self.calls()[-1]
+        self.assertEqual(Path(render_call[render_call.index("-P") + 1]).name, "blendscene.py")
+        self.assertEqual(self.opt(render_call, "--frames"), "6:12")
+        self.assertEqual(self.opt(render_call, "--preset"), "cycles-fast2")
+        self.assertIsNone(self.opt(render_call, "--mp4"))
+        self.assertTrue((self.out / "beauty" / "0006.png.partial").exists(), "the cut frame is set aside, not deleted")
+        self.assertTrue(list(self.out.glob(self.bl.CLAIM + ".partial*")), "the stale claim is set aside")
+        self.assertFalse((self.out / self.bl.CLAIM).exists())
+        for f in range(1, 13):
+            self.assertTrue(self.bl.png_complete(str(self.out / "beauty" / f"{f:04d}.png")), f)
+        for f, b in kept.items():
+            self.assertEqual((self.out / "beauty" / f"{f:04d}.png").read_bytes(), b, "kept frames untouched")
+        info = self.render_json(self.out)
+        self.assertEqual(info["frames"], [1, 12])
+        self.assertEqual(info["frames_rendered"], list(range(6, 13)))
+        self.assertEqual((info["resumed"]["reused_count"], info["resumed"]["rendered"]), (5, 7))
+        self.assertEqual(info["resumed"]["set_aside"], ["beauty/0006.png.partial"])
+        self.assertEqual(info["mp4"]["decoded_frames"], 12, "the mp4 is encoded over every frame")
+        self.assertEqual(info["output_size"], [64, 36])
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2)
+        self.assertIn("finished", err)
+
+    def test_resume_twice_and_non_contiguous_rest(self):
+        # a second interruption during the resume: the journal's frames add up; a hole renders as "A,B,C"
+        self.interrupt_after(6)
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        (self.out / "render.json").unlink()
+        (self.out / "beauty.mp4").unlink()
+        for f in (3, 9, 10):
+            (self.out / "beauty" / f"{f:04d}.png").unlink()
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        self.assertEqual(self.opt(self.calls()[-1], "--frames"), "3,9,10")
+        self.assertEqual(self.render_json(self.out)["mp4"]["decoded_frames"], 12)
+
+    def test_resume_refusals_start_no_render(self):
+        self.interrupt_after(4)
+        n = len(self.calls())
+        for cmd, frag in ((self.cmd[:-1] + ["cycles-fast", "--resume"], "preset 'cycles-fast2' in the journal"),
+                          (self.cmd + ["--resume", "--mist", "hide"], "flags or frames differ"),
+                          (self.cmd + ["--resume", "--frames", "1:8"], "flags or frames differ"),
+                          (self.cmd + ["--resume", "--segment", "4"], "not with --segment"),
+                          (self.cmd[:4] + [self.tmp / "none"] + self.cmd[5:] + ["--resume"], "not a folder of an earlier render")):
+            code, so, err = self.run_cli(*cmd)
+            self.assertEqual(code, 2, so + err)
+            self.assertIn(frag, err)
+        (self.out / self.bl.CLAIM).write_text(f"{os.getpid()}\n", encoding="utf-8")       # a live job holds it
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2, so + err)
+        self.assertIn("still taken", err)
+        os.remove(self.out / self.bl.CLAIM)
+        self.blend.write_bytes(b"BLENDER-fake-edited")
+        code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2, so + err)
+        self.assertIn("changed since the render started", err)
+        renders = [c for c in self.calls()[n:] if "-P" in c and c[c.index("-P") + 1].endswith("blendscene.py")]
+        self.assertEqual(renders, [], "no render was started by a refused resume")
+        self.assertTrue((self.out / "beauty" / "0004.png").exists(), "nothing was set aside either")
+
+    def test_changed_preset_settings_are_refused(self):
+        self.interrupt_after(4)
+        real = rp.profile_sha256
+        with mock.patch.object(fastcli(self.bl).rp, "profile_sha256", lambda p: "0" * 64):
+            code, so, err = self.run_cli(*self.cmd, "--resume")
+        self.assertEqual(code, 2, so + err)
+        self.assertIn("profile_sha256", err)
+        self.assertEqual(len(real(rp.get("cycles-fast2"))), 64)
+
+    def test_resume_spec_with_preset(self):
+        self.spec_path.write_text(json.dumps(shot(seconds=1, passes=["depth"])), encoding="utf-8")   # 12 frames
+        cmd = ["render", self.spec_path, "--out", self.out, "--preset", "final"]
+        self.interrupt_after(8, cmd)
+        code, so, err = self.run_cli(*cmd, "--resume")
+        self.assertEqual(code, 0, so + err)
+        self.assertIn("7 frame(s) kept, 5 to render (8:12)", so)
+        call = self.calls()[-1]
+        self.assertEqual(Path(call[call.index("-P") + 1]).name, "scene.py")
+        self.assertEqual(self.opt(call, "--frames"), "8:12")
+        info = self.render_json(self.out)
+        self.assertEqual((info["frames"], info["resumed"]["rendered"]), ([1, 12], 5))
+        self.assertEqual(info["mp4"]["decoded_frames"], 12)
+
+    def test_resume_dry_run_changes_nothing(self):
+        self.interrupt_after(6)
+        before = sorted(p.name for p in self.out.rglob("*"))
+        code, so, err = self.run_cli(*self.cmd, "--resume", "--dry-run")
+        self.assertEqual(code, 0, so + err)
+        self.assertIn("--frames 6:12", so)
+        self.assertEqual(sorted(p.name for p in self.out.rglob("*")), before)
+
+
 class TestPlayblastBench(FastCase):
     def test_playblast_spec(self):
         out = self.tmp / "pb"
@@ -844,6 +1030,109 @@ class TestPresetsInBlender(unittest.TestCase):
         r = subprocess.run([BLENDER, "-b", "--factory-startup", blend, "--python-exit-code", "1", "-P", str(BL / script),
                             "--"] + args, capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
         return r
+
+    def test_playblast_wb_of_a_dark_agx_scene_is_exposed(self):
+        # #187 on a real Workbench render (through blender.py: it takes the GPU lock): a plane of albedo 0.008 under AgX
+        # + a contrast look came out near black; now Standard + probed exposure. A bright scene gets 0 stops.
+        from PIL import Image
+        cli = str(BL / "blender.py")
+        if SCRATCH:
+            os.makedirs(os.path.join(SCRATCH, "tmp"), exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=os.path.join(SCRATCH, "tmp") if SCRATCH else None) as tmp:
+            got = {}
+            for tag, albedo in (("dark", 0.008), ("bright", 0.6)):
+                blend = os.path.join(tmp, f"{tag}.blend")
+                script = textwrap.dedent(f"""
+                    import bpy
+                    sc = bpy.context.scene
+                    for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+                    bpy.ops.mesh.primitive_plane_add(size=50)
+                    m = bpy.data.materials.new("m"); m.diffuse_color = ({albedo}, {albedo}, {albedo}, 1.0)
+                    bpy.context.object.data.materials.append(m)
+                    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam)
+                    cam.location = (0, 0, 5); sc.camera = cam
+                    sc.world = bpy.data.worlds.new("w")
+                    sc.render.engine = "CYCLES"; sc.render.resolution_x, sc.render.resolution_y = 160, 90
+                    sc.view_settings.view_transform = "AgX"; sc.view_settings.look = "AgX - Medium High Contrast"
+                    sc.frame_start, sc.frame_end = 1, 2
+                    bpy.ops.wm.save_as_mainfile(filepath={blend!r})
+                    """)
+                r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr",
+                                    script], capture_output=True, text=True, timeout=300, encoding="utf-8",
+                                   errors="replace")
+                self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+                out = os.path.join(tmp, tag)
+                r = subprocess.run([sys.executable, cli, "render", "--scene", blend, "--preset", "playblast-wb",
+                                    "--frames", "1", "--no-mp4", "--timeout", "600", "--out", out],
+                                   capture_output=True, text=True, timeout=900, encoding="utf-8", errors="replace")
+                self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+                info = json.loads(Path(out, "render.json").read_text())
+                px = Image.open(os.path.join(out, "beauty", "0001.png")).convert("L").getpixel((80, 45))
+                got[tag] = (info["workbench_view"], px)
+            view, px = got["dark"]
+            self.assertEqual((view["view_transform"], view["file_view"]["view_transform"]), ("Standard", "AgX"))
+            self.assertGreater(view["exposure"], 1.0, view)     # (the studio light's specular adds to the albedo)
+            self.assertLessEqual(view["exposure"], 3.0, view)
+            self.assertTrue(view["sky_background"])
+            self.assertGreater(px, 60, "the dark plane reads as mid grey, not black")
+            view, px = got["bright"]
+            self.assertEqual(view["exposure"], 0.0, view)
+            self.assertGreater(px, 110)
+
+    def test_compositor_mist_reads_the_volume_it_replaces(self):
+        # #183 in a real Blender (CPU, nothing rendered): the density chain of build_volume() is read back, the Mist
+        # pass gets the fitted depth / falloff, the volume is hidden; a volume with an unknown graph keeps 8 km
+        script = textwrap.dedent(f"""
+            import importlib.util, json
+            import bpy
+            sp = importlib.util.spec_from_file_location("mist", {str(BL / 'mist.py')!r})
+            mist = importlib.util.module_from_spec(sp); sp.loader.exec_module(mist)
+            sc = bpy.context.scene
+            cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam)
+            cam.location = (0, 0, 7); sc.camera = cam
+            bpy.context.view_layer.update()
+            out = {{}}
+            for recipe in ("final", "cheap"):
+                ob = mist.build_volume(sc, dict(mist.DEFAULTS, recipe=recipe, density=0.0007, height=140.0),
+                                       ([-1300.0, -200.0, -20.0], [1300.0, 1900.0, 520.0]))
+                bpy.context.view_layer.update()
+                out[recipe] = mist.volume_optics(sc, [ob])
+                if recipe == "final":
+                    r = mist.apply(sc, "compositor", say=lambda m: None)
+                    ms = sc.world.mist_settings if sc.world else None
+                    out["apply"] = {{"r": r, "hidden": ob.hide_render, "pass": sc.view_layers[0].use_pass_mist,
+                                    "world": [ms.start, ms.depth, ms.falloff] if ms else None}}
+                bpy.data.objects.remove(ob)
+            ob = mist.build_volume(sc, dict(mist.DEFAULTS, recipe="cheap"), ([-10, -10, 0], [10, 10, 10]))
+            nt = ob.data.materials[0].node_tree
+            pv = next(n for n in nt.nodes if n.bl_idname == "ShaderNodeVolumePrincipled")
+            ramp = nt.nodes.new("ShaderNodeValToRGB")
+            nt.links.new(pv.inputs["Density"].links[0].from_socket, ramp.inputs[0])
+            nt.links.new(ramp.outputs[0], pv.inputs["Density"])
+            out["unknown"] = mist.volume_optics(sc, [ob])
+            out["unknown_apply"] = mist.apply(sc, "compositor", say=lambda m: None)
+            print("RESULT " + json.dumps(out))
+            """)
+        r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python-exit-code", "1", "--python-expr", script],
+                           capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+        res = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("RESULT "))[7:])
+        f, c = res["final"], res["cheap"]
+        for d, noise in ((f, True), (c, False)):
+            self.assertAlmostEqual(d["density"], 0.0007, places=8)       # (float32 socket)
+            self.assertEqual((d["height"], d["noise"]), (140.0, noise))
+        self.assertAlmostEqual(f["sigma"], 0.0007 * math.exp(-7 / 140) * 0.5, places=7)
+        self.assertAlmostEqual(c["sigma"], 2 * f["sigma"], places=7)
+        self.assertAlmostEqual(f["reach"], math.hypot(1300, 1900), delta=0.2)
+        a = res["apply"]
+        self.assertEqual((a["r"]["depth_source"], a["r"]["falloff"], a["r"]["hidden"]), ("volume", "LINEAR", ["film_mist"]))
+        self.assertTrue(a["hidden"] and a["pass"])
+        if a["world"]:
+            self.assertEqual(a["world"][2], "LINEAR")
+            self.assertAlmostEqual(a["world"][1], a["r"]["depth"], delta=0.5)
+        self.assertLess(a["r"]["depth"], 2400)
+        self.assertIsNone(res["unknown"])
+        self.assertEqual((res["unknown_apply"]["depth_source"], res["unknown_apply"]["depth"]), ("default", 8000.0))
 
     def test_lod_default_profile_and_scene_mode_preset(self):
         # #155: no preset -> LOD off (the file's look is kept); with a preset -> auto. scene_mode applies --preset

@@ -141,12 +141,15 @@ class Job:
     """One render into an empty --out: Blender command, frames, sizes, encode plan."""
 
     def __init__(self, a, bl, cmd_extra, frames, spec_size, preset, passes=(), masks=0, total=None, label="render",
-                 engine=None, fps=24):
+                 engine=None, fps=24, mask_ids=(), source=None):
         self.a, self.bl, self.extra, self.frames, self.fps = a, bl, list(cmd_extra), list(frames), fps
         self.spec_size = tuple(int(x) for x in spec_size) if spec_size else None
         self.preset, self.passes, self.masks, self.label = preset, list(passes), masks, label
         self.total = total or len(self.frames)
         self.engine = engine
+        self.mask_ids = list(mask_ids)          # ids of the masked assets (a shot3d render): the mask/<id>/ folders
+        self.source = os.path.abspath(source) if source else None    # the spec or the .blend (journal, --resume)
+        self.resume = bool(getattr(a, "resume", False))
         self.rsize = rp.render_size(preset, self.spec_size) if (preset and self.spec_size) else self.spec_size
         self.upscale = bool(preset and self.spec_size and rp.needs_upscale(preset, self.spec_size, self.rsize))
         self.segment = getattr(a, "segment", None)
@@ -157,6 +160,9 @@ class Job:
 
     def refusals(self):
         a, bl = self.a, self.bl
+        if self.resume and (self.segment or self.delete):
+            raise bl.Refused("--resume: not with --segment / --delete-frames (their PNGs may already be gone); "
+                             "render the missing frames with --frames into a new folder")
         if self.delete and not self.segment:
             raise bl.Refused("--delete-frames needs --segment N")
         if self.segment is not None:
@@ -189,14 +195,115 @@ class Job:
         print(f"blender: {line}", flush=True)
         return need
 
-    def command(self, blender, spec_path, scene):
-        extra = list(self.extra)
+    def command(self, blender, spec_path, scene, todo=None):
+        """todo: --resume, the frames still to render (no Blender mp4: a resumed render is encoded by ffmpeg)."""
+        extra = list(self.extra) if todo is None else self.bl._journal_sig(self.extra) + ["--frames", frame_ranges(todo)]
         if self.engine:
             extra += ["--engine", self.engine]
         mp4 = os.path.join(os.path.abspath(self.a.out), "beauty.mp4")
-        if not self.no_mp4 and not self.ff and self.contiguous:
+        if todo is None and not self.no_mp4 and not self.ff and self.contiguous:
             extra += ["--mp4", mp4]
         return self.bl.command(blender, spec_path, self.a.out, extra, scene=scene)
+
+    def header(self):
+        """First line of <out>/journal.jsonl (#176): what must be the same for --resume."""
+        bl = self.bl
+        return {"tool": "tools/blender/blender.py render (fastcli)", "source": self.source,
+                "source_sha256": bl.sha256(self.source) if self.source and os.path.isfile(self.source) else None,
+                "preset": self.preset["name"] if self.preset else None,
+                "profile_sha256": rp.profile_sha256(self.preset) if self.preset else None,
+                "engine": self.engine, "args": bl._journal_sig(self.extra), "frames": self.frames,
+                "size": list(self.rsize) if self.rsize else None, "fps": self.fps}
+
+    def files(self, f):
+        return self.bl.frame_files(os.path.abspath(self.a.out), f, self.passes, self.mask_ids)
+
+    def resume_plan(self):
+        """--resume: (header, reused, todo, partial) from <out>/journal.jsonl; Refused unless the journal is of the
+        same source file (sha256), preset (name and settings hash), flags and frames, and the render did not finish.
+        A frame is kept only when the journal names it and every PNG of it is complete."""
+        bl, out = self.bl, self.a.out
+        header, done = bl.read_journal(out)
+        if header is None:
+            raise bl.Refused(f"--resume: {os.path.join(out, bl.JOURNAL)} missing or unreadable (only renders started "
+                             "by this blender.py can be resumed)")
+        if os.path.isfile(os.path.join(out, "render.json")):
+            raise bl.Refused(f"--resume: {out} has a render.json: that render finished, nothing to resume")
+        want = self.header()
+        if "source_sha256" not in header:
+            raise bl.Refused(f"--resume: the journal in {out} is of a render without --scene/--preset: resume it "
+                             "with the same flags")
+        if header.get("source_sha256") != want["source_sha256"]:
+            raise bl.Refused(f"--resume: {self.source} changed since the render started (sha256 differs): render anew")
+        if header.get("preset") != want["preset"]:
+            raise bl.Refused(f"--resume: preset {header.get('preset')!r} in the journal, {want['preset']!r} now")
+        if header.get("profile_sha256") != want["profile_sha256"]:
+            raise bl.Refused(f"--resume: preset {want['preset']} changed since the render started (profile_sha256 "
+                             "differs): render anew")
+        if header.get("args") != want["args"] or header.get("frames") != want["frames"] \
+                or header.get("engine") != want["engine"]:
+            raise bl.Refused("--resume: the flags or frames differ from the interrupted render "
+                             f"(journal: {' '.join(header.get('args') or [])} · {len(header.get('frames') or [])} frames)")
+        reused = [f for f in self.frames if f in done and all(bl.png_complete(p) for p in self.files(f))]
+        keep = set(reused)
+        todo = [f for f in self.frames if f not in keep]
+        partial = [p for f in todo for p in self.files(f) if os.path.exists(p)]
+        return header, reused, todo, partial
+
+    def run_resume(self, spec_path, scene, hook):
+        """--resume (#176): render only the frames the journal does not show complete, into the same folder; a cut
+        frame's files are renamed *.partial first, nothing is deleted. render.json lists every frame + `resumed`;
+        the mp4 is encoded over all frames (ffmpeg; none without it). -> (render.json dict, review renders)."""
+        a, bl = self.a, self.bl
+        out = os.path.abspath(a.out)
+        header, reused, todo, partial = self.resume_plan()
+        print(f"blender: resume {a.out}: {len(reused)} frame(s) kept, {len(todo)} to render"
+              + (f" ({frame_ranges(todo)})" if todo else "")
+              + (f", {len(partial)} cut file(s) set aside" if partial else ""), flush=True)
+        blender = bl.blender_or_fail(a.dry_run)
+        if a.dry_run:
+            if todo:
+                cmd = self.command(blender, spec_path, scene, todo)
+                print(" ".join(f'"{c}"' if " " in c else c for c in cmd))
+            return None, []
+        aside = []
+        for p in partial:
+            aside.append(bl._keep_aside(p))
+            print(f"blender: cut frame set aside -> {aside[-1]}", flush=True)
+        journal = bl.Journal(out)
+        journal.resumed({"reused": len(reused), "todo": todo, "set_aside": len(partial)})
+        info = {"tool": header.get("tool"), "size": header.get("size"), "fps": header.get("fps"),
+                "engine": None, "device": None, "preset": header.get("preset"), "mean_seconds_per_frame": None,
+                "seconds_per_frame": []}
+        if todo:
+            with bl.gpu_turn(a, hook):
+                rc, built, tail = bl.run_blender(self.command(blender, spec_path, scene, todo), a.timeout, hook,
+                                                 on_frame=journal.frame)
+            if rc != 0:
+                raise bl.Failed(f"Blender exited with {rc}:\n" + "\n".join(tail[-15:]))
+            try:
+                with open(os.path.join(out, "render.json"), encoding="utf-8") as f:
+                    info = json.load(f)
+            except (OSError, ValueError):
+                raise bl.Failed(f"Blender finished but wrote no readable {os.path.join(out, 'render.json')}")
+            bl.check_device(info, self.label)
+        missing = [f for f in self.frames if not all(bl.png_complete(p) for p in self.files(f))]
+        if missing:
+            if os.path.isfile(os.path.join(out, "render.json")):     # not a finished render: --resume may go on
+                bl._keep_aside(os.path.join(out, "render.json"))
+            raise bl.Failed(f"--resume: frames still incomplete after the render: {missing[:10]}")
+        info["frames"] = [self.frames[0], self.frames[-1]] if self.contiguous or len(self.frames) == 1 else self.frames
+        info["frames_rendered"] = todo
+        info["resumed"] = {"reused": reused if len(reused) <= 50 else [reused[0], reused[-1]],
+                           "reused_count": len(reused), "rendered": len(todo),
+                           "set_aside": [os.path.relpath(p, out).replace(os.sep, "/") for p in aside],
+                           "journal": bl.JOURNAL}
+        vf = fr.upscale_filter(self.spec_size) if self.upscale else None
+        info["mp4"] = self.encode(dict(info, mp4=None), out, vf, None) if self.ff else None
+        info["output_size"] = list(self.spec_size) if (self.upscale and info["mp4"]) else info.get("size")
+        info["upscale"] = vf if (self.upscale and info["mp4"]) else None
+        bl.write_json(os.path.join(out, "render.json"), info)
+        return info, [bl.render_entry(out, info, self.label)]
 
     def run(self, spec_path, scene, hook):
         """Render (GPU lock), then encode/verify. -> (render.json dict, review renders) or (None, []) on --dry-run."""
@@ -215,6 +322,7 @@ class Job:
         os.makedirs(a.out, exist_ok=True)
         out = os.path.abspath(a.out)
         vf = fr.upscale_filter(self.spec_size) if self.upscale else None
+        journal = self.bl.Journal(out, dict(self.header(), started=time.strftime("%Y-%m-%dT%H:%M:%S")))   # #176
         enc = None
         if self.segment:
             enc = fr.SegmentEncoder(self.ff, os.path.join(out, "beauty"), self.frames, self.fps,
@@ -224,7 +332,11 @@ class Job:
             with bl.gpu_turn(a, hook):
                 if enc:
                     enc.start()
-                rc, built, tail = bl.run_blender(cmd, a.timeout, hook, on_frame=enc.on_frame if enc else None)
+                def on_frame(frame, i=None, n=None):
+                    journal.frame(frame)
+                    if enc:
+                        enc.on_frame(frame, i, n)
+                rc, built, tail = bl.run_blender(cmd, a.timeout, hook, on_frame=on_frame)
         except BaseException:
             if enc:
                 enc.stop()
@@ -277,6 +389,15 @@ class Job:
         return {"file": "beauty.mp4", "encoder": "ffmpeg", "segments": 0, "decoded_frames": got, "deleted_frames": 0}
 
 
+def frame_ranges(frames):
+    """--frames text both scene.py (spec.parse_frames) and blendscene.py read: "A:B" for one run of consecutive
+    frames, else "A,B,C"."""
+    frames = list(frames)
+    if len(frames) > 1 and frames == list(range(frames[0], frames[-1] + 1)):
+        return f"{frames[0]}:{frames[-1]}"
+    return ",".join(str(f) for f in frames)
+
+
 def _say_done(info, out, n):
     size = info.get("output_size") or info.get("size") or ["?", "?"]
     print(f"rendered {n} frames {info['size'][0]}x{info['size'][1]}"
@@ -303,19 +424,36 @@ def render_fast(a, shot, bl):
         passes = [] if pa == "none" else pa.split(",")
     preset = _preset(a, bl)
     engine = (preset["engine"] if preset and preset["engine"] in bl.spec.ENGINES else None) or a.engine or shot["engine"]
-    masks = sum(1 for x in shot["assets"] if x.get("mask", True))
+    mask_ids = [x["id"] for x in shot["assets"] if x.get("mask", True)]
     stem = os.path.splitext(os.path.basename(a.spec))[0]
-    job = Job(a, bl, extra, frames, (W, H), preset, passes, masks, label=stem, engine=engine, fps=fps)
+    job = Job(a, bl, extra, frames, (W, H), preset, passes, len(mask_ids), label=stem, engine=engine, fps=fps,
+              mask_ids=mask_ids, source=a.spec)
     job.refusals()
-    bl.check_out_dir(a.out)
+    title = f"render {os.path.basename(a.spec)} · {len(frames)} frames" + (f" · {preset['name']}" if preset else "")
+    return _run_job(a, bl, job, a.spec, getattr(a, "scene", None), title, len(frames))
+
+
+def _run_job(a, bl, job, spec_path, scene, title, n):
+    """Claim --out and run the job, or (--resume, #176) go on in the folder of an interrupted render."""
     hook = bl.review_hook(a)
+    if job.resume:
+        with bl.resume_claim(a.out, a.dry_run):
+            info = bl.with_review(hook, title + " · resume", lambda: job.run_resume(spec_path, scene, hook))
+        if info is None:
+            return 0
+        r = info["resumed"]
+        if not info.get("mp4") and not job.no_mp4:
+            print("blender: no beauty.mp4 (" + ("frames are not contiguous" if not job.contiguous else
+                                                "ffmpeg not found: a resumed render is encoded with ffmpeg only") + ")")
+        print(f"resumed {a.out}: {r['reused_count']} frames kept, {r['rendered']} rendered"
+              + (f" on {info.get('device')}" if info.get("device") else ""))
+        return 0
+    bl.check_out_dir(a.out)
     with bl.claim_out(a.out, a.dry_run):
-        info = bl.with_review(hook, f"render {os.path.basename(a.spec)} · {len(frames)} frames"
-                              + (f" · {preset['name']}" if preset else ""),
-                              lambda: job.run(a.spec, getattr(a, "scene", None), hook))
+        info = bl.with_review(hook, title, lambda: job.run(spec_path, scene, hook))
     if info is None:
         return 0
-    _say_done(info, a.out, len(frames))
+    _say_done(info, a.out, n)
     return 0
 
 
@@ -409,7 +547,7 @@ def render_scene(a, bl):
         return _still_scene(a, bl, extra)
     if getattr(a, "passes", None):
         raise bl.Refused("--passes: a .blend renders beauty only (render a shot3d.json for passes)")
-    if a.dry_run:                       # no Blender run to read the file: frame range and size unknown
+    if a.dry_run and not getattr(a, "resume", False):    # no Blender run to read the file: range and size unknown
         frames, fps, size = [1, 2], 24, None
     else:
         first, last, fps, size = scene_frames(bl, a, path, cam)
@@ -417,19 +555,12 @@ def render_scene(a, bl):
     if a.frames:
         extra += ["--frames", a.frames]
     stem = os.path.splitext(os.path.basename(path))[0]
-    job = Job(a, bl, extra, frames, size, preset, label=stem, fps=fps)
-    if a.dry_run:
+    job = Job(a, bl, extra, frames, size, preset, label=stem, fps=fps, source=path)
+    if a.dry_run and not job.resume:
         job.contiguous = True
     job.refusals()
-    bl.check_out_dir(a.out)
-    hook = bl.review_hook(a)
-    with bl.claim_out(a.out, a.dry_run):
-        info = bl.with_review(hook, f"render {os.path.basename(path)} · {len(frames)} frames"
-                              + (f" · {preset['name']}" if preset else ""), lambda: job.run(None, a.scene, hook))
-    if info is None:
-        return 0
-    _say_done(info, a.out, len(frames))
-    return 0
+    title = f"render {os.path.basename(path)} · {len(frames)} frames" + (f" · {preset['name']}" if preset else "")
+    return _run_job(a, bl, job, None, a.scene, title, len(frames))
 
 
 def _still_scene(a, bl, extra):

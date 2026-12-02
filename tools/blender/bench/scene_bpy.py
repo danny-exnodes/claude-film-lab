@@ -553,8 +553,12 @@ def build_hair(cfg, body, coll, groups):
     oe = nt.nodes.new("ShaderNodeOutputMaterial")
     oe.target = "EEVEE"
     pb = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    pb.inputs["Base Color"].default_value = (*rgb("#4a3221"), 1.0)
-    pb.inputs["Roughness"].default_value = 0.45
+    # #184: the twin's colour is what the Cycles hair *looks like* (melanin 0.75 lit through the strands: a warm
+    # mid brown, subject mean sRGB ~(55, 43, 31) at frame 104), not the pigment: EEVEE has no scattering between
+    # strands and shadows them hard, #4a3221 came out near black. Measured on M, frames 60/104, subject SSIM vs
+    # Cycles: 0.41/0.58 -> 0.47/0.67; translucent mixes turn orange. The gate (0.80) is not reached by colour alone.
+    pb.inputs["Base Color"].default_value = (*rgb("#94663f"), 1.0)
+    pb.inputs["Roughness"].default_value = 0.65
     nt.links.new(pb.outputs[0], oe.inputs["Surface"])
     data = bpy.data.hair_curves.new("bench_hair")
     data.surface = body

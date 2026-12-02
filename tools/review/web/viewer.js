@@ -69,7 +69,7 @@ export default async function mount(root, [id], live, alive = () => true) {
   }
   if (!alive()) return {};                 // the user already left: build nothing, load no GLB
   let destroyed = false;
-  let loadToken = 0;
+  let loadToken = 0, loadTokenB = 0;      // one per model: an A/B pick must not drop a step that is still loading
   let steps = data.steps.filter((s) => s.glb);
   const query = parseViewQuery((location.hash.split('?')[1] || ''));
   const prefs = Object.assign({ bg: 'blueprint', mode: 'solid', light: 'studio', spin: true, grid: true, ruler: false,
@@ -462,8 +462,8 @@ export default async function mount(root, [id], live, alive = () => true) {
         h('span', { class: 'muted mono', text: fmtNum(Math.round(tris * (o.isInstancedMesh ? o.count : 1))) }), solo);
     });
     const all = h('button', { text: 'Hiện tất cả', onclick: () => { view.hidden.clear(); view.solo = null; applyVisible(); paintTree(); } });
-    treeBox.replaceChildren(h('div', { class: 'seg' }, all), ...rows,
-      list.length > TREE_MAX ? h('span', { class: 'muted small', text: `… và ${fmtNum(list.length - TREE_MAX)} mesh nữa` }) : null);
+    const more = list.length > TREE_MAX ? [h('span', { class: 'muted small', text: `… và ${fmtNum(list.length - TREE_MAX)} mesh nữa` })] : [];
+    treeBox.replaceChildren(h('div', { class: 'seg' }, all), ...rows, ...more);   // never null: the DOM would print "null"
   }
 
   // ---------------------------------------------------------------- loading
@@ -535,14 +535,14 @@ export default async function mount(root, [id], live, alive = () => true) {
   async function loadB(index) {
     const s = index == null ? null : steps[index];
     view.ab = s ? s.n : null;
-    const my = ++loadToken;
+    const my = ++loadTokenB;
     dropModel(B);
     B = null;
     abBox.hidden = splitLine.hidden = !s;
     if (!s) return;
     const got = await fetchModel(s, false);
     loadBar.hidden = true;
-    if (destroyed || !alive() || my !== loadToken) return;
+    if (destroyed || !alive() || my !== loadTokenB) return;
     if (!got) { hint.textContent = `Không đọc được ${s.glb}`; abSel.value = ''; abBox.hidden = splitLine.hidden = true; return; }
     B = makeModel(got.gltf, s);
     scene.add(B.root);

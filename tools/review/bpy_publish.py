@@ -88,14 +88,16 @@ def _rv():
 
 def publish_step(label, image=None, glb=None, stats=None):
     """One step. A GLB goes through glbstep like publish_glb (#157: mesh sidecar, triangle budget, the same bytes
-    twice in a row are one step); `stats` are added to glbstep's, `image` rides along."""
+    twice in a row are one step); `stats` are added to glbstep's, `image` rides along. A step that brings an image
+    or stats of its own is never dropped as a repeat (the same model with a new turntable image is a new step)."""
     try:
         rv = _rv()
         if not rv:
             return False
         if glb and os.path.isfile(str(glb)):
             kw = {"image": image} if image else {}
-            return bool(_glbstep().publish_glb(rv, label, str(glb), extra_stats=stats, **kw))
+            return bool(_glbstep().publish_glb(rv, label, str(glb), extra_stats=stats,
+                                               dedupe=not (image or stats), **kw))
         return bool(rv.step(label, glb=glb, image=image, stats=stats))
     except Exception as e:
         _say(f"step {label!r} not published ({type(e).__name__}: {e})")

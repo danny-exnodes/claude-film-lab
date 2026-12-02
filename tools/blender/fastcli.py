@@ -213,7 +213,23 @@ class Job:
                 "preset": self.preset["name"] if self.preset else None,
                 "profile_sha256": rp.profile_sha256(self.preset) if self.preset else None,
                 "engine": self.engine, "args": bl._journal_sig(self.extra), "frames": self.frames,
-                "size": list(self.rsize) if self.rsize else None, "fps": self.fps}
+                "size": list(self.rsize) if self.rsize else None, "fps": self.fps, "inputs": self.inputs()}
+
+    def inputs(self):
+        """The other files a frame depends on: the --scene .blend (path, sha256, camera) and the --camera-path file.
+        --resume refuses when one of them changed, so frames of two scenes or cameras never share a folder."""
+        a, bl, out = self.a, self.bl, {}
+        scene = getattr(a, "scene", None)
+        if scene:
+            path, cam = bl.scene_arg(scene)
+            path = os.path.abspath(path)
+            out["scene"] = os.path.normcase(path)
+            out["scene_sha256"] = bl.sha256(path) if os.path.isfile(path) else None
+            out["scene_camera"] = cam or None
+        cp = getattr(a, "camera_path", None)
+        if cp:
+            out["camera_path_sha256"] = bl.sha256(cp) if os.path.isfile(cp) else None
+        return out
 
     def files(self, f):
         return self.bl.frame_files(os.path.abspath(self.a.out), f, self.passes, self.mask_ids)
@@ -235,6 +251,9 @@ class Job:
                              "with the same flags")
         if header.get("source_sha256") != want["source_sha256"]:
             raise bl.Refused(f"--resume: {self.source} changed since the render started (sha256 differs): render anew")
+        if header.get("inputs") != want["inputs"]:
+            raise bl.Refused("--resume: the --scene file, its camera or the --camera-path file differ from the "
+                             "interrupted render (or changed since): render anew")
         if header.get("preset") != want["preset"]:
             raise bl.Refused(f"--resume: preset {header.get('preset')!r} in the journal, {want['preset']!r} now")
         if header.get("profile_sha256") != want["profile_sha256"]:

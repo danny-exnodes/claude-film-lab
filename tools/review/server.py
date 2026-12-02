@@ -1320,6 +1320,10 @@ class Store:
         """Retention: at most MAX_BUILDS builds; the least recently updated go (their rows cascade). Never `keep`."""
         self.db.execute("DELETE FROM builds WHERE id IN (SELECT id FROM builds WHERE id != ? ORDER BY updated DESC, "
                         "rowid DESC LIMIT -1 OFFSET ?)", (keep, max(0, MAX_BUILDS - 1)))
+        # the idempotency keys of a pruned build go with it: a later re-publish under the same id must be stored,
+        # not answered "duplicate" (key = build, type and key joined by line feeds)
+        self.db.execute("DELETE FROM ingest_keys WHERE substr(key, 1, instr(key, char(10)) - 1) NOT IN "
+                        "(SELECT id FROM builds)")
 
     def _prune_rows(self, table, bid, newest_first, most):
         """Retention: at most `most` rows of one build in steps/renders/jobs (the rest of `newest_first` go)."""
@@ -1395,6 +1399,10 @@ class Store:
                 if f.get("restart"):            # a new run of the same build: its old steps and jobs go
                     db.execute("DELETE FROM steps WHERE build=?", (bid,))
                     db.execute("DELETE FROM jobs WHERE build=?", (bid,))
+                    # their idempotency keys too (not the key of this very event, stored at `now`): the new run may
+                    # publish the same files again and they must be stored
+                    db.execute("DELETE FROM ingest_keys WHERE substr(key, 1, ?) = ? AND t < ?",
+                               (len(bid) + 1, bid + chr(10), now))
                     sets += ["started=?", "progress=0", "current=NULL", "message=NULL", "thumb=NULL", "finished=NULL"]
                     vals.append(now)
                     if "status" not in f:
@@ -2503,18 +2511,22 @@ class PublicHandler(Base):
             return self.send_json({"error": f"server error ({type(e).__name__})"}, 500)
 
     CACHED = ("builds", "tree", "assets", "videos", "renders")        # the heavy list routes (ApiCache)
-    CACHED_QS = ("archived", "asset", "build", "episode", "kind", "project", "shot")   # what those routes read
+    # the parameters each cached route reads (sorted); nothing else enters the cache key, so ?kind=<random> on a
+    # route that ignores it is the same entry and cannot fill the cache or hold the compute slots
+    CACHED_QS = {"builds": (), "renders": (), "tree": ("archived",), "assets": ("episode", "project"),
+                 "videos": ("asset", "build", "episode", "kind", "project", "shot")}
 
     def _api(self, path, qs):
         parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/")]
         if parts[0] in self.CACHED and (len(parts) == 1 or parts[0] == "assets"):
             # A decoded segment with a slash (/api/assets/a%2Fb) is no route; it must never share a key with the real
             # path /api/assets/a/b (cache poisoning), so it is refused and the key is the JSON of the decoded parts
-            # (unambiguous), plus only the parameters the routes read, in the fixed order of CACHED_QS: ?_=<random>
+            # (unambiguous), plus only the parameters that route reads, in the fixed order of CACHED_QS: ?_=<random>
             # cannot fill the cache and the parameter order does not matter.
             if any("/" in x or "\\" in x or "\0" in x for x in parts):
                 return self.send_json({"error": "not found"}, 404)
-            key = json.dumps([parts, [(k, qs[k][0]) for k in self.CACHED_QS if qs.get(k)]], ensure_ascii=True)
+            reads = self.CACHED_QS[parts[0]] if len(parts) == 1 else ()
+            key = json.dumps([parts, [(k, qs[k][0]) for k in reads if qs.get(k)]], ensure_ascii=True)
             if len(key) > 600:
                 return self.send_json({"error": "query too long"}, 400)
             got = self.app.api_cache.get(self.app.data_rev(), key, lambda: self._api_data(parts, qs))

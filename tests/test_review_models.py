@@ -275,6 +275,9 @@ class TestBpyPublish(BpyPublishCase):
             st = new[0]["stats"]
             self.assertEqual((st["note"], st["budget"], new[0]["glb"]), ("tay", "ok", "shk-step/part_v01.glb"))
             self.assertIn("rendered_tris", st)
+            # the same model with stats (or an image) of its own is a new step, never dropped as a repeat
+            self.assertTrue(rp.publish_step("phần v1 duyệt", glb=str(path), stats={"note": "duyệt"}))
+            self.assertEqual([s["label"] for s in self.fake.of("step")[before:]], ["phần v1", "phần v1 duyệt"])
         with mock.patch.dict(sys.modules, self.fakes()), \
                 mock.patch.dict(os.environ, {"FILM_REVIEW_URL": f"http://127.0.0.1:{free_port()}",
                                              "FILM_REVIEW_BUILD": "off-b"}), mock.patch("sys.stderr"):

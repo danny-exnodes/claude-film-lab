@@ -180,9 +180,11 @@ class TestCompositorMistFit(unittest.TestCase):
         fit = self.mist.fit_compositor(0.002, 20000.0)
         self.assertEqual((fit["depth"], fit["falloff"]), (1000.0, "INVERSE_QUADRATIC"))
         self.assertAlmostEqual(fit["strength"], 1 - math.exp(-2), places=3)
-        for dist in (100.0, 300.0, 600.0, 1000.0):          # 2x - x^2 follows 1 - exp(-sigma d) within 6 %
+        # Blender's INVERSE_QUADRATIC is sqrt(x): within 10 % of 1 - exp(-sigma d) here, LINEAR is off by up to 20 %
+        for dist in (100.0, 300.0, 600.0, 1000.0):
             x = dist / fit["depth"]
-            self.assertAlmostEqual((2 * x - x * x) * fit["strength"], 1 - math.exp(-0.002 * dist), delta=0.06)
+            self.assertAlmostEqual(math.sqrt(x) * fit["strength"], 1 - math.exp(-0.002 * dist), delta=0.10)
+        self.assertGreater(abs(0.3 * fit["strength"] - (1 - math.exp(-0.002 * 300.0))), 0.15)
         self.assertEqual(self.mist.fit_compositor(0.002, None)["depth"], 1000.0)
 
     def test_no_density_is_refused(self):
@@ -697,6 +699,18 @@ class TestResumeFast(FastCase):
         self.assertEqual(code, 0, so + err)
         self.assertEqual(self.opt(self.calls()[-1], "--frames"), "3,9,10")
         self.assertEqual(self.render_json(self.out)["mp4"]["decoded_frames"], 12)
+
+    def test_resume_refuses_another_camera_or_an_edited_camera_path(self):
+        # frames of two cameras (or of two camera paths) must never share a folder and an mp4
+        head = lambda: json.loads((self.out / self.bl.JOURNAL).read_text(encoding="utf-8").splitlines()[0])
+        self.interrupt_after(6)
+        self.assertEqual(head()["inputs"]["scene_sha256"], self.bl.sha256(str(self.blend)))
+        self.assertIsNone(head()["inputs"]["scene_camera"])
+        cmd = ["render", "--scene", f"{self.blend}#CamB", "--out", self.out, "--preset", "cycles-fast2", "--resume"]
+        code, so, err = self.run_cli(*cmd)
+        self.assertEqual(code, 2, so + err)
+        self.assertIn("camera", err)
+        self.assertFalse(list((self.out / "beauty").glob("*.partial")), "refused before anything is set aside")
 
     def test_resume_refusals_start_no_render(self):
         self.interrupt_after(4)

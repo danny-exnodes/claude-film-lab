@@ -309,8 +309,10 @@ def main():
     say(f"scene built: {W}x{H} {fps:g} fps, {len(frames)} of {sc.frame_end - sc.frame_start + 1} frames, "
         f"engine {sc.render.engine} ({device}), file {os.path.basename(blend)}, camera {cam.name}")
     wb_view = None
-    if preset and not (a.no_render or a.mask_only):      # #187: Workbench playblast of a Cycles-lit file
-        sc.frame_set(frames[len(frames) // 2])
+    if preset and preset.get("auto_exposure") and not (a.no_render or a.mask_only):   # #187: Workbench playblast
+        # the probe frame is the middle of the scene's range, not of this run's --frames: a resumed render, a frame
+        # subset and every segment of one clip get the same exposure
+        sc.frame_set((sc.frame_start + sc.frame_end) // 2)
         wb_view = rp.workbench_exposure(bpy, sc, preset, os.path.join(out, "exposure_probe.png"), say)
     times = []
     t_all = time.perf_counter()

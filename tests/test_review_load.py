@@ -59,7 +59,20 @@ class TestApiCache(ServerCase):
         self.assertEqual(self.get("/api/builds/shk-huy")[0], 200)
         self.assertEqual(self.get("/api/builds/none")[0], 404)
         self.assertEqual(self.request("HEAD", "/api/tree")[2], b"")
-        self.assertEqual(self.get("/api/tree?" + "project=" + "a" * 700)[0], 400)
+        self.assertEqual(self.get("/api/videos?" + "project=" + "a" * 700)[0], 400)
+
+    def test_a_parameter_the_route_does_not_read_is_no_new_entry(self):
+        # /api/builds reads no parameter and /api/tree only `archived`: ?kind=<random> must not fill the cache
+        # or keep the compute slots busy
+        self.ok({"type": "build", "build": "shk-huy", "title": "Huy", "project": "shk"})
+        self.get("/api/builds")
+        self.get("/api/tree")
+        size, misses = self.stats()["size"], self.stats()["misses"]
+        for i in range(6):
+            self.assertEqual(self.get(f"/api/builds?kind=x{i}&project=p{i}")[0], 200)
+            self.assertEqual(self.get(f"/api/tree?kind=x{i}&shot=s{i}")[0], 200)
+        st = self.stats()
+        self.assertEqual((st["size"], st["misses"]), (size, misses))
 
     def test_an_encoded_slash_cannot_poison_another_path(self):
         """/api/assets/shk%2Fhuy decodes to one segment 'shk/huy': it is refused before the cache and never shares
@@ -187,6 +200,23 @@ class TestIdempotencyKey(ServerCase):
         code, r = self.post({"type": "render", "build": "b1", "label": "r", "video": "b1/a.mp4"},
                             headers={KEY: "k-0123456789abcdef"})
         self.assertEqual((code, r.get("duplicate")), (200, None))
+
+    def test_a_restarted_build_takes_the_same_keys_again(self):
+        # a new run of a build re-publishes the same files: its old keys must not answer "duplicate"
+        ev = {"type": "step", "build": "b1", "label": "wip"}
+        self.post(ev, headers={KEY: "k-file-0123456789"})
+        self.post({"type": "step", "build": "b9", "label": "other"}, headers={KEY: "k-file-0123456789"})
+        code, r = self.post({"type": "build", "build": "b1", "restart": True}, headers={KEY: "k-restart-000001"})
+        self.assertEqual((code, r.get("duplicate")), (200, None))
+        self.assertEqual(self.steps(), [])
+        code, r = self.post(ev, headers={KEY: "k-file-0123456789"})
+        self.assertEqual((code, r.get("duplicate")), (200, None), "stored again after the restart")
+        self.assertEqual(len(self.steps()), 1)
+        code, r = self.post({"type": "step", "build": "b9", "label": "other"}, headers={KEY: "k-file-0123456789"})
+        self.assertTrue(r.get("duplicate"), "another build's keys are untouched")
+        code, r = self.post({"type": "build", "build": "b1", "restart": True}, headers={KEY: "k-restart-000001"})
+        self.assertTrue(r.get("duplicate"), "the restart event itself is still stored once")
+        self.assertEqual(len(self.steps()), 1)
 
     def test_bad_key_and_bad_event(self):
         ev = {"type": "step", "build": "b1", "label": "wip"}

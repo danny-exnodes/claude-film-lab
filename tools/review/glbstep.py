@@ -155,9 +155,11 @@ def _fit(stats):
 
 
 def publish_glb(rv, label, glb, *, preview=None, sidecar=None, make_sidecar=True, concept=None, extra_stats=None,
-                **step_kw):
+                dedupe=True, **step_kw):
     """One step: preview (or glb) as the step's GLB, glb as stats.full_glb when a preview is given, the sidecar as
     stats.mesh, the concept as stats.concept. **step_kw goes to rv.step (asset=, pipeline_step= of newer clients).
+    dedupe=False publishes even when the bytes equal the last GLB step (the caller has something new to show with
+    the same model: an image, stats).
     -> True when the step was delivered (or the same bytes were already the last step); False otherwise."""
     tmp = None
     try:
@@ -165,7 +167,7 @@ def publish_glb(rv, label, glb, *, preview=None, sidecar=None, make_sidecar=True
         if not show or not os.path.isfile(show):
             return False
         digest = sha256(show)
-        if getattr(rv, "_glbstep_last_sha", None) == digest:
+        if dedupe and getattr(rv, "_glbstep_last_sha", None) == digest:
             return True                                    # the same bytes as the last GLB step: nothing new
         stats = stats_for(show, preview=show is not glb)
         if show is not glb:

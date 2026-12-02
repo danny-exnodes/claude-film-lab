@@ -148,17 +148,26 @@ NOISE_MEAN = 0.5            # mean of a Noise Texture's Fac that multiplies the 
 def fit_compositor(sigma, reach):
     """Mist pass settings that follow a homogeneous volume of extinction `sigma` (1/m) seen out to `reach` metres
     (where the volume box ends; None = no limit): the Mist pass saturates at `depth`, the mix at `strength`
-    = 1 - exp(-sigma * depth), what the volume hides at that distance. depth = 2 / sigma (INVERSE_QUADRATIC,
-    2x - x^2, has the slope of 1 - exp(-2x) at the camera) or the reach when the volume ends earlier; a thin volume
-    (sigma * depth < 1.5) is nearly linear in distance: LINEAR. -> {"start", "depth", "strength", "falloff"}."""
+    = 1 - exp(-sigma * depth), what the volume hides at that distance. depth = 2 / sigma (two mean free paths) or
+    the reach when the volume ends earlier. Falloff: Blender's Mist pass is x^p of the normalised distance x, with
+    p = 1 (LINEAR), 2 (QUADRATIC) or 0.5 (INVERSE_QUADRATIC, a square root: steep at the camera); the one of LINEAR
+    and INVERSE_QUADRATIC with the smaller largest error against 1 - exp(-sigma d) is taken, so a thin volume is
+    LINEAR and a dense one INVERSE_QUADRATIC (which overstates the first few percent of the depth).
+    -> {"start", "depth", "strength", "falloff"}."""
     if not sigma or sigma <= 0:
         raise MistError("mist: the volume's density must be > 0 to derive the compositor mist")
     depth = 2.0 / sigma
     if reach and reach > 0:
         depth = min(depth, float(reach))
     tau = sigma * depth
-    return {"start": 0.0, "depth": round(depth, 1), "strength": round(1.0 - math.exp(-tau), 4),
-            "falloff": "INVERSE_QUADRATIC" if tau >= 1.5 else "LINEAR"}
+    strength = 1.0 - math.exp(-tau)
+
+    def worst(power):
+        xs = [i / 32.0 for i in range(1, 33)]
+        return max(abs(x ** power * strength - (1.0 - math.exp(-tau * x))) for x in xs)
+
+    falloff = "INVERSE_QUADRATIC" if worst(0.5) < worst(1.0) else "LINEAR"
+    return {"start": 0.0, "depth": round(depth, 1), "strength": round(strength, 4), "falloff": falloff}
 
 
 def hex_rgb(h):

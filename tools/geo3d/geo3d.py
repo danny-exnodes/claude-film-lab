@@ -901,6 +901,13 @@ def cmd_models(a):
     for b in bad:
         print(f"CHECK FAILED: {b}")
     if bad:
+        # a copy that failed its check must not look "present" to the next plan or to a runner: set it aside
+        # (renamed, nothing deleted; the source is untouched)
+        for x in copied:
+            aside = x["to"] + ".failed"
+            if any(b.startswith(x["to"]) for b in bad) and os.path.isdir(x["to"]) and not os.path.exists(aside):
+                os.rename(x["to"], aside)
+                print(f"  set aside: {aside} (check it, then remove it by hand)")
         return FAILED
     if copied and not todo:
         print(f"checked: {len(copied)} copied folder(s), files and bytes as the source; lock sizes ok")

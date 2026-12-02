@@ -452,9 +452,13 @@ class TestBpySource(unittest.TestCase):
         compile(src, str(BPY), "exec")
         for needle in ('export_animation_mode="ACTIONS"', "export_gpu_instances", "export_draco_mesh_compression_enable",
                        "export_meshopt_compression_enable", "new_from_object", "export_skins=bool(animated)",
-                       "# r4-dedupe: blender-motion motion_bpy.action_fcurves", '"label_vi"', "remove_doubles",
+                       "return _motion_bpy().action_fcurves(action)", '"label_vi"', "remove_doubles",
                        '"VOXEL"'):
             self.assertIn(needle, src)
+        # #157: the F-curve reader is motion_bpy's, not a private copy (no layers > strips > channelbags loop here)
+        self.assertNotIn("r4-dedupe", src)
+        self.assertNotIn("channelbags\", None)", src)
+        self.assertEqual(src.count("def action_fcurves("), 1)
         self.assertNotIn("render.render", src, "never renders")
         self.assertNotIn("save_as_mainfile", src, "never saves the .blend")
         wsrc = (REPO / "tools" / "blender" / "web_glb.py").read_text(encoding="utf-8")

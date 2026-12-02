@@ -260,6 +260,21 @@ class TestBpyPublish(BpyPublishCase):
             self.assertEqual({s["build"] for s in steps}, {"shk-uyen-so"})
             self.assertEqual(steps[0]["stats"]["fingerprint"], "fp1")
             self.assertRegex(steps[0]["stats"]["mesh"], r"^shk-uyen-so/scene-\d{8}-\d{6}(-\d+)?_mesh\.json$")
+        # #157: a GLB given to publish_step is a glbstep step too (budget + sidecar stats; same bytes once)
+        with mock.patch.dict(sys.modules, self.fakes()), mock.patch.dict(os.environ, {"FILM_REVIEW_BUILD": "shk-step"}):
+            rp = load("review/bpy_publish.py", "film_bpy_publish_step")
+            g = Glb()
+            g.node(g.mesh(*box()))
+            path = self.tmp / "part_v01.glb"
+            g.write(str(path))
+            before = len(self.fake.of("step"))
+            self.assertTrue(rp.publish_step("phần v1", glb=str(path), stats={"note": "tay"}))
+            self.assertTrue(rp.publish_step("phần v1 lại", glb=str(path)), "the same bytes: True, no second step")
+            new = self.fake.of("step")[before:]
+            self.assertEqual([s["label"] for s in new], ["phần v1"])
+            st = new[0]["stats"]
+            self.assertEqual((st["note"], st["budget"], new[0]["glb"]), ("tay", "ok", "shk-step/part_v01.glb"))
+            self.assertIn("rendered_tris", st)
         with mock.patch.dict(sys.modules, self.fakes()), \
                 mock.patch.dict(os.environ, {"FILM_REVIEW_URL": f"http://127.0.0.1:{free_port()}",
                                              "FILM_REVIEW_BUILD": "off-b"}), mock.patch("sys.stderr"):

@@ -154,19 +154,28 @@ def with_dependencies(objects):
 
 
 # --- animation ---------------------------------------------------------------------------------------------------------
-def action_fcurves(action):  # r4-dedupe: blender-motion motion_bpy.action_fcurves
-    """Every F-curve of an action: Blender 5 layered actions (layers > strips > channelbags) and the legacy list."""
-    out = []
-    for layer in getattr(action, "layers", None) or []:
-        for strip in getattr(layer, "strips", None) or []:
-            for bag in getattr(strip, "channelbags", None) or []:
-                out.extend(bag.fcurves)
-    if not out:
+def _motion_bpy():
+    """tools/blender/motion_bpy.py, loaded once by path under the module key its other users share (scene.py,
+    motion_probe.py: film_blender_motion_bpy)."""
+    key = "film_blender_motion_bpy"
+    mod = sys.modules.get(key)
+    if mod is None:
+        import importlib.util
+        sp = importlib.util.spec_from_file_location(key, os.path.join(HERE, "motion_bpy.py"))
+        mod = importlib.util.module_from_spec(sp)
+        sys.modules[key] = mod
         try:
-            out.extend(action.fcurves)
-        except (AttributeError, RuntimeError):
-            pass
-    return out
+            sp.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(key, None)
+            raise
+    return mod
+
+
+def action_fcurves(action):
+    """Every F-curve of an action: motion_bpy.action_fcurves, the lab's one reader of Blender 5 layered actions
+    (layers > strips > channelbags) and of the legacy action.fcurves (#157; no private copy here)."""
+    return _motion_bpy().action_fcurves(action)
 
 
 def has_animation(objects):

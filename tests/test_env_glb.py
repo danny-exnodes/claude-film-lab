@@ -61,6 +61,28 @@ class TestEnvGlb(TmpDirCase, unittest.TestCase):
         # write_glb goes through meshcheck.write_glb (normalized uint8 colours): back within one step of 1/255
         np.testing.assert_allclose(part["color"][:, :4], col, atol=1 / 255 + 1e-9)
 
+    def test_one_writer_no_private_copy(self):
+        """#157: write_glb is meshcheck.write_glb (no fallback copy); write_parts is the multi-part writer; neither
+        replaces a file."""
+        V = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], float)
+        F = np.array([[0, 1, 2]])
+        calls = []
+        real = glb.meshcheck().write_glb
+        with mock.patch.object(glb.meshcheck(), "write_glb", lambda *a, **kw: (calls.append(kw), real(*a, **kw))[1]):
+            glb.write_glb(str(self.tmp / "one.glb"), V, F)
+        self.assertEqual(len(calls), 1)
+        with self.assertRaises(FileExistsError):
+            glb.write_glb(str(self.tmp / "one.glb"), V, F)
+        two = self.tmp / "two.glb"
+        glb.write_parts(str(two), [{"V": V, "F": F}, {"V": V + 2, "F": F, "color": np.ones((3, 3)) * 0.5}])
+        parts = glb.read(str(two))
+        self.assertEqual((len(parts), glb.counts(parts)), (2, {"verts": 6, "tris": 2}))
+        with self.assertRaises(FileExistsError):
+            glb.write_parts(str(two), [{"V": V, "F": F}])
+        src = (helpers.TOOLS / "env" / "glb.py").read_text(encoding="utf-8")
+        self.assertNotIn("r4-dedupe", src)
+        self.assertNotIn("_write_parts_private", src)
+
 
 class TestEnvOutputs(TmpDirCase, unittest.TestCase):
     def test_relative_out_outside_the_lab_is_refused(self):

@@ -160,7 +160,7 @@ export function actionLabel(name, labels = {}) {
   return s ? s[0].toUpperCase() + s.slice(1) : 'Chuyển động';
 }
 
-const VIEW_KEYS = ['action', 'speed', 'cam', 'mode', 'step', 'ab', 'loop'];
+const VIEW_KEYS = ['action', 'speed', 'cam', 'mode', 'step', 'ab', 'loop', 'ortho'];
 const CAMS = ['front', 'side', 'top', '34'];
 const LOOPS = ['repeat', 'once', 'pingpong'];
 
@@ -178,6 +178,8 @@ export function parseViewQuery(query) {
     else if (k === 'step' || k === 'ab') { const x = Number(v); if (Number.isInteger(x) && x > 0) out[k] = x; }
     else if (k === 'cam') { if (CAMS.includes(v)) out.cam = v; }
     else if (k === 'loop') { if (LOOPS.includes(v)) out.loop = v; }
+    else if (k === 'ortho') { if (v === '1') out.ortho = 1; }
+    else if (k === 'mode') { if (VIEW_MODES.some(([m]) => m === v)) out.mode = v; }
     else if (v && v.length <= 120) out[k] = v;
   }
   return out;
@@ -283,4 +285,91 @@ export function fmtLen(m) {
 // Camera direction of a named view, from the target towards the camera (glTF: +Z is the front of a Hunyuan blank).
 export function cameraDir(name) {
   return { front: [0, 0, 1], side: [1, 0, 0], top: [0, 1, 0.0001], '34': [0.65, 0.35, 0.75] }[name] || [0.6, 0.35, 1];
+}
+
+// ------------------------------------------------------------------ viewer modes of #78 (pure parts)
+// [key, Vietnamese label] of every display mode of the model viewer, in button order.
+export const VIEW_MODES = [
+  ['solid', 'Đặc'], ['wire', 'Khung dây'], ['wireover', 'Dây trên khối'], ['normals', 'Pháp tuyến'], ['clay', 'Đất sét'],
+  ['uv', 'UV checker'], ['errors', 'Lỗi lưới'], ['base', 'Màu gốc'], ['rough', 'Độ nhám'], ['nmap', 'Normal map'],
+  ['vcol', 'Màu đỉnh'],
+];
+
+// The material property that holds the texture a channel mode shows.
+export function channelMap(mode) {
+  return { base: 'map', rough: 'roughnessMap', nmap: 'normalMap' }[mode] || null;
+}
+
+// Colour [r, g, b] (0..255) of the UV checker at (u, v): `cells` x `cells` squares, light/dark alternating, the hue
+// follows u (red -> blue) and the brightness v, so a flipped, stretched or tiled UV island is seen at once.
+export function uvCheckerColor(u, v, cells = 8) {
+  const cu = Math.min(cells - 1, Math.max(0, Math.floor(u * cells)));
+  const cv = Math.min(cells - 1, Math.max(0, Math.floor(v * cells)));
+  const dark = (cu + cv) % 2 === 1;
+  const [r, g, b] = hsl((cu / cells) * 0.66, 0.55, (dark ? 0.3 : 0.62) + 0.12 * (cv / Math.max(1, cells - 1)));
+  return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+}
+
+// Clipping plane across a box: axis 0|1|2, t in 0..1 from min to max, flip keeps the other side.
+// -> {normal: [x, y, z], constant, at}: a point p is KEPT when normal . p + constant >= 0 (three.js Plane).
+export function clipPlane(box, axis = 0, t = 0.5, flip = false) {
+  const a = [0, 1, 2].includes(axis) ? axis : 0;
+  const k = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0.5));
+  const at = box.min[a] + (box.max[a] - box.min[a]) * k;
+  const normal = [0, 0, 0];
+  normal[a] = flip ? 1 : -1;
+  return { normal, constant: flip ? -at : at, at };
+}
+
+// Scissor rectangles [x, y, w, h] (pixels, origin bottom-left) of an A/B split at t (0..1 of the width): A left, B right.
+export function splitRects(width, height, t = 0.5) {
+  const w = Math.max(1, Math.round(width)), hgt = Math.max(1, Math.round(height));
+  const x = Math.min(w - 1, Math.max(1, Math.round(w * Math.min(1, Math.max(0, t)))));
+  return { a: [0, 0, x, hgt], b: [x, 0, w - x, hgt], x };
+}
+
+// Ticks of a height ruler: a step of 1, 2 or 5 x 10^k that gives at most `most` ticks. -> {step, ticks: [heights]}
+export function rulerTicks(height, most = 10) {
+  const hgt = Math.max(0, Number(height) || 0);
+  if (hgt <= 0) return { step: 0, ticks: [] };
+  let step = Math.pow(10, Math.floor(Math.log10(hgt / most)));
+  for (const m of [1, 2, 5, 10]) { if (hgt / (step * m) <= most) { step *= m; break; } }
+  const ticks = [];
+  for (let i = 0; i * step <= hgt + 1e-9; i++) ticks.push(Math.round(i * step * 1e6) / 1e6);
+  return { step, ticks };
+}
+
+// Rows of the Thống kê panel from a step's stats (glbstep.py: mesh_summary of the sidecar, budget, stray, iou):
+// [{label, text, cls}] with cls '' | 'warn' | 'bad'.
+export function meshRows(stats) {
+  const s = stats || {};
+  const rows = [];
+  const num = (x) => Number(x).toLocaleString('vi-VN');
+  if (s.rendered_tris != null) {
+    const b = s.budget || budgetClass(s.rendered_tris);
+    rows.push({ label: 'Tam giác vẽ', text: num(s.rendered_tris), cls: b === 'refuse' ? 'bad' : b === 'warn' ? 'warn' : '' });
+  }
+  if (s.instances) rows.push({ label: 'Instance', text: num(s.instances), cls: '' });
+  if (s.glb_bytes != null) rows.push({ label: s.preview ? 'File (bản nhẹ)' : 'File', text: fmtMB(s.glb_bytes), cls: '' });
+  if (s.full_bytes != null) rows.push({ label: 'Bản đầy đủ', text: fmtMB(s.full_bytes), cls: '' });
+  if (s.stray) rows.push({ label: 'Đỉnh lạc', text: 'có (khung theo phần chính)', cls: 'warn' });
+  const m = s.mesh_summary;
+  if (m && typeof m === 'object') {
+    const cnt = (label, v, cls) => { if (v != null) rows.push({ label, text: num(v), cls: v > 0 ? cls : '' }); };
+    cnt('Cạnh hở', m.boundary_edges, 'bad');
+    cnt('Cạnh non-manifold', m.non_manifold_edges != null ? m.non_manifold_edges : m.overshared_edges, 'bad');
+    cnt('Tam giác suy biến', m.degenerate_tris, 'warn');
+    if (m.islands != null) rows.push({ label: 'Khối rời', text: num(m.islands), cls: m.islands > 1 ? 'warn' : '' });
+    if (m.watertight != null) rows.push({ label: 'Kín', text: m.watertight ? 'có' : 'không', cls: m.watertight ? '' : 'warn' });
+    if (m.has_uv != null) rows.push({ label: 'UV', text: m.has_uv ? 'có' : 'không', cls: m.has_uv ? '' : 'warn' });
+  }
+  if (typeof s.iou === 'number') rows.push({ label: 'IoU bóng ↔ concept', text: s.iou.toFixed(3), cls: s.iou < 0.5 ? 'warn' : '' });
+  if (typeof s.mesh_note === 'string' && s.mesh_note) rows.push({ label: 'Ghi chú lưới', text: s.mesh_note.slice(0, 80), cls: '' });
+  return rows;
+}
+
+// Isolate: which meshes stay visible. ids: all mesh ids; hidden: Set of ids switched off; solo: one id or null.
+export function visibleSet(ids, hidden, solo) {
+  if (solo != null && ids.includes(solo)) return new Set([solo]);
+  return new Set(ids.filter((i) => !(hidden && hidden.has(i))));
 }

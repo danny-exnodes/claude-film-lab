@@ -427,3 +427,35 @@ Sinh từ báo cáo của đội agent (11 lượt kiểm toán, 10 gói triển
   Mỏ đá chỉ được đổi lớp trong bản đồ vùng; mặt cắt của mỏ trên DEM chưa được làm mượt.
 - **#85** `plan` vẫn băm mọi file của thư mục đã gói mỗi lần (để báo STALE): thư mục rất lớn (nhiều GB `.blend`) làm `plan`
   chậm; có thể thêm bộ nhớ đệm mtime/size sau.
+
+<!-- w3:docs -->
+## Đợt 3 – issue v1.7.0 (#97, #98, #100, #101, #102, #108–#110, #112, #113, #165): việc còn lại
+
+- **#100** Mốc 768p 192 khung của `h3_estimate` (`tools/comfy/comfy.py`, `H3_ANCHORS`) vẫn là 2 700 s tạm; đo thật
+  2026-11-29 là 1 601,5 s (`docs/knowledge/benchmarks-v1.md`). Mốc 480p chỉ có 124 khung (log Desktop); 480p 8 s đo 420 s.
+  Cập nhật mốc = hạn tự động sát hơn (hiện an toàn: hạn 8 100 s).
+- **#102** Chưa có spconv build CUDA ≥ 12.8 (hoặc shim thuần torch) nên P3-SAM/X-Part và bước skin của UniRig vẫn bị
+  `cuda_check` chặn trên máy chủ lab; chưa có lần smoke test `--watched` nào được ghi.
+- **#98** `tools/geo3d` viết lại 2026-12-01 chưa chạy trên máy lab (README của nó); venv `omni` chưa dựng; `shims_bpy/open3d`
+  và cấu hình UniRig cục bộ chưa vào repo (#153). Bảng `docs/MODELS.md` ghi trạng thái, chưa có số đo chất lượng.
+- **#97** Chưa có một sinh vật mẫu đi trọn `mesh-clean → mesh-regions → auto-rig → project_paint` bằng lệnh của lab trên
+  máy chủ lab (cần GPU cho clay, Qwen-Edit, bake). `auto-rig --template bird|wolf|…` ghép metarig Rigify Animals và chuyển
+  trọng số qua voxel proxy (đề xuất 2026-11-30) chưa làm.
+- **#101** `blender.py mesh-check --view auto` (tự tìm góc nhìn cho IoU) chưa có. Chưa có sa bàn thật của một tập dựng bằng
+  `env.py saban|kit|scatter|corridor` + `blender.py scatter` (mới có `env.py demo`); bộ sinh nhà có nội thất và đánh giá
+  HunyuanWorld 1.0 chưa làm. Giấy phép DINOv3 (Meta) của bộ `trellis2` cần đọc trước khi dùng cho phim phát hành.
+  `tools/env/env.py` nhắc tới một README của `tools/env/` chưa có trong repo.
+- **#108** `render --preset cycles-fast2` kèm mp4 (phóng ffmpeg) và `--segment` chưa chạy thật trên máy chủ lab từ khi có
+  ffmpeg Windows (2026-12-02); số 1008 khung ≤ 50 phút của cảnh flycam là số 2026-11-30 trên cảnh đã xoá, trên bench-v2
+  mới đo 120 khung. RIFE 12 → 24 fps chưa thử.
+- **#110** `--mist compositor` cần suy `depth` từ mật độ volume bị thay (hiện 8 km mặc định: sương mất trên cảnh ~2 km).
+- **#112** Phiên MCP nền riêng cho mỗi agent (`blender --background … --command blender_mcp --port <P>`, cổng 9881–9889,
+  khoá cổng theo `FILM_AGENT`, dọn tiến trình mồ côi) vẫn là script tạm của dự án; lõi mới có `blender.py gui`,
+  `mcp-status`, `mcp-patch`, `mcp_call.py --port`. Bản vá stdin chưa báo upstream (chờ chủ lab).
+- **#113** `check_episode.py` chưa WARN khi `grade.json` của tập không qua `grade.py --check`; `docs/CONVENTIONS.md` chưa
+  ghi luật "grade đã duyệt phải chạy được bằng `grade.py`" (đã ghi ở `blender-method.md` §7). Test khớp 7 khung chuẩn chạy
+  tay trên dữ liệu dự án (0,20–0,45/255), không nằm trong bộ test (dữ liệu dự án không commit). Chỗ khác script gốc còn
+  lại: `hue_pull` tính từ hue gốc thay vì dồn lần lượt.
+- **Tài liệu** `blender-method.md` được nhắc tới các mục "Chuẩn chuyển động", "Lấy nét và rack focus", "Góc quay unwrap"
+  (§4, §6, `film-3d-artist.md`) nhưng các mục đó không có trong file trên `main`; `tools/blender/README.md` chưa liệt kê
+  các lệnh `playblast`, `bench`, `lod-*`, `gui`, `mcp-*`, `scatter`, `mesh-clean`, `mesh-regions`, `auto-rig`.

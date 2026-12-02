@@ -761,3 +761,62 @@ trạng thái và cốt lõi luôn đẩy riêng, kể cả khi nằm trong gói
 
 Không xoá, không `trash_file` gì trên Drive. Thứ không dùng nữa (bản cũ, tập huỷ, ảnh hỏng đã lỡ tải lên) chuyển vào
 `99_LuuTru/` bằng `update_file` (`parentId`), đổi tên theo §11.6 bước 3 nếu có thể trùng tên.
+
+## 12. `evidence.json` (số đo có sẵn của một shot hoặc một asset)
+
+`python tools/evidence.py <thư mục shot|asset> --out <thư mục>/evidence.json` (#240, spec V2 mục 7) gom các số đo mà công
+cụ của lab **đã ghi** vào một file; không đo lại, không GPU, không Blender, không mạng. File là dữ liệu dự án (nằm cạnh
+media trong `out/`, không commit); bản mới là `evidence_v<NN>.json`, không ghi đè.
+
+Nguyên tắc (spec 7.1): file chỉ chứa **số đo và tham chiếu file**. Không có điểm tổng và không có trường nào cho điểm;
+nhận xét của LLM không phải bằng chứng và không được ghi vào đây. Nhận xét thuộc `findings.json` của critic, mỗi phát hiện
+dẫn `id` của mục trong `evidence.json`. Thứ được mong đợi mà không có thì ghi `"status": "missing"`, không bịa số.
+
+```json
+{"schema": "film-lab/evidence", "version": 1, "tool": "tools/evidence.py", "created": "2026-12-02T09:00:00Z",
+ "subject": {"kind": "asset", "path": "D:/.../characters/<slug>/model", "name": "model"},
+ "expected": ["mesh-check", "mesh-sidecar", "motion-check", "ledger"],
+ "summary": {"found": {"mesh-check": 1, "ledger": 1}, "missing": ["mesh-sidecar", "motion-check"]},
+ "evidence": [
+  {"id": "E001", "kind": "mesh-check", "status": "found", "tool": "tools/blender/blender.py mesh-check",
+   "source": "eval/<c>_raw_v01.meshcheck.json", "source_sha256": "…", "time": "2026-12-01T15:03:28Z",
+   "time_source": "mtime", "numbers": {"stats": {"tris": 189518, "islands": 2}, "silhouette": {"iou": 0.8915}},
+   "refs": {"glb": "…", "concept": "…"}, "verdict": {"warnings": ["not watertight: …"]}},
+  {"id": "E002", "kind": "motion-check", "status": "missing", "what": "…", "how": "python tools/blender/blender.py motion-check …"}],
+ "unrecognised": {"count": 3, "files": ["mcp/q_mesh.json"]}, "skipped": []}
+```
+
+| Khoá | Nghĩa |
+|---|---|
+| `schema`, `version` | `film-lab/evidence`, `1`. Bản sau chỉ **thêm** khoá và `kind`; người đọc bỏ qua khoá/kind lạ |
+| `subject.kind` | `shot` hoặc `asset` (`--kind`, mặc định tự đoán); quyết định danh sách `expected` |
+| `expected` | các `kind` mà thiếu thì ghi `missing`: shot = `render`, `flicker`, `styleframes-compare`, `ledger`; asset = `mesh-check`, `mesh-sidecar`, `motion-check`, `ledger` |
+| `evidence[].id` | `E<NNN>` trong file này (để `findings.json` dẫn tới); không ổn định giữa hai lần chạy |
+| `evidence[].kind` | xem bảng dưới |
+| `evidence[].status` | `found` hoặc `missing` (`missing` có `what`, `how` = lệnh tạo ra số đo; không có `numbers`) |
+| `evidence[].tool` | công cụ đã ghi file nguồn (khoá `tool` của file, hoặc nhận theo hình dạng file) |
+| `evidence[].source`, `source_sha256` | file nguồn, tương đối so với `subject.path` (tuyệt đối khi nằm ngoài), và mã băm của nó |
+| `evidence[].time`, `time_source` | thời điểm đo: `content` = công cụ tự ghi trong file, `mtime` = giờ sửa file |
+| `evidence[].numbers` | số đo chép từ file nguồn (danh sách theo khung được tóm thành `n/min/max/mean`) |
+| `evidence[].refs` | file và mã băm mà số đo nói về (glb, concept, spec, scene) |
+| `evidence[].verdict` | kết luận **của chính công cụ** theo ngưỡng của nó (`ok`, `warnings`, `verified`, `drift_frames`); không phải điểm chất lượng |
+| `unrecognised` | số file JSON trong thư mục không phải số đo đã biết (liệt kê tối đa 40) |
+| `skipped` | file không đọc được hoặc quá lớn, kèm lý do |
+
+| `kind` | Nguồn | Công cụ ghi |
+|---|---|---|
+| `render` | `render.json` | `blender.py render`, `still`, `turntable` (`scene.py`, `blendscene.py`) |
+| `render-journal` | `journal.jsonl` của thư mục render | `blender.py render` |
+| `job-journal`, `segment-encode`, `concat`, `frames-compare` | `journal.jsonl`, `mp4/<seg>_v<NN>.mp4.json`, `concat/*.mp4.json`, đầu ra `compare --json` | `tools/jobs/jobs.py` |
+| `flicker`, `lod-check`, `bench` | đầu ra `--json` của `flicker`, `lod-check`; `bench.json` | `blender.py flicker`, `lod-check`, `bench` |
+| `styleframes-compare` | đầu ra `--json` lưu thành file | `tools/styleframes.py compare` |
+| `mesh-check`, `mesh-prep`, `prep` | đầu ra `--json`; `mesh_report.json`; `prep.json` | `blender.py mesh-check`, `mesh-prep` |
+| `mesh-sidecar` | `<stem>_mesh.json` cạnh GLB | `tools/blender/web_glb.py report`, `review.py publish-model` |
+| `motion-check` | `motion_check.json` | `blender.py motion-check`, `motion-test` |
+| `generation` | `<file>.png.json`, `.glb.json`, `.mp4.json` | `tools/comfy/comfy.py run` |
+| `hybrid` | `hybrid.json` | `tools/comfy/hybrid.py` |
+| `eye-check` | `hybrid_approved.json`: khung khoá chủ lab đã duyệt bằng mắt (quyết định của người, công cụ chỉ ghi lại) | `tools/comfy/hybrid.py approve` |
+| `ledger` | dòng của `ledger.csv` có `out` nằm trong thư mục (`--ledger`, hoặc `ledger.csv` trong thư mục và tối đa 4 cấp trên) | `tools/ark.py`, `comfy.py`, `blender.py` |
+
+Số đo lưu ở chỗ khác (vd. file `compare --json` trong `review/`) đưa vào bằng `--also <file|thư mục>`. `--strict` thoát 1
+khi còn mục `missing`.

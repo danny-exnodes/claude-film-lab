@@ -127,7 +127,7 @@ free_memory) so the next holder (a Blender render) gets the 16 GB VRAM (--keep-m
 consecutive comfy runs); when polling lost the server, up to LOST_WAIT (10 min) waiting for our prompt to leave
 ComfyUI's queue (else the ledger note says it may still run).
 Timeout (#100): --timeout S, else automatic: max(2400, 3 x the GPU estimate), printed before the run (H3 768p 8 s:
-estimate ~2700 s -> 8100 s; tools: h3_estimate). A job estimated over 15 min says it holds the GPU for the whole run and
+estimate 1601.5 s, measured -> ~4800 s; tools: h3_estimate, H3_ANCHORS). A job estimated over 15 min says it holds the GPU for the whole run and
 its estimate goes into gpu.owner (`python tools/gpu_run.py status` shows it).
 Server lost (#91): before POST /prompt the job writes <out>.job.json (argv with the seed pinned, inputs' sha256, the
 graph's sha256 with placeholder upload names); it is removed once the output is saved. When polling fails POLL_ERRORS
@@ -1451,12 +1451,12 @@ def hold_gpu(wid, eta=None):
 
 
 # --- estimate, timeout, job file, server-down detection, queue_and_wait (#91, #100) ----------------------------------
-# H3 GPU seconds at 20 steps on the owner's RTX 5070 Ti (setup + decode included). 768p 124 frames measured 2026-11-25
-# (713 s); 768p 192 frames ran over 40 min and was cut by the old 2400 s timeout (#100): 2700 s is a conservative
-# placeholder until it is measured (docs/BACKLOG.md); 480p 124 frames from the owner's Desktop logs. Between anchors the
-# time is interpolated log-log, outside them extrapolated with the 768p slope (~3: attention over the frames), and it
-# scales linearly with the steps (the turbo LoRA's few steps included).
-H3_ANCHORS = {"768p": [(124, 713.0), (192, 2700.0)], "480p": [(124, 235.0)]}
+# H3 GPU seconds at 20 steps on the owner's RTX 5070 Ti (setup + decode included), every anchor measured
+# (docs/knowledge/benchmarks-v1.md): 768p 124 frames 713 s (2026-11-25), 768p 192 frames 1601.5 s (h3-i2v first-last
+# frame, 2026-11-29; #231: the 2700 s placeholder is gone); 480p 124 frames 235 s (the owner's Desktop logs), 480p 192
+# frames 420 s (h3-r2v with guides, 2026-11-27). Between anchors the time is interpolated log-log, outside them
+# extrapolated with the 768p slope (~1.85), and it scales linearly with the steps (the turbo LoRA's few steps included).
+H3_ANCHORS = {"768p": [(124, 713.0), (192, 1601.5)], "480p": [(124, 235.0), (192, 420.0)]}
 H3_STEPS = 20
 TIMEOUT_FLOOR = 2400.0      # seconds: the smallest automatic --timeout (the old fixed default)
 TIMEOUT_FACTOR = 3.0        # automatic --timeout = max(TIMEOUT_FLOOR, TIMEOUT_FACTOR x estimate)

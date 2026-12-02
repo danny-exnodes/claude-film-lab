@@ -67,14 +67,22 @@ class JobCase(ComfyCase):
 
 class TestEstimateAndTimeout(JobCase):
     def test_h3_estimate_anchors(self):
+        """#231: every anchor is a measurement of docs/knowledge/benchmarks-v1.md."""
+        self.assertEqual(comfy.H3_ANCHORS, {"768p": [(124, 713.0), (192, 1601.5)], "480p": [(124, 235.0), (192, 420.0)]})
+        bench = (REPO / "docs" / "knowledge" / "benchmarks-v1.md").read_text(encoding="utf-8")
+        self.assertIn("1601,5 s GPU", bench)                                   # 768p 192 frames, 2026-11-29
+        self.assertIn("420 GPU s", bench)                                      # 480p 8 s, 2026-11-27
         self.assertEqual(comfy.h3_estimate("768p", 124, 20), 713.0)
-        self.assertGreaterEqual(comfy.h3_estimate("768p", 192, 20), 2400)
+        self.assertEqual(comfy.h3_estimate("768p", 192, 20), 1601.5)           # was the 2700 s placeholder
         self.assertEqual(comfy.h3_estimate("480p", 124, 20), 235.0)
+        self.assertEqual(comfy.h3_estimate("480p", 192, 20), 420.0)
         self.assertEqual(comfy.h3_estimate("768p", 124, 10), 356.5)            # linear in the steps
         mid = comfy.h3_estimate("768p", 158, 20)
-        self.assertTrue(713 < mid < 2700, mid)
+        self.assertTrue(713 < mid < 1601.5, mid)
+        self.assertTrue(235 < comfy.h3_estimate("480p", 158, 20) < 420)
         self.assertLess(comfy.h3_estimate("768p", 73, 20), 713)                # extrapolated down
-        self.assertGreater(comfy.h3_estimate("480p", 192, 20), 235 * 3)        # 768p's slope (~3)
+        self.assertGreater(comfy.h3_estimate("768p", 362, 20), 1601.5 * 3)     # the model's longest clip, 768p slope
+        self.assertGreater(comfy.h3_estimate("480p", 362, 20), 420 * 3)        # 480p beyond its anchors: 768p's slope
 
     def test_auto_timeout_for_768p_8s_and_an_explicit_timeout_wins(self):
         code, out, err = self.run_clip(I2V, "--seconds", "8", "--res", "768p", "--dry-run")
@@ -82,7 +90,7 @@ class TestEstimateAndTimeout(JobCase):
         self.assertIn("192 frames", out)
         m = re.search(r"timeout: auto (\d+) s", out)
         self.assertTrue(m, out)
-        self.assertGreaterEqual(int(m.group(1)), 8100)
+        self.assertEqual(int(m.group(1)), 4804)                                # 3 x 1601.5 s (measured), was 8100
         code, out, err = self.run_clip(I2V, "--seconds", "8", "--timeout", "600", "--dry-run")
         self.assertEqual(code, 0, err)
         self.assertNotIn("timeout: auto", out)

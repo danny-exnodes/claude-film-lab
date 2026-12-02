@@ -14,6 +14,7 @@ add_stable_random(), instancer_attribute(), apply_scene(), sample_camera().
 import json
 import math
 import os
+import sys
 
 FORMATS = "keyframes ({\"keyframes\": [{f, x, y, z, yaw_deg, pitch_deg, roll_deg, lens_mm}]}), points " \
           "({\"points\": [[x, y, z], ...]}), samples ({\"fps\", \"samples\": [[t, x, y, z, yaw, pitch, fov_x], ...]}) " \
@@ -177,23 +178,31 @@ def _bpy():
     return bpy
 
 
-# r4-dedupe: blender-motion motion_bpy.action_fcurves
-def action_fcurves(action):
-    """F-curves of an action on Blender 5 (layered actions: layers > strips > channelbags) or older (action.fcurves)."""
-    if action is None:
-        return []
-    legacy = getattr(action, "fcurves", None)
-    if legacy is not None:
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _motion_bpy():
+    """tools/blender/motion_bpy.py, loaded once by path under the module key its other users share (scene.py,
+    motion_probe.py, bpy_web_glb.py: film_blender_motion_bpy)."""
+    key = "film_blender_motion_bpy"
+    mod = sys.modules.get(key)
+    if mod is None:
+        import importlib.util
+        sp = importlib.util.spec_from_file_location(key, os.path.join(HERE, "motion_bpy.py"))
+        mod = importlib.util.module_from_spec(sp)
+        sys.modules[key] = mod
         try:
-            return list(legacy)
-        except TypeError:
-            pass
-    out = []
-    for layer in getattr(action, "layers", []) or []:
-        for strip in getattr(layer, "strips", []) or []:
-            for bag in getattr(strip, "channelbags", []) or []:
-                out += list(getattr(bag, "fcurves", []) or [])
-    return out
+            sp.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(key, None)
+            raise
+    return mod
+
+
+def action_fcurves(action):
+    """Every F-curve of an action: motion_bpy.action_fcurves, the lab's one reader of Blender 5 layered actions
+    (layers > strips > channelbags) and of the legacy action.fcurves (#157; no private copy here)."""
+    return _motion_bpy().action_fcurves(action)
 
 
 def camera_animated(cam):
